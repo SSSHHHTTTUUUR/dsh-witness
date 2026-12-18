@@ -2260,10 +2260,195 @@ pub(crate) fn command_base(token: &str) -> &str {
 /// A command that verifies the tree: a test, lint, or check run. Matching is
 /// token-aware, so merely quoting a verifier (`echo 'cargo test'`) is not
 /// mistaken for running one.
+pub(crate) fn safe_output_redirect_target(target: &str) -> bool {
+    let text = target.trim_matches(|ch| ch == '"' || ch == '\'');
+    if text.is_empty()
+        || text == "/dev/null"
+        || text.starts_with("/tmp/")
+        || text.starts_with("/var/tmp/")
+    {
+        return true;
+    }
+    if text == "log" {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.ends_with(".log") || lower.ends_with(".out") || lower.ends_with(".txt")
+}
+
+pub(crate) fn output_redirect_targets(command: &str) -> Vec<String> {
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut scanner = QuoteScanner::default();
+    let mut i = 0;
+    while i < command.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == QuoteCtx::Plain {
+            let mut j = i;
+            if bytes.get(j + 1) == Some(&b'>') && (bytes[j] == b'&' || bytes[j].is_ascii_digit()) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+                if bytes.get(j) == Some(&b'>') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'&') {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let start = j;
+                let mut quote: Option<char> = None;
+                while j < command.len() {
+                    let ch = command[j..].chars().next().unwrap();
+                    let len = ch.len_utf8();
+                    if let Some(q) = quote {
+                        if ch == '\\' && q == '"' {
+                            j += len;
+                            if j < command.len() {
+                                j += command[j..].chars().next().unwrap().len_utf8();
+                            }
+                            continue;
+                        }
+                        if ch == q {
+                            quote = None;
+                        }
+                        j += len;
+                        continue;
+                    }
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                        j += len;
+                        continue;
+                    }
+                    if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
+                        break;
+                    }
+                    if ch == '\\' {
+                        j += len;
+                        if j < command.len() {
+                            j += command[j..].chars().next().unwrap().len_utf8();
+                        }
+                        continue;
+                    }
+                    j += len;
+                }
+                if j > start {
+                    let raw = command[start..j].trim_matches(|ch| ch == '"' || ch == '\'');
+                    if !raw.is_empty() {
+                        out.push(raw.to_string());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i = next;
+    }
+    out
+}
+
 pub fn is_verifier(command: &str) -> bool {
-    segments(command)
+    if has_shell_substitution(command) {
+        return false;
+    }
+    if output_redirect_targets(command)
         .iter()
-        .any(|segment| verifier_tokens(&tokenize(segment), 0))
+        .any(|target| !safe_output_redirect_target(target))
+    {
+        return false;
+    }
+    // Pipes, `||`, `;`, newlines and background `&` hide or replace the
+    // verifier's exit status. Split plain `&&` parts and require each part
+    // to be a verifier.
+    let bytes = command.as_bytes();
+    let mut scanner = QuoteScanner::default();
+    let mut i = 0;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    while i < bytes.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == QuoteCtx::Plain {
+            let byte = bytes[i];
+            if byte == b'|' || byte == b';' || byte == b'\n' || byte == b'\r' {
+                return false;
+            }
+            if byte == b'&' && bytes.get(i + 1) == Some(&b'&') {
+                let piece = command[start..i].trim();
+                if piece.is_empty() {
+                    return false;
+                }
+                parts.push(piece);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if byte == b'&' && !(i > 0 && bytes[i - 1] == b'>') && bytes.get(i + 1) != Some(&b'>') {
+                return false;
+            }
+        }
+        i = next;
+    }
+    let tail = command[start..].trim();
+    if tail.is_empty() {
+        return false;
+    }
+    parts.push(tail);
+    let mut saw_verifier = false;
+    for part in &parts {
+        let tokens = tokenize(part);
+        if verifier_tokens(&tokens, 0) {
+            saw_verifier = true;
+        } else if !read_only_verifier_prefix(&tokens) {
+            return false;
+        }
+    }
+    saw_verifier
+}
+
+// Read-only prefixes are allowed in an `&&` chain alongside at least one
+// verifier (`git status && cargo test`). They must never make a standalone
+// command a verifier or hide a mutation.
+fn read_only_verifier_prefix(tokens: &[String]) -> bool {
+    let unwrapped = unwrap_command_tokens(tokens);
+    let Some(head) = unwrapped.first().map(|token| command_base(token)) else {
+        return false;
+    };
+    match head {
+        "git" => matches!(
+            unwrapped.get(1).map(String::as_str),
+            Some("status" | "diff" | "log" | "show")
+        ),
+        "ls" | "cat" | "grep" | "head" | "tail" | "pwd" | "wc" | "which" | "readlink" | "stat"
+        | "file" | "od" | "hexdump" | "strings" | "sha256sum" | "md5sum" | "b2sum" | "shasum"
+        | "cd" => true,
+        "rg" => !unwrapped
+            .iter()
+            .skip(1)
+            .any(|token| token == "--pre" || token.starts_with("--pre=")),
+        "find" => !unwrapped.iter().skip(1).any(|token| {
+            matches!(
+                token.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        _ => false,
+    }
 }
 
 fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
@@ -2295,6 +2480,139 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
         "nix" => nix_verifier(unwrapped, depth),
         "node" => node_verifier(unwrapped),
         "check-local.sh" => true,
+        "pytest" | "py.test" => !unwrapped.iter().any(|token| {
+            matches!(
+                token.as_str(),
+                "--collect-only" | "--co" | "--setup-plan" | "--fixtures"
+            )
+        }),
+        "npm" | "pnpm" | "yarn" => {
+            let is_test = unwrapped.get(1).map(String::as_str) == Some("test")
+                || (unwrapped.get(1).map(String::as_str) == Some("run")
+                    && matches!(unwrapped.get(2).map(String::as_str), Some("test" | "check")));
+            is_test
+                && !unwrapped
+                    .iter()
+                    .any(|token| matches!(token.as_str(), "--listTests" | "--list-tests"))
+        }
+        "go" => go_verifier(unwrapped),
+        "make" => make_verifier(unwrapped),
+        "python" | "python3" => python_verifier(unwrapped),
+        "ruff" => {
+            if unwrapped
+                .iter()
+                .skip(1)
+                .any(|token| matches!(token.as_str(), "--fix" | "--fix-only"))
+            {
+                return false;
+            }
+            unwrapped.get(1).map(String::as_str) == Some("check")
+                || (unwrapped.get(1).map(String::as_str) == Some("format")
+                    && unwrapped.iter().any(|token| token == "--check"))
+        }
+        "black" => unwrapped
+            .iter()
+            .skip(1)
+            .any(|token| matches!(token.as_str(), "--check" | "--diff")),
+        "mypy" => true,
+        _ => false,
+    }
+}
+
+fn go_verifier(tokens: &[String]) -> bool {
+    if tokens.get(1).map(String::as_str) != Some("test") {
+        return false;
+    }
+    !tokens.iter().skip(2).any(|token| {
+        matches!(token.as_str(), "-list" | "--list")
+            || token.starts_with("-list=")
+            || token.starts_with("--list=")
+            || token.starts_with("-test.list=")
+            || token.starts_with("--test.list=")
+    })
+}
+
+fn make_verifier(tokens: &[String]) -> bool {
+    const DRY_RUN: &[&str] = &[
+        "-n",
+        "--dry-run",
+        "--just-print",
+        "--recon",
+        "-q",
+        "--question",
+    ];
+    if tokens
+        .iter()
+        .skip(1)
+        .any(|token| DRY_RUN.contains(&token.as_str()))
+    {
+        return false;
+    }
+    const VALUED: &[&str] = &[
+        "-C",
+        "--directory",
+        "-f",
+        "--file",
+        "-I",
+        "--include-dir",
+        "-o",
+        "--old-file",
+        "-W",
+        "--what-if",
+        "-j",
+        "--jobs",
+        "-l",
+        "--load-average",
+    ];
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        if !token.starts_with('-') {
+            break;
+        }
+        if VALUED.contains(&token.as_str()) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    let Some(target) = tokens.get(index).map(String::as_str) else {
+        return false;
+    };
+    (target == "test" || target == "check")
+        && tokens[index..]
+            .iter()
+            .any(|token| token == "test" || token == "check")
+}
+
+fn python_verifier(tokens: &[String]) -> bool {
+    if tokens.get(1).map(String::as_str) != Some("-m") {
+        return false;
+    }
+    let module = tokens.get(2).map(String::as_str).unwrap_or("");
+    let rest = &tokens[3..];
+    let collect_only = rest.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "--collect-only" | "--co" | "--setup-plan" | "--fixtures"
+        )
+    });
+    match module {
+        "pytest" | "unittest" => !collect_only,
+        "mypy" => true,
+        "black" => rest
+            .iter()
+            .any(|token| matches!(token.as_str(), "--check" | "--diff")),
+        "ruff" => {
+            if rest
+                .iter()
+                .any(|token| matches!(token.as_str(), "--fix" | "--fix-only"))
+            {
+                return false;
+            }
+            rest.first().map(String::as_str) == Some("check")
+                || (rest.first().map(String::as_str) == Some("format")
+                    && rest.iter().any(|token| token == "--check"))
+        }
         _ => false,
     }
 }
@@ -2635,6 +2953,20 @@ mod tests {
 
         // Leading assignments and wrappers are unwrapped first.
         assert!(is_verifier("FOO=1 cargo test"));
+        assert!(is_verifier("pytest -q"));
+        assert!(is_verifier("python -m pytest tests"));
+        assert!(is_verifier("npm test"));
+        assert!(is_verifier("go test ./..."));
+        assert!(is_verifier("make test"));
+        assert!(is_verifier("python -m ruff check ."));
+        assert!(is_verifier("python -m black --check ."));
+        assert!(!is_verifier("go test -list=TestFoo ./..."));
+        assert!(!is_verifier("go test -list TestFoo ./..."));
+        assert!(!is_verifier("make test -n"));
+        assert!(!is_verifier("make -n test"));
+        assert!(!is_verifier("python -m ruff check --fix ."));
+        assert!(!is_verifier("python -m black src/app.py"));
+        assert!(is_verifier("cargo test > /tmp/test.log 2>&1"));
         assert!(is_verifier("sudo cargo clippy"));
         assert!(is_verifier("cargo +nightly test"));
         assert!(is_verifier("cargo --color always check"));

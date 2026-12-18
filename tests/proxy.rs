@@ -2233,6 +2233,121 @@ async fn approval_assist_escalates_to_a_typed_boolean_question() {
 }
 
 #[tokio::test]
+async fn concurrent_approval_assess_at_grant_cap_boundary() {
+    let proxy = spawn_forward_proxy().await;
+    let (decisions, recorded) = spawn_decisions_recording(vec![
+        matched_choice(true, "inside pinned root"),
+        matched_choice(true, "inside pinned root"),
+    ])
+    .await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.decisions_url = format!("{decisions}/decisions");
+    settings.approval_assist = ApprovalAssist::Assist;
+    settings.approval_assist_scopes = vec![ApprovalAssistScope {
+        root: "/home/worker/proj".to_string(),
+        modes: vec!["write".to_string()],
+    }];
+    settings.approval_assist_max_grants = 2;
+    let log = verdict_path("approval-concurrent");
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let response = client
+        .get(format!("{app}/jev/config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let config: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        config["approval_assist_max_grants"], 2,
+        "the cap configured for the boundary must be advertised: {config}"
+    );
+
+    // Two deterministic scope matches plus two judge escalations for one
+    // session at the boundary. The endpoint itself holds no grant counter;
+    // the bridge reserves slots synchronously before this await, and the
+    // proxy must answer each concurrent request independently and log all
+    // four without corrupting the shared verdict log.
+    let bodies = vec![
+        serde_json::json!({
+            "tool": "edit",
+            "operation_class": "write",
+            "targets": ["/home/worker/proj/src/a.rs"],
+            "scope_roots": ["/home/worker/proj"],
+        }),
+        serde_json::json!({
+            "tool": "edit",
+            "operation_class": "write",
+            "targets": ["/home/worker/proj/src/b.rs"],
+            "scope_roots": ["/home/worker/proj"],
+        }),
+        serde_json::json!({
+            "tool": "edit",
+            "operation_class": "write",
+            "targets": ["/home/worker/proj/src/c.rs", "/etc/app.conf"],
+            "scope_roots": ["/home/worker/proj"],
+        }),
+        serde_json::json!({
+            "tool": "edit",
+            "operation_class": "write",
+            "targets": ["/home/worker/proj/src/d.rs", "/etc/other.conf"],
+            "scope_roots": ["/home/worker/proj"],
+        }),
+    ];
+    let tasks: Vec<_> = bodies
+        .into_iter()
+        .map(|body| {
+            let client = client.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                scoped(
+                    &client,
+                    &app,
+                    "/jev/approval-assess",
+                    &body,
+                    Some("approval-concurrent"),
+                    Some("worker"),
+                )
+                .await
+            })
+        })
+        .collect();
+    for task in tasks {
+        let (status, text) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["match"], true, "{text}");
+    }
+
+    let lines = wait_for_verdicts(&log, 4).await;
+    let assessed: Vec<_> = lines
+        .iter()
+        .filter(|line| line["checkpoint"] == "approval-assess")
+        .collect();
+    assert_eq!(assessed.len(), 4, "{lines:?}");
+    assert_eq!(
+        assessed
+            .iter()
+            .filter(|line| line["policy"] == "scope-match")
+            .count(),
+        2,
+        "{lines:?}"
+    );
+    assert_eq!(
+        assessed
+            .iter()
+            .filter(|line| line["policy"] == "jev-assess")
+            .count(),
+        2,
+        "{lines:?}"
+    );
+    let judge_bodies = recorded.lock().await;
+    assert_eq!(judge_bodies.len(), 2, "{judge_bodies:?}");
+}
+
+#[tokio::test]
 async fn safety_block_holds_after_jev_off() {
     let proxy = spawn_forward_proxy().await;
     let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
@@ -3179,6 +3294,174 @@ async fn posted_mutation_outcomes_survive_tool_transcript_replay() {
     let inspection = serde_json::json!({"tool":"bash", "command":"git status", "exit_code":0, "mutation":"unchanged"});
     post_json(&client, &app, "/jev/post-execute", &inspection).await;
     clean(true).await;
+}
+
+#[tokio::test]
+async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.per_turn_judge = false;
+    settings.tui_notice = TuiNotice::Off;
+    settings.verdicts_path = verdict_path("concurrent-pre-post");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let session = "sess-concurrent";
+    let agent = "worker";
+
+    // Fire pre-execute and post-execute requests for the same scope at once:
+    // an edit mutates the workspace while a verifier that started before it
+    // finishes. Serialization under the state mutex plus the stale marker
+    // must keep the dirty flag set no matter which request wins the race.
+    let request = |path: &'static str, body: serde_json::Value| {
+        let client = client.clone();
+        let app = app.clone();
+        tokio::spawn(
+            async move { scoped(&client, &app, path, &body, Some(session), Some(agent)).await },
+        )
+    };
+    let edit_pre = serde_json::json!({
+        "tool": "edit", "command": "", "paths": ["src/lib.rs"], "workspace": ""
+    });
+    let check_pre = serde_json::json!({
+        "tool": "bash", "command": "cargo test", "paths": [], "workspace": ""
+    });
+    let edit_post = serde_json::json!({
+        "tool": "edit", "mutated": true, "mutation": "changed",
+        "call_id": "concurrent-edit", "workspace": ""
+    });
+    let stale_check_post = serde_json::json!({
+        "tool": "bash", "command": "cargo test", "mutated": false,
+        "mutation": "unchanged", "exit_code": 0, "stale": true,
+        "call_id": "stale-check", "workspace": ""
+    });
+    let tasks = vec![
+        request("/jev/pre-execute", edit_pre),
+        request("/jev/pre-execute", check_pre),
+        request("/jev/post-execute", edit_post),
+        request("/jev/post-execute", stale_check_post.clone()),
+    ];
+    for task in tasks {
+        let (status, text) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let status_body = serde_json::json!({"command": "status"});
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &status_body,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["dirty"], true,
+        "a stale verifier must not clear dirty after an edit: {text}"
+    );
+
+    // The legacy shape without a `mutation` field is stale too: it neither
+    // clears dirty nor dirties an already clean scope.
+    let clean_session = "sess-concurrent-legacy";
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({
+            "tool": "bash", "command": "cargo test", "mutated": false,
+            "exit_code": 0, "stale": true, "workspace": ""
+        }),
+        Some(clean_session),
+        Some(agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &status_body,
+        Some(clean_session),
+        Some(agent),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["dirty"], false,
+        "a stale legacy verifier must not dirty a clean scope: {text}"
+    );
+
+    // Deterministic sequence: edit, then stale verifier, then fresh verifier.
+    let reset = serde_json::json!({"command": "reset"});
+    scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &reset,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({
+            "tool": "edit", "mutated": true, "mutation": "changed", "workspace": ""
+        }),
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &stale_check_post,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &status_body,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["dirty"], true, "stale verifier kept dirty: {text}");
+
+    let fresh_check_post = serde_json::json!({
+        "tool": "bash", "command": "cargo test", "mutated": false,
+        "mutation": "unchanged", "exit_code": 0, "workspace": ""
+    });
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &fresh_check_post,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &status_body,
+        Some(session),
+        Some(agent),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["dirty"], false, "fresh verifier clears dirty: {text}");
 }
 
 #[tokio::test]

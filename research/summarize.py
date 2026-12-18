@@ -27,8 +27,14 @@ INFRASTRUCTURE_ERROR_CODES = frozenset(
 
 
 def classify_turn_end(data):
-    """Return the counter names for one `turn/end` data object."""
-    reason = data.get("reason")
+    """Return the counter names for one `turn/end` data object.
+
+    Besides the long-standing completed/aborted/error split, the v4 reason
+    kinds `blocked`, `max-tokens`, `interrupted` (crash repair) and `forked`
+    (fork-seed closer) are accounted for explicitly instead of disappearing
+    from the denominator. Unknown/malformed reasons remain ignored.
+    """
+    reason = data.get("reason") if isinstance(data, dict) else None
     if not isinstance(reason, dict):
         return ()
     kind = reason.get("kind")
@@ -45,6 +51,14 @@ def classify_turn_end(data):
             code in INFRASTRUCTURE_ERROR_CODES or code.startswith("HTTP_")
         )
         return ("error", "error_infrastructure" if infrastructure else "error_other")
+    if kind == "blocked":
+        return ("blocked",)
+    if kind == "max-tokens":
+        return ("max_tokens",)
+    if kind == "interrupted":
+        return ("interrupted",)
+    if kind == "forked":
+        return ("forked",)
     return ()
 
 
@@ -62,6 +76,10 @@ def sessions(directory):
                     counts["journals"] += 1
                     counts["children"] += int((event.get("delegationDepth") or 0) > 0)
                 elif kind in ("turn/start", "user/message"):
+                    dirty = checked = False
+                    last = None
+                elif kind == "session/end-seed":
+                    counts["fork_seeds"] += 1
                     dirty = checked = False
                     last = None
                 elif kind == "compaction/end":
@@ -99,12 +117,25 @@ def sessions(directory):
                     turn_end_counters = classify_turn_end(data)
                     for counter in turn_end_counters:
                         counts[counter] += 1
-                    if "completed" in turn_end_counters and dirty:
-                        counts["completed_with_edit"] += 1
-                        counts["completed_with_edit_and_check_pattern"] += int(checked)
+                    if "completed" in turn_end_counters:
+                        if dirty:
+                            counts["completed_with_edit"] += 1
+                            counts["completed_with_edit_and_check_pattern"] += int(checked)
+                            counts["completed_with_edit_without_check_pattern"] += int(not checked)
+                    elif dirty:
+                        # Aborted, interrupted or failed turns can still leave
+                        # unverified edits. Keep them visible separately from
+                        # completed turns so they cannot be mistaken for clean
+                        # failures.
+                        counts["unfinished_with_edit"] += 1
+                        counts["unfinished_with_edit_and_check_pattern"] += int(checked)
+                    dirty = checked = False
+                    last = None
                 elif kind == "assistant/message":
                     usage = data.get("usage") or {}
                     counts["assistant_messages"] += 1
+                    if data.get("interrupted") is True:
+                        counts["assistant_messages_interrupted"] += 1
                     if "cacheReadTokens" in usage:
                         counts["messages_with_cache_read_field"] += 1
                         for metric in ("cacheReadTokens", "inputTokens", "outputTokens", "totalTokens"):
@@ -116,22 +147,88 @@ def sessions(directory):
     return dict(counts)
 
 
+def canonical_checkpoint(value):
+    """Normalize ``course_check`` and ``course-check`` to one spelling."""
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+FUNNEL_FIELDS = (
+    "tool_results", "eligible", "recorded", "current", "selected", "cited",
+    "dropped_non_proof", "dropped_aborted", "invalidated_stale", "evicted_budget",
+)
+
+
+def evidence_funnel(detail):
+    if not isinstance(detail, str):
+        return None
+    try:
+        values = json.loads(detail.partition("detail=")[2] if "detail=" in detail else detail)
+    except ValueError:
+        return None
+    if not isinstance(values, dict) or set(values) != set(FUNNEL_FIELDS):
+        return None
+    if any(type(n) is not int or n < 0 for n in values.values()):
+        return None
+    return values
+
+
 def verdicts(path):
     counts = Counter()
+    latest = {}
     with path.open() as stream:
         for line in stream:
             event = json.loads(line)
             counts["rows"] += 1
             counts["scope_fields"] += int(any(k in event for k in ("session_id", "agent_id")))
-            cp, choice, action = (event.get(k) for k in ("checkpoint", "raw_action", "action"))
+            hook = event.get("hook")
+            cp = canonical_checkpoint(event.get("checkpoint"))
+            choice = event.get("choice") if "choice" in event else event.get("raw_action")
+            action = event.get("action")
+            if cp:
+                counts[f"checkpoint/{cp}"] += 1
+            if hook:
+                counts[f"hook/{hook}"] += 1
             if cp in ("requirements", "plan") and choice in ("approve", "reject"):
                 counts[f"{cp}/{choice}"] += 1
-            if cp == "course-check" and choice in ("aligned", "misaligned"):
-                counts[f"course-check/{choice}"] += 1
+            course_outcome = choice if choice in ("aligned", "misaligned") else action
+            if cp == "course-check" and course_outcome in (
+                "aligned", "misaligned", "uncertain", "unavailable"
+            ):
+                counts[f"course-check/{course_outcome}"] += 1
             if cp == "tool-boundary" and choice == "stop" and action == "continue":
                 counts["tool-boundary/stop_downgraded_to_continue"] += 1
+            if hook == "diagnostic":
+                counts["diagnostics"] += 1
+                counts[f"diagnostic/{cp or 'unknown'}"] += 1
+                if isinstance(action, str) and action.strip():
+                    outcome = canonical_checkpoint(action)
+                    counts[f"diagnostic/{cp or 'unknown'}/{outcome}"] += 1
+                    counts[f"diagnostic_outcome/{outcome}"] += 1
+            elif hook == "diagnostic-trace":
+                if cp == "evidence-funnel":
+                    values = evidence_funnel(event.get("detail"))
+                    if values is None:
+                        counts["evidence_funnel/invalid"] += 1
+                    else:
+                        counts["evidence_funnel/acceptances"] += 1
+                        # Cumulative task counters. Requests may finish out of order.
+                        match = re.fullmatch(r"(diag-[0-9a-f]{12})-(\d+)", str(event.get("diagnostic_id")))
+                        key, seq = (match[1], int(match[2])) if match else (counts["rows"], 0)
+                        if key not in latest or seq > latest[key][0]:
+                            latest[key] = (seq, values)
+                        for field in ("current", "selected", "cited"):
+                            counts[f"acceptance_funnel/{field}"] += values[field]
+                counts["diagnostic_traces"] += 1
+                counts[f"diagnostic_trace/{cp or 'unknown'}"] += 1
+                if isinstance(action, str) and action.strip():
+                    outcome = canonical_checkpoint(action)
+                    counts[f"diagnostic_trace/{cp or 'unknown'}/{outcome}"] += 1
             if event.get("reasoning_effort") == "max":
                 counts["max_effort_rows"] += 1
+    for _, values in latest.values():
+        counts["evidence_funnel/tasks"] += 1
+        for field in FUNNEL_FIELDS:
+            counts[f"evidence_funnel/{field}"] += values[field]
     return dict(counts)
 
 

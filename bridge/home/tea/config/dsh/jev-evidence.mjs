@@ -259,3 +259,121 @@ export function removeDiagnostic(headers) {
     return error.code === "ENOENT";
   }
 }
+
+export function isPythonInvocation(command) {
+  return /^\s*python[0-9.]*(?:\s|$)/.test(String(command || ""));
+}
+
+function pythonScriptIsReadOnly(script) {
+  if (!String(script || "").trim()) return false;
+  const lower = script.toLowerCase();
+  for (const bad of [
+    "write", "writelines", "remove", "unlink", "rename", "replace", "mkdir",
+    "makedirs", "rmdir", "chmod", "chown", "touch", "truncate", "os.open",
+    "os.write", "fdopen", "os.link", "os.symlink", "os.utime", "mkfifo",
+    "mknod", "ctypes", "fcntl", "tempfile", "runpy", "logging", "tofile",
+    "subprocess", "shutil.", "requests", "urllib", "http.client", "socket",
+    "sqlite3", "pickle.dump", "json.dump", "to_csv", "to_json", ".save(",
+    "write_text", "write_bytes", "writeFile", ".system(", ".popen", "eval(",
+    "exec(", "__import__",
+  ]) {
+    if (lower.includes(bad)) return false;
+  }
+  const openCalls = script.match(/open\s*\([^\n]*/g) || [];
+  for (const call of openCalls) {
+    const mode = call.match(/,\s*(?:mode\s*=\s*)?(['"])([^'"]*)\1/);
+    if (mode && /[wax+]/.test(mode[2])) return false;
+  }
+  return true;
+}
+
+export function isReadOnlyPythonCommand(command) {
+  const raw = String(command || "");
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/[>`]/.test(trimmed) || trimmed.includes("$(")) return false;
+  if (/\b(?:black|ruff)\b.*(?:--fix|-w\b)|--in-place/.test(trimmed)) return false;
+  const head = trimmed.match(/^python[0-9.]*/);
+  if (!head) return false;
+  const afterHead = trimmed.slice(head[0].length);
+  if (afterHead && !/^\s/.test(afterHead)) return false;
+  const n = trimmed.length;
+  let index = head[0].length;
+  const skipWs = () => {
+    while (index < n && /\s/.test(trimmed[index])) index += 1;
+  };
+  const safeFlag = token => /^-(?:[BEsSuIO]+|[WX][^\s]*)$/.test(token);
+  let script = "";
+  let mode = null;
+  while (index < n) {
+    skipWs();
+    if (index >= n) break;
+    if (trimmed[index] !== "-") return false;
+    let end = index;
+    while (end < n && !/\s/.test(trimmed[end])) end += 1;
+    const token = trimmed.slice(index, end);
+    if (token === "-c") {
+      index = end;
+      skipWs();
+      if (index >= n) return false;
+      let quote = null;
+      let value = "";
+      while (index < n) {
+        const ch = trimmed[index];
+        if (quote) {
+          if (ch === quote) { quote = null; index += 1; continue; }
+          if (quote === '"' && ch === "\\" && index + 1 < n) {
+            value += trimmed[index + 1];
+            index += 2;
+            continue;
+          }
+          value += ch;
+          index += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; index += 1; continue; }
+        if (/\s/.test(ch) || /[;|&<>]/.test(ch)) break;
+        if (ch === "\\" && index + 1 < n) {
+          value += trimmed[index + 1];
+          index += 2;
+          continue;
+        }
+        value += ch;
+        index += 1;
+      }
+      if (!value) return false;
+      skipWs();
+      if (index < n) return false;
+      script = value;
+      mode = "c";
+      break;
+    }
+    if (token === "-") {
+      index = end;
+      skipWs();
+      if (!trimmed.slice(index).startsWith("<<")) return false;
+      const newline = trimmed.indexOf("\n", index);
+      if (newline < 0) return false;
+      const header = trimmed.slice(index, newline);
+      const heredoc = header.match(/^<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*$/);
+      if (!heredoc) return false;
+      const delimiter = heredoc[2];
+      const lines = trimmed.slice(newline + 1).split("\n");
+      const terminator = lines.findIndex(line => line === delimiter);
+      if (terminator < 0) return false;
+      if (lines.slice(terminator + 1).join("\n").trim()) return false;
+      script = lines.slice(0, terminator).join("\n");
+      mode = "heredoc";
+      break;
+    }
+    if (safeFlag(token)) {
+      index = end;
+      continue;
+    }
+    return false;
+  }
+  return Boolean(mode) && pythonScriptIsReadOnly(script);
+}
+function isReadOnlyPython(command) {
+  return isReadOnlyPythonCommand(command);
+}

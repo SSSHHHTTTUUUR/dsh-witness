@@ -201,24 +201,12 @@ pub fn pre_execute_with_paths(
         };
     }
     let reason = write_lock_reason(state);
-    if settings.workflow_mode == WorkflowMode::Staged {
-        Gate {
-            action: "deny",
-            reason,
-            policy: Some("staged-lock"),
-        }
-    } else if settings.workflow_mode == WorkflowMode::Advisory {
-        Gate {
-            action: "warn",
-            reason,
-            policy: Some("staged-lock"),
-        }
-    } else {
-        Gate {
-            action: "allow",
-            reason: String::new(),
-            policy: None,
-        }
+    // write_blocked is true only in staged mode, so this is the only
+    // reachable staged-lock decision. Advisory never locks writes.
+    Gate {
+        action: "deny",
+        reason,
+        policy: Some("staged-lock"),
     }
 }
 
@@ -373,15 +361,19 @@ pub enum Mutation {
 
 #[cfg(test)]
 pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) -> PostUpdate {
-    note_post_with_outcome(state, settings, note, None, None)
+    note_post_with_outcome(state, settings, note, None, None, false)
 }
 
+/// Record a tool result. `stale` marks a result produced before a later
+/// workspace mutation: it must not clear the dirty flag, erase failed checks
+/// or reset stop signals, while real mutations it reports still apply.
 pub fn note_post_with_outcome(
     state: &mut Workflow,
     settings: &Settings,
     note: PostNote<'_>,
     outcome: Option<Mutation>,
     call_id: Option<&str>,
+    stale: bool,
 ) -> PostUpdate {
     let PostNote {
         tool,
@@ -409,16 +401,22 @@ pub fn note_post_with_outcome(
             state.accounted_edits.push_back(id.to_owned());
         }
     }
-    let mutating = if let Some(outcome) = outcome {
+    let verifier_command = policy::is_shell_tool(tool) && is_pure_verifier(command);
+    let mutating = if stale
+        && verifier_command
+        && !matches!(outcome, Some(Mutation::Changed | Mutation::Unknown))
+    {
+        // Legacy callers may omit `mutation`; a stale pure verifier still
+        // neither dirties the tree nor counts as a mutation.
+        false
+    } else if let Some(outcome) = outcome {
         outcome != Mutation::Unchanged
     } else if policy::is_shell_tool(tool) && !command.trim().is_empty() {
         is_mutating(tool, command)
     } else {
         mutated || is_mutating(tool, command)
     };
-    let pure_verifier = outcome != Some(Mutation::Changed)
-        && policy::is_shell_tool(tool)
-        && is_pure_verifier(command);
+    let pure_verifier = !stale && outcome != Some(Mutation::Changed) && verifier_command;
     if mutating {
         // A pure verifier is classified as mutating only because it is not a
         // read-only inspection; it must not re-dirty the tree it just checked.
@@ -441,10 +439,10 @@ pub fn note_post_with_outcome(
             Some(_) | None => {}
         }
     }
-    let aligned = plan_aligned(state.approved_plan.as_deref(), command, output_tail);
+    let aligned = !stale && plan_aligned(state.approved_plan.as_deref(), command, output_tail);
     if aligned {
         state.consecutive_stop_signals = 0;
-    } else if raw_stop && !mutating && state.stage == Stage::Execute {
+    } else if raw_stop && !mutating && !stale && state.stage == Stage::Execute {
         state.consecutive_stop_signals = state.consecutive_stop_signals.saturating_add(1);
     }
     // Only a tool step advances the course-check clock.
@@ -1458,19 +1456,25 @@ pub(crate) async fn extract_task<T: serde::de::DeserializeOwned>(
             log_eval_usage("extraction", body);
             let content = review_content(body)
                 .ok_or_else(|| ReviewAttemptError::invalid("missing extraction"))?;
-            parse(content)
-                .or_else(|_| {
-                    json_object(content)
-                        .ok_or_else(|| "extraction is not JSON".to_string())
-                        .and_then(|value| {
-                            serde_json::from_value(value).map_err(|error| error.to_string())
-                        })
-                })
-                .map_err(ReviewAttemptError::invalid)
+            parse_extraction_content(content, parse).map_err(ReviewAttemptError::invalid)
         },
     )
     .await
     .map_err(|error| error.detail().to_string())
+}
+
+/// A model may wrap the JSON object in prose. Recover that object and send it
+/// through the same validator as the direct path, so a salvageable fallback
+/// cannot bypass empty/duplicate/oversized obligation checks.
+fn parse_extraction_content<T>(
+    content: &str,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    parse(content).or_else(|_| {
+        let value = json_object(content).ok_or_else(|| "extraction is not JSON".to_string())?;
+        let text = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+        parse(&text)
+    })
 }
 
 fn review_content(body: &Value) -> Option<&str> {
@@ -1661,7 +1665,13 @@ fn is_pure_verifier(command: &str) -> bool {
     if policy::has_shell_substitution(command) {
         return false;
     }
-    let stripped = strip_sink_redirects(command);
+    if output_redirect_targets(command)
+        .iter()
+        .any(|target| !safe_output_redirect_target(target))
+    {
+        return false;
+    }
+    let stripped = strip_output_redirects(&strip_sink_redirects(command));
     let stripped = stripped.trim();
     if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
         return false;
@@ -1713,10 +1723,371 @@ fn read_only_shell(command: &str) -> bool {
     if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
         return false;
     }
+    if read_only_python_command(stripped) {
+        return true;
+    }
     let segments = policy::segments(stripped);
     // Every segment of a chain must be read-only: `ls && rm -f foo` is a
     // mutating command that merely starts with an inspection tool.
     !segments.is_empty() && segments.iter().all(|segment| read_only_segment(segment))
+}
+
+fn safe_output_redirect_target(target: &str) -> bool {
+    let text = target.trim_matches(|ch| ch == '"' || ch == '\'');
+    if text.is_empty()
+        || text == "/dev/null"
+        || text.starts_with("/tmp/")
+        || text.starts_with("/var/tmp/")
+    {
+        return true;
+    }
+    if text == "log" {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.ends_with(".log") || lower.ends_with(".out") || lower.ends_with(".txt")
+}
+
+fn output_redirect_targets(command: &str) -> Vec<String> {
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut scanner = policy::QuoteScanner::default();
+    let mut i = 0;
+    while i < command.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == policy::QuoteCtx::Plain {
+            let mut j = i;
+            if bytes.get(j + 1) == Some(&b'>') && (bytes[j] == b'&' || bytes[j].is_ascii_digit()) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+                if bytes.get(j) == Some(&b'>') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'&') {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let start = j;
+                let mut quote: Option<char> = None;
+                while j < command.len() {
+                    let ch = command[j..].chars().next().unwrap();
+                    let len = ch.len_utf8();
+                    if let Some(q) = quote {
+                        if ch == '\\' && q == '"' {
+                            j += len;
+                            if j < command.len() {
+                                j += command[j..].chars().next().unwrap().len_utf8();
+                            }
+                            continue;
+                        }
+                        if ch == q {
+                            quote = None;
+                        }
+                        j += len;
+                        continue;
+                    }
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                        j += len;
+                        continue;
+                    }
+                    if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
+                        break;
+                    }
+                    if ch == '\\' {
+                        j += len;
+                        if j < command.len() {
+                            j += command[j..].chars().next().unwrap().len_utf8();
+                        }
+                        continue;
+                    }
+                    j += len;
+                }
+                if j > start {
+                    let raw = command[start..j].trim_matches(|ch| ch == '"' || ch == '\'');
+                    if !raw.is_empty() {
+                        out.push(raw.to_string());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i = next;
+    }
+    out
+}
+
+fn python_script_is_read_only(script: &str) -> bool {
+    if script.trim().is_empty() {
+        return false;
+    }
+    let lower = script.to_ascii_lowercase();
+    for bad in [
+        "write",
+        "writelines",
+        "remove",
+        "unlink",
+        "rename",
+        "replace",
+        "mkdir",
+        "makedirs",
+        "rmdir",
+        "chmod",
+        "chown",
+        "touch",
+        "truncate",
+        "os.open",
+        "os.write",
+        "fdopen",
+        "os.link",
+        "os.symlink",
+        "os.utime",
+        "mkfifo",
+        "mknod",
+        "ctypes",
+        "fcntl",
+        "tempfile",
+        "runpy",
+        "logging",
+        "tofile",
+        "subprocess",
+        "shutil.",
+        "requests",
+        "urllib",
+        "http.client",
+        "socket",
+        "sqlite3",
+        "pickle.dump",
+        "json.dump",
+        "to_csv",
+        "to_json",
+        ".save(",
+        "write_text",
+        "write_bytes",
+        "writefile",
+        ".system(",
+        ".popen",
+        "eval(",
+        "exec(",
+        "__import__",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find("open(") {
+        let absolute = start + pos;
+        let line_end = lower[absolute..]
+            .find('\n')
+            .map(|offset| absolute + offset)
+            .unwrap_or(lower.len());
+        let paren_end = lower[absolute..line_end]
+            .find(')')
+            .map(|offset| absolute + offset)
+            .unwrap_or(line_end);
+        let call = &lower[absolute..paren_end];
+        if let Some(comma) = call.find(',') {
+            let args = &call[comma + 1..];
+            if args.contains("mode=")
+                || args.contains("'w")
+                || args.contains("\"w")
+                || args.contains("'a")
+                || args.contains("\"a")
+                || args.contains("'x")
+                || args.contains("\"x")
+                || args.contains('+')
+            {
+                return false;
+            }
+        }
+        start = absolute + 5;
+    }
+    true
+}
+
+fn read_only_python_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('>')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    let mut head = String::new();
+    while i < chars.len()
+        && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+    {
+        head.push(chars[i]);
+        i += 1;
+    }
+    let Some(suffix) = head.strip_prefix("python") else {
+        return false;
+    };
+    if !suffix.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+        return false;
+    }
+    if i < chars.len() && !chars[i].is_whitespace() {
+        return false;
+    }
+    let skip_ws = |index: &mut usize| {
+        while *index < chars.len() && chars[*index].is_whitespace() {
+            *index += 1;
+        }
+    };
+    let mut script = String::new();
+    let mut mode = false;
+    loop {
+        skip_ws(&mut i);
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] != '-' {
+            return false;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
+        if token == "-c" {
+            skip_ws(&mut i);
+            if i >= chars.len() {
+                return false;
+            }
+            let mut quote: Option<char> = None;
+            let mut value = String::new();
+            while i < chars.len() {
+                let ch = chars[i];
+                if let Some(q) = quote {
+                    if ch == q {
+                        quote = None;
+                        i += 1;
+                        continue;
+                    }
+                    if q == '"' && ch == '\\' && i + 1 < chars.len() {
+                        value.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    value.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>') {
+                    break;
+                }
+                if ch == '\\' && i + 1 < chars.len() {
+                    value.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                value.push(ch);
+                i += 1;
+            }
+            if value.is_empty() {
+                return false;
+            }
+            skip_ws(&mut i);
+            if i < chars.len() {
+                return false;
+            }
+            script = value;
+            mode = true;
+            break;
+        }
+        if token == "-" {
+            skip_ws(&mut i);
+            let header_start = i;
+            let Some(relative_newline) = chars[i..].iter().position(|ch| *ch == '\n') else {
+                return false;
+            };
+            let newline = i + relative_newline;
+            let header: String = chars[header_start..newline].iter().collect();
+            let header = header.trim();
+            let Some(after_open) = header.strip_prefix("<<") else {
+                return false;
+            };
+            let after_open = after_open.strip_prefix('-').unwrap_or(after_open).trim();
+            if after_open.is_empty() {
+                return false;
+            }
+            let mut header_chars = after_open.chars();
+            let first = header_chars.next().unwrap();
+            let (delimiter, trailing) = if first == '\'' || first == '"' {
+                let rest = header_chars.as_str();
+                let Some(position) = rest.find(first) else {
+                    return false;
+                };
+                let (delimiter, tail) = rest.split_at(position);
+                (delimiter.to_string(), &tail[first.len_utf8()..])
+            } else {
+                (after_open.to_string(), "")
+            };
+            if !trailing.trim().is_empty()
+                || delimiter.is_empty()
+                || !delimiter.chars().enumerate().all(|(index, ch)| {
+                    if index == 0 {
+                        ch.is_ascii_alphabetic() || ch == '_'
+                    } else {
+                        ch.is_ascii_alphanumeric() || ch == '_'
+                    }
+                })
+            {
+                return false;
+            }
+            let body: String = chars[newline + 1..].iter().collect();
+            let mut lines = body.split('\n');
+            let mut collected = Vec::new();
+            let mut found = false;
+            for line in lines.by_ref() {
+                if line.trim_end_matches('\r') == delimiter {
+                    found = true;
+                    break;
+                }
+                collected.push(line);
+            }
+            if !found || !lines.collect::<Vec<_>>().join("\n").trim().is_empty() {
+                return false;
+            }
+            script = collected.join("\n");
+            mode = true;
+            break;
+        }
+        let safe_flag = token.len() >= 2 && token.starts_with('-') && {
+            let flags = &token[1..];
+            if flags.starts_with('W') || flags.starts_with('X') {
+                true
+            } else {
+                flags
+                    .chars()
+                    .all(|ch| matches!(ch, 'B' | 'E' | 's' | 'S' | 'u' | 'O' | 'I'))
+            }
+        };
+        if safe_flag {
+            continue;
+        }
+        return false;
+    }
+    mode && python_script_is_read_only(&script)
 }
 
 fn read_only_segment(segment: &str) -> bool {
@@ -2254,6 +2625,88 @@ fn strip_sink_redirects(command: &str) -> String {
     out
 }
 
+/// Strip shell output redirections (`> log`, `2>&1`, `>> out`, `&> file`)
+/// outside quotes. Exit status still belongs to the command itself; only the
+/// redirection destination is removed. Diagnostics classify these commands
+/// as verifiers, while mutation checks keep treating workspace redirection
+/// targets conservatively.
+fn strip_output_redirects(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut scanner = policy::QuoteScanner::default();
+    let mut i = 0;
+    while i < command.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == policy::QuoteCtx::Plain {
+            let bytes = command.as_bytes();
+            let mut j = i;
+            if bytes.get(j + 1) == Some(&b'>') && (bytes[j] == b'&' || bytes[j].is_ascii_digit()) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+                if bytes.get(j) == Some(&b'>') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'&') {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                } else {
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let mut quote: Option<char> = None;
+                    while j < command.len() {
+                        let ch = command[j..].chars().next().unwrap();
+                        let len = ch.len_utf8();
+                        if let Some(q) = quote {
+                            if ch == '\\' && q == '"' {
+                                j += len;
+                                if j < command.len() {
+                                    let escaped = command[j..].chars().next().unwrap();
+                                    j += escaped.len_utf8();
+                                }
+                                continue;
+                            }
+                            if ch == q {
+                                quote = None;
+                            }
+                            j += len;
+                            continue;
+                        }
+                        if ch == '"' || ch == '\'' {
+                            quote = Some(ch);
+                            j += len;
+                            continue;
+                        }
+                        if ch.is_whitespace()
+                            || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                        {
+                            break;
+                        }
+                        if ch == '\\' {
+                            j += len;
+                            if j < command.len() {
+                                let escaped = command[j..].chars().next().unwrap();
+                                j += escaped.len_utf8();
+                            }
+                            continue;
+                        }
+                        j += len;
+                    }
+                }
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        }
+        out.push_str(&command[i..next]);
+        i = next;
+    }
+    out
+}
+
 fn plan_aligned(plan: Option<&str>, command: &str, output: &str) -> bool {
     let Some(plan) = plan.map(str::trim).filter(|text| text.len() >= 12) else {
         return false;
@@ -2312,6 +2765,7 @@ pub(crate) fn pin_goal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics;
 
     #[test]
     fn eval_usage_reports_only_known_numeric_fields() {
@@ -3059,6 +3513,69 @@ mod tests {
         assert!(
             feedback.contains("could not confirm readiness"),
             "{feedback}"
+        );
+    }
+
+    #[test]
+    fn extraction_fallback_uses_the_same_validator() {
+        let wrapped_empty = "noise {\"requirements\":[],\"plan\":\"x\"} tail";
+        assert!(parse_extraction_content(wrapped_empty, diagnostics::extraction).is_err());
+        let wrapped_duplicate = "{\"requirements\":[\"a\",\" a \"],\"plan\":\"x\"}";
+        assert!(parse_extraction_content(wrapped_duplicate, diagnostics::extraction).is_err());
+        let wrapped_ok = "prefix {\"requirements\":[\"a\"],\"plan\":\"do it\"} suffix";
+        assert!(parse_extraction_content(wrapped_ok, diagnostics::extraction).is_ok());
+    }
+
+    #[test]
+    fn advisory_mode_never_warns_or_blocks_writes() {
+        let mut state = Workflow::default();
+        let mut settings = staged();
+        settings.workflow_mode = WorkflowMode::Advisory;
+        let gate = pre_execute(&state, &settings, "edit", "");
+        assert_eq!(gate.action, "allow");
+        assert_eq!(gate.policy, None);
+        state.stage = Stage::Requirements;
+        let gate = pre_execute(&state, &settings, "bash", "rm src/a.rs");
+        assert_eq!(gate.action, "allow");
+    }
+
+    #[test]
+    fn output_redirected_verifiers_clear_dirty_only_when_pure() {
+        let settings = staged();
+        let mut state = Workflow {
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo test > /tmp/test.log 2>&1",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(!state.dirty_since_last_verification);
+        state.dirty_since_last_verification = true;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo test > /tmp/test.log | tail",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(state.dirty_since_last_verification);
+        assert_eq!(
+            strip_output_redirects("echo '> keep' > out").trim(),
+            "echo '> keep'"
         );
     }
 

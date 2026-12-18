@@ -11,14 +11,27 @@ const trivial = /^(?:ok|done|success|completed|true|copied|build_ok|\(no output\
 const target = /window not found|no such window|no focused window|target[^\n]{0,30}not found|empty target|no target|activewindow[^\n]{0,20}\s*\{\s*\}|address\s*[:=]\s*$|window selector|unknown window/im;
 
 function failureClass(text, failed, command) {
-  if (target.test(text) && (failed || /^(?:warning|error):/im.test(text))) return "target_unavailable";
+  const fingerprint = () => digest(command + "\0" + text.replace(/\b0x[\da-f]+\b/gi, "<addr>"));
+  // Categorized failures keep the class visible in the signal, while the
+  // short digest separates parallel attempts against different targets. Two
+  // identical denials or timeouts still collide and are reported once.
+  const categorized = category => `${category}#${fingerprint().slice(0, 16)}`;
+  if (target.test(text) && (failed || /^(?:warning|error):/im.test(text))) return categorized("target_unavailable");
   if (!failed) return "";
-  if (/secret environment|secret path|api[-_ ]key file/i.test(text)) return "secret_policy";
-  if (/permission denied|access denied|not allowed|blocked by|operation not permitted/i.test(text)) return "permission_denied";
-  if (/timed out|deadline exceeded|tool call aborted|signal: (?:sigterm|sigkill|sigint)/i.test(text)) return "terminated";
+  if (/secret environment|secret path|api[-_ ]key file/i.test(text)) return categorized("secret_policy");
+  if (/permission denied|access denied|not allowed|blocked by|operation not permitted/i.test(text)) return categorized("permission_denied");
+  if (/timed out|deadline exceeded|tool call aborted|signal: (?:sigterm|sigkill|sigint)/i.test(text)) return categorized("terminated");
   // Different missing paths and compiler diagnostics are separate evidence.
   // Never send the actual text or the command in the emitted signal.
-  return digest(command + "\0" + text.replace(/\b0x[\da-f]+\b/gi, "<addr>"));
+  return fingerprint();
+}
+
+const FAILURE_KEY = /^(?:secret_policy|permission_denied|terminated|target_unavailable)#[a-f0-9]{16}$/;
+function failureCategory(failure) {
+  const value = String(failure || "");
+  const hashMark = value.indexOf("#");
+  if (hashMark > 0 && /^[a-f0-9]{16}$/.test(value.slice(hashMark + 1))) return value.slice(0, hashMark);
+  return value.length === 64 ? "same diagnostic" : value;
 }
 
 function imageIdentity(blocks) {
@@ -49,7 +62,8 @@ export function createProgressDetector(snapshot, initialRevision) {
   const probes = new Map();
   const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   if (snapshot) {
-    if (hash(snapshot.failure) || ["secret_policy", "permission_denied", "terminated", "target_unavailable"].includes(snapshot.failure)) {
+    if (hash(snapshot.failure) || FAILURE_KEY.test(snapshot.failure) ||
+        ["secret_policy", "permission_denied", "terminated", "target_unavailable"].includes(snapshot.failure)) {
       previous = { failure: snapshot.failure, reported: snapshot.reported === true };
     }
     for (const [map, rows, limit] of [[imagesSeen, snapshot.images, 8], [probes, snapshot.probes, 2]]) {
@@ -133,14 +147,17 @@ export function createProgressDetector(snapshot, initialRevision) {
       if (probes.size > 2) probes.delete(probes.keys().next().value);
       return report ? "superficial_repetition: same probe returned unchanged evidence" : null;
     }
-    if (previous?.failure !== failure) {
+    const legacySame = Boolean(previous?.failure) && !String(previous.failure).includes("#") &&
+      /^(?:secret_policy|permission_denied|terminated|target_unavailable)$/.test(previous.failure) &&
+      String(failure).startsWith(previous.failure + "#");
+    if (previous?.failure !== failure && !legacySame) {
       previous = { failure, reported: false };
       return null;
     }
+    previous.failure = failure;
     if (previous.reported) return null;
     previous.reported = true;
-    const category = failure.length === 64 ? "same diagnostic" : failure;
-    return "repeated_failure_no_progress: " + category;
+    return "repeated_failure_no_progress: " + failureCategory(failure);
   };
   observe.snapshot = () => ({
     failure: previous?.failure || "", reported: previous?.reported === true,

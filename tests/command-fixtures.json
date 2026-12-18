@@ -1,0 +1,333 @@
+{
+  "schema": "jev-command-fixtures/1",
+  "about": "Shared mutation/verification classification fixtures consumed by tests/command_fixtures.rs and bridge/tests/command-fixtures.test.mjs.",
+  "fields": {
+    "mutating": "Rust is_mutating(bash, command) and bridge didMutate({name:'bash'}, command)",
+    "verifier": "Rust is_verifier(command) and bridge verificationKind(command, 0) !== null",
+    "workspace_write": "bridge workspaceWrite('bash', {tool:'bash', command, exit_code:0, mutation: mutationOutcome(...)})"
+  },
+  "cases": [
+    {
+      "id": "mut-black",
+      "command": "python -m black src/app.py",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-black-check",
+      "command": "python -m black --check src/app.py",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-ruff-fix",
+      "command": "python -m ruff check --fix src",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-ruff-format",
+      "command": "python -m ruff format --check src",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-ruff-check",
+      "command": "python -m ruff check src",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-cargo-build",
+      "command": "cargo build",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-cargo-fmt",
+      "command": "cargo fmt",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "ro-cargo-fmt-check",
+      "command": "cargo fmt --check",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ro-git-status",
+      "command": "git status --short",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ro-ls",
+      "command": "ls -la",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ro-echo-test",
+      "command": "echo 'cargo test'",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-test",
+      "command": "cargo test",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-clippy",
+      "command": "cargo clippy --locked",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-merged",
+      "command": "cargo test 2>&1",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-redirect",
+      "command": "cargo test > /tmp/jev-test.log 2>&1",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-workspace-log",
+      "command": "cargo test > test.log",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-pipe",
+      "command": "cargo test 2>&1 | tail",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-help",
+      "command": "cargo test --help",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-cargo-no-run",
+      "command": "cargo test --no-run",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-node-test",
+      "command": "node --test bridge/tests/jev.test.mjs",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-node-verify",
+      "command": "node verify.mjs",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-pytest",
+      "command": "pytest -q",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-python-pytest",
+      "command": "python -m pytest tests",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-npm-test",
+      "command": "npm test",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-go-test",
+      "command": "go test ./...",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-go-list-eq",
+      "command": "go test -list=TestFoo ./...",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-go-list",
+      "command": "go test -list TestFoo ./...",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-go-test-list",
+      "command": "go test -test.list=TestFoo ./...",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-make-test",
+      "command": "make test",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-make-check",
+      "command": "make check",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-make-dry-tail",
+      "command": "make test -n",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-make-dry-head",
+      "command": "make -n test",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "ver-make-dry-redirect",
+      "command": "make test -n > /tmp/jev-make.log",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "read-python-c-json",
+      "command": "python3 -c \"import json; print(json.load(open('a.json')))\"",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "read-python-heredoc",
+      "command": "python3 - <<'PY'\nimport json\nprint(json.load(open('a.json')))\nPY",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "read-python-heredoc-flags",
+      "command": "python3 -B - <<'PY'\nprint(open('a.txt').read())\nPY",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-python-write",
+      "command": "python3 -c \"open('a.txt','w').write('x')\"",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "read-git-status-and-cargo-test",
+      "command": "git status && cargo test",
+      "mutating": true,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "mut-cargo-test-redirect-source",
+      "command": "cargo test > src/main.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-semicolon",
+      "command": "python3 -c \"print(1)\"; touch src/evil.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-and",
+      "command": "python3 -c \"print(1)\" && touch src/evil.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-pipe",
+      "command": "python3 -c \"print(1)\" | tee src/evil.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-path-touch",
+      "command": "python3 -c \"from pathlib import Path; Path('src/evil.rs').touch()\"",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-truncate",
+      "command": "python3 -c \"import os; os.truncate('src/a.rs', 0)\"",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-os-open",
+      "command": "python3 -c \"import os; os.open('src/a.rs', os.O_WRONLY | os.O_CREAT)\"",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "mut-python-script-c",
+      "command": "python3 evil.py -c 'print(1)'",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    }
+  ]
+}

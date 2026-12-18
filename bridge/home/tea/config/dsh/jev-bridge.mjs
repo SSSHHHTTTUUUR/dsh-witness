@@ -25,7 +25,7 @@
 //   ctx.commands.register({ name, description, input, handler }) for /jev.
 //     The handler receives { rawInput, agent }.
 
-import { clipExcerpt, enableDiagnostic, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
+import { clipExcerpt, enableDiagnostic, isPythonInvocation, isReadOnlyPythonCommand, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -59,6 +59,9 @@ const READ_ONLY_TOOLS = new Set([
   "get_file_metadata", "stat", "ls", "view", "inspect", "query", "describe", "show",
 ]);
 const READ_ONLY_NAME = /(?:^|[_-])(?:read|reader|get|list|search|query|inspect|view|find|glob|grep|fetch|status|describe|show|stat|exists|check)(?:$|[_-])/;
+// Carried on replayed background completions without ever entering the JSON
+// body sent to jev-proxy.
+const JOB_START_EPOCH = Symbol("jevJobStartEpoch");
 
 function writeLikeName(name) {
   return !["todo_write", "exit_plan_mode"].includes(name) && WRITE_NAME.test(name);
@@ -98,6 +101,21 @@ export function apply(ctx, config) {
   const remindersOn = config?.verificationReminders !== false;
   const verification = new WeakMap();
   const pending = new Map();
+  // Workspace mutation epochs per agent and the epoch captured when a tool
+  // call was dispatched. A non-mutating result that finishes after a later
+  // mutation may have observed the old workspace and is marked stale.
+  const mutationEpochs = new WeakMap();
+  const dispatchEpochs = new WeakMap();
+  const epochOf = (agent) => (agent && mutationEpochs.get(agent)) || 0;
+  const bumpEpoch = (agent) => {
+    if (agent) mutationEpochs.set(agent, epochOf(agent) + 1);
+  };
+  const pendingKey = (exec) => {
+    const callId = exec?.callId == null ? null : String(exec.callId);
+    if (callId === null) return null;
+    const agentId = typeof exec?.agent?.id === "string" ? exec.agent.id : "";
+    return agentId ? `${agentId}\0${callId}` : callId;
+  };
   const awaitingDispatch = new WeakSet();
   // Background bash launches return a job id immediately; their verifier or
   // mutating command must be replayed when job_output shows the real exit
@@ -177,6 +195,7 @@ export function apply(ctx, config) {
 
   ctx.on("tools/pre-execute", async (exec, next) => {
     awaitingDispatch.add(exec);
+    if (!dispatchEpochs.has(exec)) dispatchEpochs.set(exec, epochOf(exec?.agent));
     rememberPendingCall(registration, exec);
     const denied = localDenyDetail(exec);
     if (denied) {
@@ -203,13 +222,15 @@ export function apply(ctx, config) {
     if (remote.action === "deny") {
       return { kind: "deny", reason: textOr(remote.reason, "Blocked by jev-proxy.") };
     }
-    if (remote.action === "warn" && remote.reason && exec?.callId != null) {
-      pending.set(String(exec.callId), String(remote.reason));
+    const warningKey = pendingKey(exec);
+    if (remote.action === "warn" && remote.reason && warningKey !== null) {
+      pending.set(warningKey, String(remote.reason));
     }
     return decision;
   });
 
   ctx.on("tools/execute", (exec, next) => {
+    dispatchEpochs.set(exec, epochOf(exec?.agent));
     diagnostics.dispatch(exec);
     awaitingDispatch.delete(exec);
     forgetPendingCall(registration, exec);
@@ -224,20 +245,29 @@ export function apply(ctx, config) {
     forgetPendingCall(registration, exec);
     const downstream = await next();
     const notes = [];
-    const callId = exec?.callId;
-    const stashed = callId == null ? undefined : pending.get(String(callId));
-    if (callId != null) pending.delete(String(callId));
+    const warningKey = pendingKey(exec);
+    const stashed = warningKey === null ? undefined : pending.get(warningKey);
+    if (warningKey !== null) pending.delete(warningKey);
     if (stashed) notes.push(userNotice(stashed));
     const toolName = String(exec?.name || "");
-    const resultBody = backgroundJobBody(exec, result, backgroundJobs, backgroundJobsCap, awaitingDispatch.delete(exec));
-    if (resultBody?.mutation && resultBody.mutation !== "unchanged") {
+    const startEpoch = dispatchEpochs.get(exec);
+    const resultBody = backgroundJobBody(
+      exec, result, backgroundJobs, backgroundJobsCap, awaitingDispatch.delete(exec), startEpoch,
+    );
+    const mutatingResult = !!resultBody?.mutation && resultBody.mutation !== "unchanged";
+    const jobEpoch = resultBody?.[JOB_START_EPOCH];
+    const observedEpoch = jobEpoch === undefined ? startEpoch : jobEpoch;
+    const stale = !mutatingResult && observedEpoch !== undefined &&
+      !!exec?.agent && observedEpoch !== epochOf(exec.agent);
+    if (mutatingResult) bumpEpoch(exec.agent);
+    if (mutatingResult) {
       // A verifier started earlier cannot validate a later mutation even if
       // its exit code is collected after that mutation.
       for (const [id, job] of backgroundJobs) {
         if (job.agent === exec.agent && job.verifier) backgroundJobs.delete(id);
       }
     }
-    if (remindersOn && resultBody && exec?.agent) {
+    if (remindersOn && resultBody && exec?.agent && !stale) {
       const current = verification.get(exec.agent) || freshVerification();
       verification.set(
         exec.agent,
@@ -253,7 +283,7 @@ export function apply(ctx, config) {
       const remote = await postJson(
         base,
         "/jev/post-execute",
-        resultBody,
+        stale ? { ...resultBody, stale: true } : resultBody,
         TIMEOUT_MS,
         scopeHeadersFromAgent(exec?.agent),
       );
@@ -1365,7 +1395,7 @@ function resultErrorCode(result) {
 // The launch itself is still forwarded with exit_code null so the spawn is
 // recorded; a later job_output completion is replayed as the original bash
 // command and its real exit code.
-function backgroundJobBody(exec, result, jobs, cap, beforeDispatch) {
+function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch) {
   const name = String(exec?.name || "").toLowerCase();
   const text = resultText(result);
   if (name === "job_output") {
@@ -1375,7 +1405,7 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch) {
       const completion = backgroundCompletion(result?.value?.job, text);
       if (!completion) return null;
       jobs.delete(jobId);
-      return {
+      const body = {
         tool: "bash",
         command: job.command,
         mutated: didMutate({ name: "bash" }, job.command),
@@ -1390,6 +1420,10 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch) {
         output_tail: text.slice(-1500),
         workspace: job.workspace || workspaceOf(),
       };
+      if (job.epoch !== undefined) {
+        Object.defineProperty(body, JOB_START_EPOCH, { value: job.epoch, enumerable: false });
+      }
+      return body;
     }
     return progressBody(exec, result, beforeDispatch);
   }
@@ -1398,7 +1432,7 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch) {
     const jobId = value
       ? (["background", "promoted"].includes(value.kind) ? value.jobId : "")
       : backgroundLaunch(text);
-    if (jobId) rememberBackgroundJob(jobs, cap, jobId, exec);
+    if (jobId) rememberBackgroundJob(jobs, cap, jobId, exec, startEpoch);
   }
   return progressBody(exec, result, beforeDispatch);
 }
@@ -1436,7 +1470,7 @@ function jobIdOf(exec) {
   return "";
 }
 
-function rememberBackgroundJob(jobs, cap, jobId, exec) {
+function rememberBackgroundJob(jobs, cap, jobId, exec, startEpoch) {
   const command = commandOf(exec);
   jobs.delete(jobId);
   jobs.set(jobId, {
@@ -1444,6 +1478,7 @@ function rememberBackgroundJob(jobs, cap, jobId, exec) {
     workspace: workspaceOf(),
     callId: exec.callId,
     agent: exec.agent,
+    epoch: startEpoch,
     verifier: verificationKind(command, 0) !== null,
   });
   while (jobs.size > cap) {
@@ -1457,7 +1492,7 @@ function rememberBackgroundJob(jobs, cap, jobId, exec) {
 // evidence describes. They are not proof either; they simply must not erase
 // a prior green result. Unknown shell commands stay conservative.
 const NON_SOURCE_CARGO = new Set(["build", "check", "clippy", "clean", "doc",
-  "fetch", "update", "install", "metadata", "tree", "vendor", "package", "publish"]);
+  "fetch", "install", "metadata", "tree", "vendor", "package", "publish"]);
 const SAFE_GIT = new Set(["add", "commit", "tag", "push", "fetch", "remote",
   "status", "diff", "log", "show", "rev-parse", "rev-list", "merge-base",
   "ls-files", "blame", "branch", "grep", "ls-tree", "cat-file", "diff-tree",
@@ -1480,14 +1515,17 @@ function nonWorkspaceSegment(segment) {
   }
   if (head === "git") return SAFE_GIT.has(list[1]);
   if (head === "python" || head === "python3") {
-    return list[1] === "-m" && ["pytest", "unittest", "mypy", "ruff", "black"].includes(list[2]);
+    return pythonModuleReadOnly(list);
   }
   if (head === "pytest" || head === "py.test") return true;
   if (["npm", "pnpm", "yarn"].includes(head)) {
     return list[1] === "test" || list[1] === "lint" || (list[1] === "run" &&
       ["test", "check", "lint", "build", "typecheck", "types"].includes(list[2]));
   }
-  if (head === "make") return ["test", "check", "build", "lint"].includes(list[1]);
+  if (head === "make") {
+    if (list.slice(1).some((token) => MAKE_DRY_RUN.has(token))) return true;
+    return ["test", "check", "build", "lint"].includes(list[1]);
+  }
   if (head === "nix") return ["build", "flake", "develop", "shell"].includes(list[1]);
   if (head === "go") return ["test", "vet", "build", "list", "env"].includes(list[1]);
   if (head === "tsc") return list.includes("--noEmit");
@@ -1528,10 +1566,40 @@ function nonWorkspaceCommand(command) {
   return sawVerifier;
 }
 
+function pythonModuleReadOnly(list) {
+  if (list[1] !== "-m") return false;
+  const module = list[2];
+  const rest = list.slice(3);
+  const collectOnly = rest.some((token) =>
+    ["--collect-only", "--co", "--setup-plan", "--fixtures"].includes(token));
+  if (["pytest", "unittest"].includes(module)) return !collectOnly;
+  if (module === "mypy") return true;
+  if (module === "black") return rest.includes("--check") || rest.includes("--diff");
+  if (module === "ruff") {
+    if (rest.includes("--fix") || rest.includes("--fix-only")) return false;
+    if (rest[0] === "format") return rest.includes("--check");
+    return rest[0] === "check";
+  }
+  return false;
+}
+
 function knownSourceWriter(command) {
   const list = unwrapCommandTokens(tokens(stripSinkRedirects(command)));
   const head = baseName(list[0] || "").toLowerCase();
-  if (head === "cargo" && list[1] === "fmt" && !list.includes("--check")) return true;
+  if (head === "cargo") {
+    const sub = list.slice(1).find((token) => !token.startsWith("-") && !token.startsWith("+"));
+    if (["update", "install", "vendor"].includes(sub)) return true;
+    if (sub === "fmt" && !list.includes("--check")) return true;
+  }
+  if ((head === "python" || head === "python3") && list[1] === "-m") {
+    const module = list[2];
+    const rest = list.slice(3);
+    if (module === "black") return !rest.includes("--check") && !rest.includes("--diff");
+    if (module === "ruff") {
+      return rest.includes("--fix") || rest.includes("--fix-only") ||
+        (rest[0] === "format" && !rest.includes("--check"));
+    }
+  }
   if (head === "git" && DESTRUCTIVE_GIT.has(list[1])) return true;
   if (head === "rustfmt") return !list.includes("--check") &&
     !(list.includes("--emit") && list.includes("stdout"));
@@ -1550,6 +1618,18 @@ function temporaryOutput(target) {
     /(?:^|\/)(?:target|node_modules|dist|build)\//.test(text);
 }
 
+function safeOutputRedirectTarget(target) {
+  const text = String(target || "").replace(/^['"]|['"]$/g, "");
+  if (!text) return true;
+  if (temporaryOutput(text)) return true;
+  return text === "log" || /(?:^|\/)[^/]*\.(?:log|out|txt)$/i.test(text);
+}
+
+function unsafeOutputRedirect(command) {
+  const targets = redirectWriteTargets(String(command || ""));
+  return targets.some(target => !safeOutputRedirectTarget(target));
+}
+
 // A concrete workspace write, not merely a successful command. The proxy's
 // changed|unknown|unchanged field remains the protocol signal; diagnostics
 // use this stricter predicate so a build or `git add` cannot erase proof.
@@ -1565,7 +1645,13 @@ export function workspaceWrite(name, body) {
   }
   const command = String(body?.command || "");
   if (!command.trim()) return false;
+  // A call denied before dispatch or aborted has no workspace effect even if
+  // its command text would write; the authoritative outcome is unchanged.
+  if (body?.mutation === "unchanged") return false;
+  if (unsafeOutputRedirect(command)) return true;
   if (knownSourceWriter(command)) return true;
+  if (isReadOnlyPythonCommand(command)) return false;
+  if (isPythonInvocation(command) && verificationKind(command, body?.exit_code) === null) return true;
   const targets = shellWriteTargets(stripSinkRedirects(command)) || [];
   if (targets.some((target) => !temporaryOutput(target))) return true;
   // A proven build/test/staging command does not rewrite the source. Every
@@ -1581,7 +1667,11 @@ export function didMutate(exec, command) {
   const name = String(exec?.name || "").toLowerCase();
   if (EDIT_TOOLS.has(name) || writeLikeName(name)) return true;
   if (!isShell(name) || !command || !command.trim()) return false;
-  return !readOnlyShell(command) || knownSourceWriter(command);
+  if (unsafeOutputRedirect(command)) return true;
+  if (knownSourceWriter(command)) return true;
+  if (isReadOnlyPythonCommand(command)) return false;
+  if (isPythonInvocation(command)) return true;
+  return !readOnlyShell(command);
 }
 
 // One changed|unknown|unchanged classification for the local reminder state
@@ -3771,6 +3861,8 @@ export function noteToolOutcome(state, note) {
 
 export function reminderForStop(state) {
   if (!state || state.reminders >= REMINDER_CAP) return null;
+  // A fresh passing check needs no repeated run, regardless of prior edits.
+  if (state.verification === "passed") return null;
   if (state.verification === "failed" && state.remindedFailure !== failureKey(state)) {
     const command = state.failedCommand || "the check";
     return {
@@ -3778,7 +3870,8 @@ export function reminderForStop(state) {
       text: `Verification failed (exit ${state.failedExit}) for \`${command}\`. This is a failed check, not a missing one. Do not stop on a red result. Fix the failure and rerun that check.`,
     };
   }
-  if (state.optOut || !state.requiresCheck || state.verification !== "none" || state.remindedMissing) {
+  if (state.optOut || !state.requiresCheck || !state.mutated ||
+      state.verification !== "none" || state.remindedMissing) {
     return null;
   }
   const changed = state.mutated
@@ -3851,19 +3944,76 @@ function containsVerifier(command) {
 export function verificationKind(command, exitCode) {
   if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) return null;
   if (hasShellSubstitution(command)) return null;
-  const parts = andParts(stripSinkRedirects(command));
+  // A redirect to a source/workspace target is a write, not a pure check;
+  // only diagnostics/log/temporary sinks may be stripped.
+  if (unsafeOutputRedirect(command)) return null;
+  // Output redirection (including `2>&1`, `>/dev/null`, and `> log`) does
+  // not replace the command's exit status; pipes and `;`/`||` still do.
+  const cleaned = stripOutputRedirects(stripSinkRedirects(command));
+  const parts = andParts(cleaned);
   if (!parts || parts.length === 0) return null;
   let saw = false;
   for (const rawPart of parts) {
-    // `2>&1` and `/dev/null` only merge or discard output; the command's
-    // exit status still covers the verifier.
-    const part = stripSinkRedirects(rawPart);
+    const part = stripOutputRedirects(stripSinkRedirects(rawPart));
     if (!part.trim() || hasRedirect(part)) return null;
     if (segmentVerifier(part, 0)) saw = true;
     else if (!segmentReadOnly(part)) return null;
   }
   if (!saw) return null;
   return exitCode === 0 ? "passed" : "failed";
+}
+
+function stripOutputRedirects(command) {
+  let out = "";
+  const scanner = new QuoteScanner();
+  let i = 0;
+  while (i < command.length) {
+    const { ctx, next } = scanner.step(command, i);
+    if (ctx === "plain") {
+      let j = i;
+      if (command[j] === "&" && command[j + 1] === ">") {
+        j += 1;
+      } else if (/[0-9]/.test(command[j]) && command[j + 1] === ">") {
+        j += 1;
+      }
+      if (command[j] === ">") {
+        // Consume `>`, `>>`, an fd duplication target (`&1`, `&-`), or the
+        // destination word. Quoted destinations are skipped at quote depth.
+        j += 1;
+        if (command[j] === ">") j += 1;
+        if (command[j] === "&") {
+          j += 1;
+          while (j < command.length && /[0-9-]/.test(command[j])) j += 1;
+        } else {
+          while (j < command.length && (command[j] === " " || command[j] === "\t")) j += 1;
+          let quote = null;
+          while (j < command.length) {
+            const ch = command[j];
+            if (quote) {
+              if (ch === "\\" && quote === '"') j += 1;
+              else if (ch === quote) quote = null;
+              j += 1;
+              continue;
+            }
+            if (ch === '"' || ch === "'") {
+              quote = ch;
+              j += 1;
+              continue;
+            }
+            if (/\s/.test(ch) || ";|&()<>".includes(ch)) break;
+            if (ch === "\\") j += 1;
+            j += 1;
+          }
+        }
+        out += " ";
+        i = j;
+        continue;
+      }
+    }
+    out += command.slice(i, next);
+    i = next;
+  }
+  return out;
 }
 
 function andParts(command) {
@@ -3925,15 +4075,52 @@ function segmentVerifier(segment, depth) {
     return !list.some((token) => token === "--listTests" || token === "--list-tests");
   }
   if (head === "go" && list[1] === "test") {
-    return !list.some((token) => token === "-list" || token === "--list");
+    return !list.some((token) =>
+      token === "-list" || token === "--list" ||
+      token.startsWith("-list=") || token.startsWith("--list=") ||
+      token.startsWith("-test.list=") || token.startsWith("--test.list="));
   }
-  if (head === "make" && ["test", "check"].includes(list[1])) return true;
+  if (head === "make") return makeVerifier(list);
   if (head === "python" || head === "python3") {
     if (list[1] !== "-m") return false;
-    return ["pytest", "unittest"].includes(list[2]) &&
-      !list.some((token) => ["--collect-only", "--co", "--setup-plan", "--fixtures"].includes(token));
+    const module = list[2];
+    const rest = list.slice(3);
+    if (["pytest", "unittest"].includes(module)) {
+      return !rest.some((token) => ["--collect-only", "--co", "--setup-plan", "--fixtures"].includes(token));
+    }
+    if (module === "mypy") return true;
+    if (module === "black") return rest.includes("--check") || rest.includes("--diff");
+    if (module === "ruff") {
+      if (rest.includes("--fix") || rest.includes("--fix-only")) return false;
+      if (rest[0] === "format") return rest.includes("--check");
+      return rest[0] === "check";
+    }
+    return false;
   }
+  if (head === "ruff") {
+    if (list.slice(1).includes("--fix") || list.slice(1).includes("--fix-only")) return false;
+    return list[1] === "check" || (list[1] === "format" && list.includes("--check"));
+  }
+  if (head === "black") return list.includes("--check") || list.includes("--diff");
+  if (head === "mypy") return true;
   return false;
+}
+
+const MAKE_DRY_RUN = new Set(["-n", "--dry-run", "--just-print", "--recon", "-q", "--question"]);
+const MAKE_VALUED = new Set(["-C", "--directory", "-f", "--file", "-I", "--include-dir",
+  "-o", "--old-file", "-W", "--what-if", "-j", "--jobs", "-l", "--load-average"]);
+
+function makeVerifier(list) {
+  if (list.slice(1).some((token) => MAKE_DRY_RUN.has(token))) return false;
+  let i = 1;
+  while (i < list.length) {
+    const token = list[i];
+    if (!token.startsWith("-")) break;
+    if (MAKE_VALUED.has(token)) i += 2;
+    else i += 1;
+  }
+  return list.slice(i).some((token) => token === "test" || token === "check") &&
+    (list[i] === "test" || list[i] === "check");
 }
 
 function cargoVerifier(list) {

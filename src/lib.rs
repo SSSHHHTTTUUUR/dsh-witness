@@ -25,7 +25,7 @@ pub use egress::Egress;
 pub use enforce::{local_enforce, Hit};
 pub use http::ProxyApp;
 pub use judge::{parse_verdict, AdvisoryGate, EffectiveAction, Verdict};
-pub use policy::Denial;
+pub use policy::{is_verifier, Denial};
 pub use route::map_upstream;
 pub use splice::{splice_note, SpliceSkip};
 pub use state::{redact, RollingState};
