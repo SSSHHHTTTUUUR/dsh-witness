@@ -25,7 +25,9 @@
 //   ctx.commands.register({ name, description, input, handler }) for /jev.
 //     The handler receives { rawInput, agent }.
 
-import { clipExcerpt, enableDiagnostic, isPythonInvocation, isReadOnlyPythonCommand, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { clipExcerpt, compactObligations, enableDiagnostic, isPythonInvocation, isReadOnlyPythonCommand, normalizeRequirements, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -34,7 +36,41 @@ import { tmpdir } from "node:os";
 import { posix as posixPath } from "node:path";
 
 export const name = "jev-bridge";
+export function classifyAnchorEvidence(selected) {
+  const confirmed = [];
+  const deadEnds = [];
+  for (const entry of selected || []) {
+    if (!entry) continue;
+    const status = String(entry.status || "");
+    if (status === "verified" || (entry.ok === true && !status)) {
+      confirmed.push(entry);
+    } else if (status === "failed" ||
+        (!entry.ok && !["stale", "not_applicable", "unavailable"].includes(status))) {
+      deadEnds.push(entry);
+    }
+  }
+  return { confirmed, deadEnds };
+}
 export const inject = ["tools", "commands"];
+export const BRIDGE_VERSION = "0.2.1";
+function detectRevision() {
+  const environment = process.env.DSH_JEV_BRIDGE_REVISION || process.env.JEV_BRIDGE_REVISION;
+  if (environment && environment.trim()) return environment.trim();
+  try {
+    const root = fileURLToPath(new URL("../../../../../", import.meta.url));
+    const git = (args) => execFileSync("git", ["-C", root, ...args], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const head = git(["rev-parse", "--short", "HEAD"]);
+    if (!head) return "unknown";
+    const dirty = git(["status", "--porcelain", "--untracked-files=no"]);
+    return dirty ? `${head}-dirty` : head;
+  } catch {
+    return "unknown";
+  }
+}
+
+export const BRIDGE_REVISION = detectRevision();
 
 const TIMEOUT_MS = 2500;
 // Fire-and-forget denial audit posts must never hold a guarded call.
@@ -151,7 +187,22 @@ export function apply(ctx, config) {
   // review — without it the route 403s and the assess path is dead in
   // every real deployment, failing closed to the human answerer).
   registration.controlToken = controlToken;
+  const configuredMeta = config?.metadata && typeof config.metadata === "object"
+    ? config.metadata : {};
+  registration.metadata = {
+    bridge_version: String(configuredMeta.bridge_version || process.env.DSH_JEV_BRIDGE_VERSION || BRIDGE_VERSION),
+    bridge_revision: String(configuredMeta.bridge_revision || process.env.DSH_JEV_BRIDGE_REVISION || BRIDGE_REVISION),
+    model: String(configuredMeta.model || process.env.DSH_JEV_MODEL || "unknown"),
+    reasoning_effort: String(configuredMeta.reasoning_effort || configuredMeta.effort ||
+      process.env.DSH_JEV_EFFORT || ""),
+    compaction: configuredMeta.compaction && typeof configuredMeta.compaction === "object"
+      ? configuredMeta.compaction : null,
+    pruner: configuredMeta.pruner && typeof configuredMeta.pruner === "object"
+      ? configuredMeta.pruner : null,
+    profile: String(configuredMeta.profile || ""),
+  };
   const diagnostics = taskDiagnostics(registration);
+  const compaction = createCompactionRuntime(registration, controlToken, diagnostics);
 
   // Bridge-local denial audit trail (design A5): fire-and-forget, bounded
   // payload (never argument content), silently dropped when the proxy is
@@ -260,6 +311,7 @@ export function apply(ctx, config) {
     const stale = !mutatingResult && observedEpoch !== undefined &&
       !!exec?.agent && observedEpoch !== epochOf(exec.agent);
     if (mutatingResult) bumpEpoch(exec.agent);
+    compaction.observeTool(exec, result, resultBody, stale);
     if (mutatingResult) {
       // A verifier started earlier cannot validate a later mutation even if
       // its exit code is collected after that mutation.
@@ -332,7 +384,7 @@ export function apply(ctx, config) {
     }
     if (base) {
       const generation = ++registration.generation;
-      registration.inFlight = loadToolConfig(base).then(
+      registration.inFlight = loadToolConfig(base, registration.metadata).then(
         (remote) => {
           if (generation === registration.generation) {
             registration.config = { ...registration.config, ...remote };
@@ -377,18 +429,32 @@ export function apply(ctx, config) {
       .join("\n")
       .trim();
     const decision = typeof next === "function" ? next() : undefined;
-    if (!userText || !payload?.agent) return diagnostics.inject(payload?.agent, decision, payload?.turn);
-    if (remindersOn) verification.set(payload.agent, noteUserInstruction(userText));
+    if (userText && payload?.agent) compaction.recordGoal(payload.agent, userText);
+    if (!userText || !payload?.agent) {
+      const injected = diagnostics.inject(payload?.agent, decision, payload?.turn);
+      if (injected && typeof injected.then === "function") {
+        return injected.then((step) => compaction.deliver(payload?.agent, step));
+      }
+      return compaction.deliver(payload?.agent, injected);
+    }
+    if (remindersOn) {
+      const key = `${payload.turn ?? ""}:${userText}`;
+      const current = verification.get(payload.agent);
+      if (!current || current.instructionKey !== key) {
+        verification.set(payload.agent, { ...noteUserInstruction(userText), instructionKey: key });
+      }
+    }
     // Normally DSH awaits tool discovery first. Also handle hosts that
     // propose the first step concurrently with the initial config fetch.
     return Promise.all([decision, waitForConfig(registration, payload.signal)]).then(([step, ready]) => {
       if (ready && step?.kind === "enter") diagnostics.begin(payload.agent, userText, payload.step, payload.turn);
-      return step;
+      return compaction.deliver(payload.agent, step);
     });
   });
 
   ctx.on("session/event", (session, event) => {
     if (event.type === "assistant/message") diagnostics.claim(session, event.data.message);
+    compaction.observeEvent(session, event);
   });
 
   // Worker chat requests. Side requests (session titles, compaction) set
@@ -411,6 +477,7 @@ export function apply(ctx, config) {
   // session id still has its verification state.
   ctx.on("agent/disposed", (payload) => {
     diagnostics.clear(payload?.agent);
+    compaction.dispose(payload?.agent);
     const scope = scopeHeadersFromAgent(payload?.agent);
     if (!base || !scope) return;
     postJson(base, "/jev/release", {}, TIMEOUT_MS, scope).catch(() => {});
@@ -1901,8 +1968,11 @@ function bridgeWarning(ctx, message) {
   else console.warn(line);
 }
 
-async function loadToolConfig(base) {
-  const response = await fetch(`${base}/jev/config`, { redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
+async function loadToolConfig(base, metadata = null) {
+  const headers = metadata ? { "x-jev-bridge-meta": JSON.stringify(metadata) } : undefined;
+  const response = await fetch(`${base}/jev/config`, {
+    redirect: "error", headers, signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const config = await response.json();
   if (!config || typeof config !== "object" || Array.isArray(config)) {
@@ -4647,6 +4717,55 @@ function taskDiagnostics(registration) {
       const task = tasks.get(session);
       if (task) task.claim = diagnosticText(messageText(message), 4000);
     },
+    anchorState(agent) {
+      const task = tasks.get(key(agent));
+      if (!task || task.cancelled) return null;
+      const activeEvidence = (task.evidence || []).filter(entry => entry && entry.status !== "stale");
+      const selected = selectEvidence({ ...task, evidence: activeEvidence }, [], "context");
+      const { confirmed, deadEnds } = classifyAnchorEvidence(selected);
+      const specs = prioritizedRequirements(
+        task.requirementSpecs?.length ? task.requirementSpecs : task.requirements || [],
+        task.outcome,
+      );
+      const openChecks = (task.outcome?.items || [])
+        .filter(item => item && !["verified", "pass", "not_applicable"].includes(String(item.status || "")))
+        .slice(0, 6)
+        .map(item => ({
+          item: String(item.item ?? item.requirement ?? ""),
+          status: String(item.status || "unverified"),
+          feedback: String(item.feedback || ""),
+        }));
+      return {
+        goal: String(task.goal || ""),
+        partial: task.partial === true,
+        requirements: specs.map(spec => ({
+          id: String(spec.id || ""),
+          kind: String(spec.kind || ""),
+          text: String(spec.text || ""),
+        })).slice(0, 8),
+        plan: String(task.plan || ""),
+        workerPlan: String(task.workerPlan || ""),
+        planStatus: String(task.planStatus || ""),
+        outcome: task.outcome ? {
+          status: String(task.outcome.status || ""),
+          items: (task.outcome.items || []).map(item => ({
+            requirement_id: item.requirement_id,
+            status: item.status,
+          })),
+        } : null,
+        confirmed: confirmed.slice(0, 6).map(entry => ({
+          tool: String(entry.tool || ""),
+          text: String(entry.text || ""),
+          status: String(entry.status || "verified"),
+        })),
+        deadEnds: deadEnds.slice(0, 6).map(entry => ({
+          tool: String(entry.tool || ""),
+          text: String(entry.text || ""),
+          status: String(entry.status || "unverified"),
+        })),
+        openChecks,
+      };
+    },
     control(agent, command) {
       if (!agent) return;
       if (command === "status") return;
@@ -4713,4 +4832,718 @@ function taskDiagnostics(registration) {
       ].filter(Boolean);
     },
   };
+}
+
+/** Compact usage counters from a DSH assistant or compaction summary event. */
+function compactionUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const number = (...keys) => {
+    for (const key of keys) {
+      if (typeof usage[key] === "number" && Number.isFinite(usage[key])) return usage[key];
+    }
+    return null;
+  };
+  const input = number("inputTokens", "input_tokens");
+  const cacheRead = number("cacheReadTokens", "cache_read_tokens");
+  const cacheWrite = number("cacheWriteTokens", "cache_write_tokens");
+  const output = number("outputTokens", "output_tokens");
+  const total = number("totalTokens", "total_tokens");
+  if (input === null && cacheRead === null && cacheWrite === null && output === null && total === null) return null;
+  const prompt = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  return { input, cacheRead, cacheWrite, output, total, prompt };
+}
+
+function compactionSummaryChars(summary) {
+  if (!Array.isArray(summary)) return 0;
+  let chars = 0;
+  for (const block of summary) {
+    if (typeof block === "string") chars += block.length;
+    else if (block && block.type === "text" && typeof block.text === "string") chars += block.text.length;
+  }
+  return chars;
+}
+
+function compactionEventBlocks(event) {
+  const data = event?.data || {};
+  const content = event?.type === "user/message"
+    ? data.content
+    : event?.type === "assistant/message" || event?.type === "tool/result"
+      ? data.message?.content ?? data.content
+      : undefined;
+  return Array.isArray(content) ? content : [];
+}
+
+function compactionSurfaceImages(session) {
+  try {
+    const nodes = session?.surface?.nodes;
+    if (!Array.isArray(nodes) || typeof session?.eventAt !== "function") return null;
+    let images = 0;
+    for (const seq of nodes) {
+      const event = session.eventAt(seq);
+      if (!event || typeof event.then === "function") continue;
+      for (const block of compactionEventBlocks(event)) {
+        if (block && block.type === "image") images += 1;
+      }
+    }
+    return images;
+  } catch {
+    return null;
+  }
+}
+
+function compactionNumber(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function compactionKey(value) {
+  return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 16);
+}
+
+function compactionPlanLines(raw, maxBytes, maxItems = 4) {
+  if (!raw) return "";
+  let items = Array.isArray(raw) ? raw : null;
+  if (!items && typeof raw === "string" && raw.trim().startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      // Treat a non-JSON plan as free-form text below.
+    }
+  }
+  if (items) {
+    const lines = [];
+    for (const item of items.slice(0, maxItems * 2)) {
+      const text = typeof item === "string" ? item : item?.content ?? item?.title ?? item?.text ?? item?.task ?? "";
+      const status = typeof item === "object" && item ? item.status ?? item.state ?? "" : "";
+      if (!String(text || "").trim()) continue;
+      const cleanText = diagnosticText(String(text).replace(/\s+/g, " ").trim(), 120);
+      const cleanStatus = status ? `[${diagnosticText(String(status), 24)}] ` : "";
+      lines.push(`- ${cleanStatus}${cleanText}`);
+      if (lines.length >= maxItems) break;
+    }
+    if (lines.length) return clipUtf8(lines.join("\n"), maxBytes);
+  }
+  return diagnosticText(String(raw || "").replace(/\r/g, "").trim(), maxBytes);
+}
+
+/** Put active critical obligations ahead of ordinary requirements. */
+function prioritizedRequirements(raw, verdict = null) {
+  const normalized = normalizeRequirements(raw);
+  if (!normalized.length) return [];
+  const obligations = compactObligations(normalized, verdict);
+  const critical = [...obligations.constraints, ...obligations.open];
+  const criticalIds = new Set(critical.map(item => item.id));
+  return [...critical, ...normalized.filter(spec => !criticalIds.has(spec.id))];
+}
+
+/**
+ * Build the post-compaction anchor from the active diagnostics task (when
+ * present) and the bridge's independent per-session observations.
+ */
+export function buildCompactionAnchor({ compactionId = "", task = null, local = null } = {}) {
+  const clean = (value, bytes) => diagnosticText(String(value ?? ""), bytes);
+  const flat = (value, bytes) => clean(String(value ?? "").replace(/\s+/g, " ").trim(), bytes);
+  const goal = flat(task?.goal || local?.goal || "", 420);
+  const goalShort = flat(task?.goal || local?.goal || "", 130);
+  const partial = task?.partial === true || local?.partial === true;
+  const requirements = prioritizedRequirements(
+    Array.isArray(task?.requirements) ? task.requirements : [],
+    task?.outcome || null,
+  );
+  const requirementLines = [];
+  for (const requirement of requirements.slice(0, 4)) {
+    if (typeof requirement === "string") {
+      const text = flat(requirement, 145);
+      if (text) requirementLines.push(`- ${text}`);
+      continue;
+    }
+    if (!requirement || typeof requirement !== "object") continue;
+    const text = flat(requirement.text || requirement.requirement || requirement.description || "", 115);
+    if (!text) continue;
+    const id = requirement.id ? `${flat(requirement.id, 24)}: ` : "";
+    const kind = requirement.kind ? ` (${flat(requirement.kind, 24)})` : "";
+    requirementLines.push(`- ${id}${text}${kind}`);
+  }
+  if (requirementLines.length === 0 && goalShort) {
+    requirementLines.push(`- Complete the current goal: ${goalShort}`);
+  }
+  const planRaw = task?.workerPlan || task?.plan || local?.plan || "";
+  const plan = compactionPlanLines(planRaw, 420, 4);
+  const planLines = plan
+    ? plan.split(/\r?\n/).slice(0, 4).map(line => {
+      const clipped = clipUtf8(line, 120);
+      return /^\s*(?:[-*]|\d+[.)])\s/.test(clipped) ? clipped : `- ${clipped}`;
+    })
+    : [];
+  const taskConfirmed = Array.isArray(task?.confirmed) && task.confirmed.length ? task.confirmed : null;
+  const localConfirmed = Array.isArray(local?.evidence) ? local.evidence : [];
+  const evidenceRank = { check: 0, change: 1, observation: 2 };
+  const confirmedSource = taskConfirmed
+    ? taskConfirmed.slice(0, 4)
+    : [...localConfirmed].reverse()
+      .sort((left, right) => (evidenceRank[left?.kind] ?? 2) - (evidenceRank[right?.kind] ?? 2))
+      .slice(0, 4);
+  const confirmedLines = confirmedSource.map(entry => {
+    const text = flat(entry?.text || "", 170);
+    if (!text) return "";
+    const tool = flat(entry?.tool || entry?.kind || "evidence", 30);
+    const kind = entry?.kind && !["check", "change", "observation"].includes(entry.kind)
+      ? `[${flat(entry.kind, 18)}] ` : entry?.kind === "change" ? "[change] " : "";
+    return `- ${kind}[${tool}] ${text}`;
+  }).filter(Boolean);
+  const taskDeadEnds = Array.isArray(task?.deadEnds) && task.deadEnds.length ? task.deadEnds : null;
+  const localDeadEnds = Array.isArray(local?.failures) ? local.failures : [];
+  const deadRank = { failed_check: 0, failure: 1 };
+  const deadSource = taskDeadEnds
+    ? taskDeadEnds.slice(0, 3)
+    : [...localDeadEnds].reverse()
+      .sort((left, right) => (deadRank[left?.kind] ?? 1) - (deadRank[right?.kind] ?? 1))
+      .slice(0, 3);
+  const deadLines = deadSource.map(entry => {
+    const text = flat(entry?.text || "", 160);
+    if (!text) return "";
+    const tool = flat(entry?.tool || "tool", 30);
+    const status = entry?.kind === "failed_check" ? "[failed check] " : "";
+    return `- ${status}[${tool}] ${text}`;
+  }).filter(Boolean);
+  const openLines = (Array.isArray(task?.openChecks) ? task.openChecks : []).slice(0, 2).map(item => {
+    if (!item) return "";
+    const status = flat(item.status || "unverified", 24);
+    const label = flat(item.item || "", 90);
+    const feedback = flat(item.feedback || "", 60);
+    if (!label) return "";
+    return `- ${status}: ${label}${feedback ? ` — ${feedback}` : ""}`;
+  }).filter(Boolean);
+  const lines = [
+    `[jev] Post-compaction anchor (compaction ${flat(compactionId || "unknown", 80)}). The summary above is background; resume from the current workspace, re-read files before editing, and do not repeat dead ends without new evidence.`,
+    `Goal${partial ? " (partial)" : ""}: ${goal || "(not captured)"}`,
+    "Obligations:",
+    ...(requirementLines.length ? requirementLines : ["- (none recorded)"]),
+    "Plan:",
+    ...(planLines.length ? planLines : ["- (none recorded)"]),
+    "Confirmed evidence (current workspace):",
+    ...(confirmedLines.length ? confirmedLines : ["- (none recorded; re-check before claiming completion)"]),
+    "Dead ends / do not repeat without new evidence:",
+    ...(deadLines.length ? deadLines : ["- (none recorded)"]),
+    "Open checks:",
+    ...(openLines.length ? openLines : ["- (none recorded)"]),
+  ];
+  let text = lines.join("\n");
+  if (Buffer.byteLength(text, "utf8") > 3500) {
+    const marker = "\n[anchor truncated]";
+    text = clipUtf8(text, 3500 - Buffer.byteLength(marker, "utf8")) + marker;
+  }
+  return {
+    text,
+    counts: {
+      obligations: requirementLines.length,
+      confirmed: confirmedLines.length,
+      deadEnds: deadLines.length,
+      openChecks: openLines.length,
+      goalChars: Buffer.byteLength(goal, "utf8"),
+      planChars: Buffer.byteLength(plan, "utf8"),
+      bytes: Buffer.byteLength(text, "utf8"),
+    },
+  };
+}
+
+function compactionAnchorNotice(text) {
+  const raw = String(text || "").trim();
+  const flat = raw.replace(/\s+/g, " ");
+  const summary = flat.length > 117 ? `${flat.slice(0, 117)}...` : flat;
+  return Object.freeze({
+    id: randomUUID(),
+    role: "user",
+    content: Object.freeze([{ type: "text", text: raw }]),
+    source: Object.freeze({ kind: "jev-bridge", form: "compaction-anchor", summary }),
+  });
+}
+
+/**
+ * Per-session compaction lifecycle, post-compaction anchor queue and local
+ * telemetry. Independent of automatic diagnostics so it also covers staged
+ * and headless sessions.
+ */
+function createCompactionRuntime(registration, controlToken, diagnostics) {
+  const states = new WeakMap();
+  const MAX_TELEMETRY = 32;
+  const MAX_EVIDENCE = 8;
+  const MAX_FAILURES = 6;
+
+  function sessionOf(subject) {
+    return subject?.session && typeof subject.session === "object" ? subject.session : subject;
+  }
+
+  function stateFor(subject) {
+    const session = sessionOf(subject);
+    if (!session || typeof session !== "object") return null;
+    let state = states.get(session);
+    if (!state) {
+      state = {
+        goal: "",
+        partial: false,
+        plan: "",
+        evidence: [],
+        failures: [],
+        active: null,
+        pruneBurst: { count: 0, tokens: 0, firstSeq: null, lastSeq: null },
+        pendingAnchor: null,
+        pendingUsage: null,
+        offloads: 0,
+        telemetry: [],
+      };
+      states.set(session, state);
+    }
+    return state;
+  }
+
+  function metadata() {
+    const meta = { ...(registration.metadata || {}) };
+    const flags = registration.config || {};
+    if (typeof flags.workflow_mode === "string") meta.workflow_mode = flags.workflow_mode;
+    meta.automatic_diagnostics = flags.automatic_diagnostics === true;
+    if (typeof flags.mode === "string") meta.mode = flags.mode;
+    if (typeof flags.proxy_version === "string") meta.proxy_version = flags.proxy_version;
+    if (typeof flags.proxy_revision === "string") meta.proxy_revision = flags.proxy_revision;
+    return meta;
+  }
+
+  function telemetryHeaders(subject) {
+    let headers = null;
+    if (subject?.session && typeof subject.session === "object") {
+      headers = scopeHeadersFromAgent(subject);
+    } else if (subject && typeof subject === "object" && typeof subject.id === "string" && subject.id) {
+      headers = scopeHeaderMap(subject.id, subject.id);
+    }
+    if (!headers || !headers["x-jev-session"] || !headers["x-jev-agent"]) return null;
+    if (controlToken) headers["x-jev-control-token"] = controlToken;
+    return headers;
+  }
+
+  function emit(subject, state, event, options = {}) {
+    const reason = clipUtf8(diagnosticText(String(options.reason || ""), 512), 512);
+    const detail = clipUtf8(diagnosticText(String(options.detail || ""), 500), 500);
+    const record = {
+      ...(options.fields || {}),
+      event,
+      at: Date.now(),
+      reason,
+      detail,
+    };
+    if (state) {
+      state.telemetry.push(record);
+      if (state.telemetry.length > MAX_TELEMETRY) state.telemetry.shift();
+    }
+    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || !registration.base) return record;
+    const headers = telemetryHeaders(subject);
+    if (!headers) return record;
+    const payload = {
+      diagnostic_id: "compaction",
+      event,
+      kind: "compaction",
+      trigger: clipUtf8(diagnosticText(String(options.trigger || "compaction"), 128), 128),
+      reason,
+      detail,
+      metadata: metadata(),
+    };
+    void postJson(registration.base, "/jev/diagnostic-event", payload, 1000, headers).catch(() => {});
+    return record;
+  }
+
+  function recordGoal(subject, text) {
+    const state = stateFor(subject);
+    const clean = diagnosticText(String(text || "").replace(/\s+/g, " ").trim(), 1200);
+    if (state && clean) state.goal = clean;
+  }
+
+  function addEvidence(state, entry) {
+    const fingerprint = compactionKey(`${entry.kind}\0${entry.tool}\0${entry.text}`);
+    state.evidence = state.evidence.filter(item => item.fingerprint !== fingerprint);
+    state.evidence.push({ ...entry, fingerprint });
+    if (state.evidence.length > MAX_EVIDENCE) state.evidence.shift();
+  }
+
+  function addFailure(state, entry) {
+    const fingerprint = compactionKey(`${entry.kind}\0${entry.tool}\0${entry.text}`);
+    state.failures = state.failures.filter(item => item.fingerprint !== fingerprint);
+    state.failures.push({ ...entry, fingerprint });
+    if (state.failures.length > MAX_FAILURES) state.failures.shift();
+  }
+
+  function observeTool(exec, result, body, stale = false) {
+    if (!exec?.agent || !body) return;
+    const toolName = String(body.tool || exec.name || "").toLowerCase();
+    if (toolName.startsWith("jev_")) return;
+    const state = stateFor(exec.agent);
+    if (!state) return;
+    const args = argsOf(exec);
+    if (toolName === "todo_write" || toolName === "exit_plan_mode") {
+      if (result?.isError !== true) {
+        const raw = args.plan || JSON.stringify(args.todos);
+        if (raw) state.plan = diagnosticText(raw, 2000);
+      }
+      return;
+    }
+    if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") return;
+    // A result produced before a later mutation observed the old workspace;
+    // it must neither add proof nor erase a dead end.
+    if (stale) return;
+    const failed = result?.isError === true ||
+      (typeof body.exit_code === "number" && body.exit_code !== 0);
+    // A background launch has no exit status yet; it neither proves the
+    // command nor invalidates current evidence until job_output completes.
+    if (!failed && isShell(body.tool) && body.exit_code === null) return;
+    const verifier = isShell(body.tool) && verificationKind(body.command, body.exit_code) !== null;
+    const write = workspaceWrite(body.tool, body);
+    if (write) {
+      state.evidence = [];
+    }
+    const excerpt = diagnosticText(String(body.output_tail || "").replace(/\s+/g, " ").trim(), 220);
+    const code = typeof body.exit_code === "number" ? ` [exit ${body.exit_code}]` : "";
+    const operands = fsOperands(exec).join(" ");
+    const label = body.command || operands || body.tool || toolName;
+    const failureLabel = diagnosticText(label, 380);
+    if (failed) {
+      const kind = verifier ? "failed_check" : "failure";
+      addFailure(state, {
+        kind,
+        tool: body.tool || toolName,
+        label: failureLabel,
+        text: diagnosticText(`${label}${code}${excerpt ? ` :: ${excerpt}` : ""}`, 420),
+      });
+      return;
+    }
+    if (verifier) {
+      state.failures = state.failures.filter(item => {
+        if (item?.label) return item.label !== failureLabel;
+        return !String(item?.text || "").startsWith(failureLabel);
+      });
+    }
+    if (write) {
+      addEvidence(state, {
+        kind: "change",
+        tool: body.tool || toolName,
+        text: diagnosticText(`changed ${operands || body.command || body.tool || toolName}`, 380),
+      });
+      return;
+    }
+    if (verifier) {
+      addEvidence(state, {
+        kind: "check",
+        tool: body.tool || toolName,
+        text: diagnosticText(`${label} [exit 0]${excerpt ? ` — ${excerpt}` : ""}`, 380),
+      });
+      return;
+    }
+    if ((isFsOrSearchTool(body.tool) && !EDIT_TOOLS.has(toolName)) ||
+        toolName === "web_fetch" || toolName === "read_image") {
+      const target = operands || label;
+      if (target) {
+        addEvidence(state, {
+          kind: "observation",
+          tool: body.tool || toolName,
+          text: diagnosticText(`${toolName} ${target}`, 260),
+        });
+      }
+    }
+  }
+
+  function resetPruneBurst(state) {
+    state.pruneBurst = { count: 0, tokens: 0, firstSeq: null, lastSeq: null };
+  }
+
+  function flushPruneOnly(subject, state, triggerReason = "next_event") {
+    const burst = state.pruneBurst;
+    if (!burst || burst.count <= 0) return;
+    resetPruneBurst(state);
+    const tokens = Math.round(burst.tokens);
+    const detail = `prunes=${burst.count} shadowed_tokens=${tokens} first_seq=${burst.firstSeq ?? "-"} last_seq=${burst.lastSeq ?? "-"} offloads=${state.offloads}`;
+    emit(subject, state, "compaction_prune_only", {
+      trigger: "session_event",
+      reason: `prunes=${burst.count} shadowed_tokens=${tokens}`,
+      detail,
+      fields: {
+        reason: triggerReason,
+        pruneCount: burst.count,
+        pruneTokens: tokens,
+        firstSeq: burst.firstSeq,
+        lastSeq: burst.lastSeq,
+        offloads: state.offloads,
+      },
+    });
+  }
+
+  function queueAnchor(session, state, { compactionId, endSeq, summary }) {
+    const task = diagnostics?.anchorState ? diagnostics.anchorState(session) : null;
+    if (!task && !state.goal && !state.plan && !state.evidence.length && !state.failures.length) return;
+    if (state.pendingAnchor) {
+      const previous = state.pendingAnchor;
+      emit(session, state, "compaction_anchor", {
+        trigger: "session_event",
+        reason: `overwritten pending=${clipUtf8(previous.compactionId, 80)}`,
+        detail: `delivered=0 overwritten=1 compaction_id=${clipUtf8(previous.compactionId, 80)} superseded_by=${clipUtf8(compactionId, 80)}`,
+        fields: {
+          compactionId: previous.compactionId,
+          delivered: false,
+          reason: "overwritten",
+          bytes: previous.bytes,
+          counts: previous.counts,
+        },
+      });
+    }
+    const { text, counts } = buildCompactionAnchor({ compactionId, task, local: state });
+    const bytes = Buffer.byteLength(text, "utf8");
+    state.pendingAnchor = {
+      compactionId,
+      endSeq,
+      text,
+      bytes,
+      counts: { ...counts, bytes },
+      queuedAt: Date.now(),
+    };
+  }
+
+  function observeEvent(session, event) {
+    if (!session || typeof session !== "object" || !event || typeof event !== "object") return;
+    const state = stateFor(session);
+    if (!state) return;
+    const type = event.type;
+    const data = event.data || {};
+    if (type === "user/message") {
+      if (data.source?.kind === "user") recordGoal(session, messageText({ content: data.content }));
+      if (!state.active) flushPruneOnly(session, state, "user_message");
+      return;
+    }
+    if (type === "assistant/message") {
+      if (!state.active) flushPruneOnly(session, state, "assistant_message");
+      if (state.pendingUsage) {
+        const pending = state.pendingUsage;
+        state.pendingUsage = null;
+        const usage = compactionUsage(data.usage);
+        if (usage) {
+          emit(session, state, "compaction_usage", {
+            trigger: "session_event",
+            reason: `compaction=${clipUtf8(pending.compactionId, 80)} prompt_tokens=${usage.prompt} output_tokens=${usage.output ?? 0}`,
+            detail: `compaction_id=${clipUtf8(pending.compactionId, 80)} prompt_tokens=${usage.prompt} input_tokens=${usage.input ?? "-"} cache_read_tokens=${usage.cacheRead ?? "-"} cache_write_tokens=${usage.cacheWrite ?? "-"} output_tokens=${usage.output ?? "-"} total_tokens=${usage.total ?? "-"}`,
+            fields: {
+              compactionId: pending.compactionId,
+              promptTokens: usage.prompt,
+              inputTokens: usage.input,
+              cacheReadTokens: usage.cacheRead,
+              cacheWriteTokens: usage.cacheWrite,
+              outputTokens: usage.output,
+              totalTokens: usage.total,
+            },
+          });
+        }
+      }
+      return;
+    }
+    if (type === "todo/write") {
+      if (!state.active) flushPruneOnly(session, state, "todo_write");
+      if (Array.isArray(data.todos)) state.plan = diagnosticText(JSON.stringify(data.todos), 2000);
+      return;
+    }
+    if (type === "tool/result") return;
+    if (type === "compaction/prune") {
+      const tokens = compactionNumber(data.shadowedTokenCount);
+      const seq = typeof event.seq === "number" ? event.seq : null;
+      if (state.active) {
+        state.active.pruneCount += 1;
+        state.active.pruneTokens += tokens;
+        return;
+      }
+      const burst = state.pruneBurst;
+      burst.count += 1;
+      burst.tokens += tokens;
+      if (burst.firstSeq === null) burst.firstSeq = seq;
+      burst.lastSeq = seq;
+      return;
+    }
+    if (type === "compaction/start") {
+      const burst = state.pruneBurst;
+      state.active = {
+        compactionId: String(data.compactionId || ""),
+        sourceCommandId: data.sourceCommandId ? String(data.sourceCommandId) : "",
+        startSeq: typeof event.seq === "number" ? event.seq : null,
+        pruneCount: burst.count,
+        pruneTokens: burst.tokens,
+        summary: null,
+      };
+      resetPruneBurst(state);
+      return;
+    }
+    if (type === "compaction/summary") {
+      if (!state.active) {
+        const burst = state.pruneBurst;
+        state.active = {
+          compactionId: String(data.compactionId || ""),
+          sourceCommandId: data.sourceCommandId ? String(data.sourceCommandId) : "",
+          startSeq: null,
+          pruneCount: burst.count,
+          pruneTokens: burst.tokens,
+          summary: null,
+        };
+        resetPruneBurst(state);
+      }
+      state.active.summary = {
+        compactionId: String(data.compactionId || state.active.compactionId || ""),
+        summarySeq: typeof event.seq === "number" ? event.seq : null,
+        summaryChars: compactionSummaryChars(data.summary),
+        summaryBlocks: Array.isArray(data.summary) ? data.summary.length : 0,
+        shadowedTokens: compactionNumber(data.shadowedTokenCount),
+        shadowedNodes: Array.isArray(data.shadowedSeqs) ? data.shadowedSeqs.length : 0,
+        rangeStart: data.shadowedRange?.start ?? null,
+        rangeEnd: data.shadowedRange?.end ?? null,
+        provider: typeof data.provider === "string" ? clipUtf8(data.provider, 80) : "",
+        model: typeof data.model === "string" ? clipUtf8(data.model, 120) : "",
+        maxTokens: typeof data.maxTokens === "number" ? data.maxTokens : null,
+        usage: compactionUsage(data.usage),
+      };
+      if (data.compactionId) state.active.compactionId = String(data.compactionId);
+      return;
+    }
+    if (type === "compaction/end") {
+      const active = state.active || {
+        compactionId: String(data.compactionId || ""),
+        sourceCommandId: "",
+        startSeq: null,
+        pruneCount: state.pruneBurst.count,
+        pruneTokens: state.pruneBurst.tokens,
+        summary: null,
+      };
+      state.active = null;
+      if (!active.summary && !data.error) return;
+      resetPruneBurst(state);
+      const summary = active.summary;
+      const error = data.error ? diagnosticText(String(data.error), 120) : "";
+      const ok = Boolean(summary) && !error;
+      const endSeq = typeof event.seq === "number" ? event.seq : null;
+      const images = compactionSurfaceImages(session);
+      const compactionId = String(summary?.compactionId || active.compactionId || "");
+      const usage = summary?.usage || {};
+      if (summary) {
+        const detail = [
+          `ok=${ok ? 1 : 0}`,
+          error ? `error=${error}` : "",
+          `compaction_id=${clipUtf8(compactionId, 48)}`,
+          `start_seq=${active.startSeq ?? "-"} summary_seq=${summary.summarySeq ?? "-"} end_seq=${endSeq ?? "-"}`,
+          `shadowed_tokens=${summary.shadowedTokens} shadowed_nodes=${summary.shadowedNodes}`,
+          `summary_chars=${summary.summaryChars}`,
+          `prunes=${active.pruneCount} prune_tokens=${Math.round(active.pruneTokens)}`,
+          typeof usage.prompt === "number" ? `prompt_tokens=${usage.prompt}` : "",
+          typeof usage.input === "number" ? `input_tokens=${usage.input}` : "",
+          typeof usage.cacheRead === "number" ? `cache_read_tokens=${usage.cacheRead}` : "",
+          typeof usage.cacheWrite === "number" ? `cache_write_tokens=${usage.cacheWrite}` : "",
+          typeof usage.output === "number" ? `output_tokens=${usage.output}` : "",
+          typeof usage.total === "number" ? `total_tokens=${usage.total}` : "",
+          `provider=${clipUtf8(summary.provider, 28) || "-"} model=${clipUtf8(summary.model, 40) || "-"} max_tokens=${summary.maxTokens ?? "-"}`,
+          images !== null ? `retained_images=${images}` : "",
+          `offloads=${state.offloads}`,
+        ].filter(Boolean).join(" ");
+        emit(session, state, "compaction_summary", {
+          trigger: "session_event",
+          reason: `ok=${ok ? 1 : 0} shadowed_tokens=${summary.shadowedTokens} summary_chars=${summary.summaryChars} prunes=${active.pruneCount}${error ? ` error=${error}` : ""}`,
+          detail,
+          fields: {
+            compactionId,
+            ok,
+            shadowedTokens: summary.shadowedTokens,
+            shadowedNodes: summary.shadowedNodes,
+            summaryChars: summary.summaryChars,
+            pruneCount: active.pruneCount,
+            pruneTokens: Math.round(active.pruneTokens),
+            usage: summary.usage,
+            provider: summary.provider,
+            model: summary.model,
+            maxTokens: summary.maxTokens,
+            retainedImages: images,
+            error: error || null,
+            startSeq: active.startSeq,
+            summarySeq: summary.summarySeq,
+            endSeq,
+            reason: ok ? "summary" : "error",
+          },
+        });
+      } else {
+        emit(session, state, "compaction_summary", {
+          trigger: "session_event",
+          reason: `ok=0 error=${error || "unknown"}`,
+          detail: `ok=0 compaction_id=${clipUtf8(compactionId, 80)} error=${error || "unknown"} prunes=${active.pruneCount}`,
+          fields: {
+            compactionId,
+            ok: false,
+            error: error || "unknown",
+            pruneCount: active.pruneCount,
+            pruneTokens: Math.round(active.pruneTokens),
+            endSeq,
+            reason: "error",
+          },
+        });
+      }
+      if (ok && summary) {
+        diagnostics?.compaction?.(session);
+        state.pendingUsage = { compactionId, endSeq, at: Date.now() };
+        queueAnchor(session, state, { compactionId, endSeq, summary });
+      }
+      return;
+    }
+    if (type === "image/offload") {
+      state.offloads += Array.isArray(data.targets) ? data.targets.length : 1;
+      return;
+    }
+    if (!state.active) flushPruneOnly(session, state, "next_event");
+  }
+
+  function deliver(agent, step) {
+    if (!agent || !step || step.kind !== "enter") return step;
+    const state = stateFor(agent);
+    const pending = state?.pendingAnchor;
+    if (!state || !pending) return step;
+    state.pendingAnchor = null;
+    const notice = compactionAnchorNotice(pending.text);
+    emit(agent, state, "compaction_anchor", {
+      trigger: "agent_pre_step",
+      reason: `delivered compaction_id=${clipUtf8(pending.compactionId, 80)}`,
+      detail: `delivered=1 compaction_id=${clipUtf8(pending.compactionId, 80)} bytes=${pending.bytes} obligations=${pending.counts.obligations} confirmed=${pending.counts.confirmed} dead_ends=${pending.counts.deadEnds} open_checks=${pending.counts.openChecks}`,
+      fields: {
+        compactionId: pending.compactionId,
+        delivered: true,
+        reason: "delivered",
+        bytes: pending.bytes,
+        counts: pending.counts,
+      },
+    });
+    const messages = Array.isArray(step.messages) ? [...step.messages, notice] : [notice];
+    return { ...step, messages };
+  }
+
+  function dispose(agent) {
+    const state = stateFor(agent);
+    if (!state) return;
+    if (state.pendingAnchor) {
+      const pending = state.pendingAnchor;
+      state.pendingAnchor = null;
+      emit(agent, state, "compaction_anchor", {
+        trigger: "agent_disposed",
+        reason: `cleared compaction_id=${clipUtf8(pending.compactionId, 80)}`,
+        detail: `delivered=0 cleared=1 compaction_id=${clipUtf8(pending.compactionId, 80)} bytes=${pending.bytes}`,
+        fields: {
+          compactionId: pending.compactionId,
+          delivered: false,
+          reason: "cleared",
+          bytes: pending.bytes,
+          counts: pending.counts,
+        },
+      });
+    }
+    if (!state.active && state.pruneBurst.count > 0) {
+      flushPruneOnly(agent, state, "agent_disposed");
+    }
+    state.active = null;
+    state.pendingUsage = null;
+    resetPruneBurst(state);
+  }
+
+  return { observeTool, observeEvent, recordGoal, deliver, dispose };
 }

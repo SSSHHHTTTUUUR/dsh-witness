@@ -377,3 +377,114 @@ export function isReadOnlyPythonCommand(command) {
 function isReadOnlyPython(command) {
   return isReadOnlyPythonCommand(command);
 }
+
+function kindAlias(value) {
+  const key = String(value || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
+  const map = {
+    required: "required", must: "required", obligation: "required", mandatory: "required",
+    alternative: "alternative", or: "alternative", any: "alternative", any_of: "alternative", one_of: "alternative", choice: "alternative",
+    sequence: "sequence", ordered: "sequence", order: "sequence", before: "sequence", sequence_requirement: "sequence",
+    conditional: "conditional", condition: "conditional", if: "conditional", when: "conditional", unless: "conditional",
+    prohibition: "prohibition", prohibited: "prohibition", forbidden: "prohibition", must_not: "prohibition", negative: "prohibition",
+    verifiable_outcome: "verifiable_outcome", verifiable: "verifiable_outcome", outcome: "verifiable_outcome", result: "verifiable_outcome", observable_outcome: "verifiable_outcome",
+  };
+  return map[key] || null;
+}
+
+function splitAlternatives(text) {
+  const parts = String(text || "").split(/\s+(?:or|либо)\s+/i).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 2) return [];
+  parts[0] = parts[0].replace(/^(?:either|one of)\s+/i, "").trim();
+  return parts;
+}
+
+function splitSequence(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const normalized = raw.replace(/\b(?:first|then|next|finally)\b/gi, "\n");
+  let parts = normalized.split(/\n+|;\s*|\s*->\s*|\s+then\s+/i).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 2) {
+    const before = raw.match(/^(.+?)\s+(?:must\s+)?before\s+(.+)$/i);
+    if (before) parts = [before[1].trim(), before[2].trim()];
+    const after = raw.match(/^(.+?)\s+(?:must\s+)?after\s+(.+)$/i);
+    if (after) parts = [after[2].trim(), after[1].trim()];
+  }
+  return parts;
+}
+
+function inferRequirementKind(text) {
+  const raw = String(text || "").trim();
+  if (/^(?:if|when|unless)\b/i.test(raw)) return "conditional";
+  if (/^(?:do not|don't|dont|never|avoid|prohibit|forbid|must not|should not)\b/i.test(raw)) return "prohibition";
+  if (/\b(?:either|one of)\b/i.test(raw) || /\s(?:or|либо)\s/i.test(raw)) return "alternative";
+  if (/\b(?:before|after|only after|then|sequence|order|first)\b/i.test(raw) &&
+      /\b(?:then|before|after|only after|first|sequence|order)\b/i.test(raw)) return "sequence";
+  if (/\b(?:verify|verified|confirm|ensure|ensure that|outcome|calculated|calculation|apply|visible|rendered|artifact|output matches)\b/i.test(raw)) {
+    return "verifiable_outcome";
+  }
+  return "required";
+}
+
+export function normalizeRequirements(raw) {
+  const list = Array.isArray(raw) ? raw
+    : raw && typeof raw === "object"
+      ? (Array.isArray(raw.requirements) ? raw.requirements : Array.isArray(raw.items) ? raw.items : [])
+      : typeof raw === "string" ? [raw] : [];
+  const out = [];
+  const used = new Set();
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index];
+    const obj = typeof item === "string" ? { text: item }
+      : item && typeof item === "object" && !Array.isArray(item) ? item : null;
+    if (!obj) continue;
+    const text = String(obj.text ?? obj.requirement ?? obj.description ?? obj.title ?? "").trim();
+    if (!text) continue;
+    let id = String(obj.id ?? obj.requirement_id ?? `r${index + 1}`).trim().replace(/[^A-Za-z0-9._-]+/g, "_") || `r${index + 1}`;
+    if (used.has(id)) {
+      let suffix = 2;
+      while (used.has(`${id}_${suffix}`)) suffix += 1;
+      id = `${id}_${suffix}`;
+    }
+    used.add(id);
+    const kind = kindAlias(obj.kind ?? obj.type ?? obj.relation) || inferRequirementKind(text);
+    let members = [];
+    for (const key of ["members", "options", "alternatives", "steps", "order", "sequence"]) {
+      if (Array.isArray(obj[key])) {
+        members = obj[key].map(value => String(typeof value === "string" ? value : value?.text ?? value?.description ?? "").trim()).filter(Boolean);
+        if (members.length) break;
+      } else if (typeof obj[key] === "string" && obj[key].trim()) {
+        members = obj[key].split(/\s*;\s*|\s*->\s*/).map(part => part.trim()).filter(Boolean);
+        if (members.length) break;
+      }
+    }
+    if (!members.length && kind === "alternative") members = splitAlternatives(text);
+    if (!members.length && kind === "sequence") members = splitSequence(text);
+    let condition = String(obj.condition ?? obj.if ?? obj.when ?? "").trim();
+    if (!condition && kind === "conditional") {
+      const match = text.match(/^(?:if|when|unless)\s+([^,]+?)(?:,|\s+then\b)/i);
+      condition = match ? match[1].trim() : text;
+    }
+    out.push({
+      id, kind, text, members, condition,
+      verifiable: kind === "verifiable_outcome" || obj.verifiable === true,
+      required: obj.required !== false,
+      sourceIndex: index,
+    });
+  }
+  return out;
+}
+
+export function compactObligations(rawRequirements, verdict = null) {
+  const requirements = normalizeRequirements(rawRequirements);
+  const itemsByReq = new Map((verdict?.items || []).map(item => [item.requirement_id, item]));
+  const critical = requirements.filter(req => {
+    const item = itemsByReq.get(req.id);
+    if (item && item.status === "verified") return false;
+    return req.kind === "prohibition" || req.kind === "required" || req.kind === "sequence" || req.kind === "conditional";
+  });
+  return {
+    constraints: critical.filter(req => req.kind === "prohibition" || req.kind === "conditional").map(req => ({ id: req.id, kind: req.kind, text: req.text, condition: req.condition })),
+    open: critical.filter(req => req.kind === "required" || req.kind === "sequence").map(req => ({ id: req.id, kind: req.kind, text: req.text, members: req.members })),
+    summary: critical.slice(0, 8).map(req => `${req.kind}: ${req.text}`).join("; ").slice(0, 1200),
+  };
+}

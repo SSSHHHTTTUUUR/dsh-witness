@@ -7,6 +7,7 @@ No real credential is read; key files contain synthetic marker values only.
 """
 import http.server
 import os
+import runpy
 import shutil
 import socket
 import stat
@@ -86,6 +87,114 @@ def read_env(record):
     return dict(line.split("=", 1) for line in Path(record).read_text().splitlines() if "=" in line)
 
 
+POLICY_KEYS = {
+    "thresholdRatio", "headroomTokens", "retainRatio", "retainTokens",
+    "summarizationProvider", "summarizationModel", "maxTokens",
+    "compactionRetries", "maxOverflowRetries",
+}
+COMPACTION_KEYS = POLICY_KEYS | {"auto", "modelPolicies"}
+MODEL_POLICY_KEYS = {"provider", "model"} | POLICY_KEYS
+PRUNER_KEYS = {"thresholdChars", "headChars", "tailChars"}
+PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_ratio(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 1
+
+
+def policy_errors(config, name, errors):
+    if "thresholdRatio" in config and not is_ratio(config["thresholdRatio"]):
+        errors.append(f"{name}.thresholdRatio must be in (0, 1]")
+    if "headroomTokens" in config and not (is_int(config["headroomTokens"]) and config["headroomTokens"] >= 0):
+        errors.append(f"{name}.headroomTokens must be a non-negative integer")
+    if "retainRatio" in config and not is_ratio(config["retainRatio"]):
+        errors.append(f"{name}.retainRatio must be in (0, 1]")
+    if "retainTokens" in config and not (is_int(config["retainTokens"]) and config["retainTokens"] >= 0):
+        errors.append(f"{name}.retainTokens must be a non-negative integer")
+    if "retainRatio" in config and "retainTokens" in config:
+        errors.append(f"{name}: retainRatio and retainTokens are mutually exclusive")
+    if "maxTokens" in config and not (is_int(config["maxTokens"]) and config["maxTokens"] > 0):
+        errors.append(f"{name}.maxTokens must be a positive integer")
+    for key in ("compactionRetries", "maxOverflowRetries"):
+        if key in config and not (is_int(config[key]) and config[key] >= 0):
+            errors.append(f"{name}.{key} must be a non-negative integer")
+    provider = config.get("summarizationProvider")
+    model = config.get("summarizationModel")
+    for key, value in (("summarizationProvider", provider), ("summarizationModel", model)):
+        if key in config and not isinstance(value, str):
+            errors.append(f"{name}.{key} must be a string")
+    if ("summarizationProvider" in config) != ("summarizationModel" in config):
+        errors.append(f"{name}: summarizationProvider and summarizationModel must be set together")
+    elif isinstance(provider, str) and isinstance(model, str) and (not provider) != (not model):
+        errors.append(f"{name}: summarizationProvider and summarizationModel must both be empty or non-empty")
+    threshold = config.get("thresholdRatio", 0.8)
+    retain = config.get("retainRatio")
+    if is_ratio(threshold) and is_ratio(retain) and retain >= threshold:
+        errors.append(f"{name}: retainRatio must be less than thresholdRatio")
+
+
+def compaction_errors(config):
+    errors = []
+    if not isinstance(config, dict):
+        return ["BasicCompactionConfig must be an object"]
+    unknown = sorted(set(config) - COMPACTION_KEYS)
+    if unknown:
+        errors.append(f"BasicCompactionConfig: unknown keys {unknown}")
+    if "auto" in config and not isinstance(config["auto"], bool):
+        errors.append("BasicCompactionConfig.auto must be a boolean")
+    policy = {key: value for key, value in config.items() if key in POLICY_KEYS}
+    policy_errors(policy, "BasicCompactionConfig", errors)
+    if "modelPolicies" in config:
+        policies = config["modelPolicies"]
+        if not isinstance(policies, list):
+            errors.append("BasicCompactionConfig.modelPolicies must be an array")
+        else:
+            seen = set()
+            for index, item in enumerate(policies):
+                name = f"BasicCompactionConfig.modelPolicies[{index}]"
+                if not isinstance(item, dict):
+                    errors.append(f"{name} must be an object")
+                    continue
+                extra = sorted(set(item) - MODEL_POLICY_KEYS)
+                if extra:
+                    errors.append(f"{name}: unknown keys {extra}")
+                for key in ("provider", "model"):
+                    if not isinstance(item.get(key), str) or not item.get(key):
+                        errors.append(f"{name}.{key} must be a non-empty string")
+                key = (item.get("provider"), item.get("model"))
+                if key in seen:
+                    errors.append(f"BasicCompactionConfig: duplicate model policy for {key[0]}/{key[1]}")
+                seen.add(key)
+                policy_errors({k: v for k, v in item.items() if k in POLICY_KEYS}, name, errors)
+    return errors
+
+
+def pruner_errors(config):
+    errors = []
+    if not isinstance(config, dict):
+        return ["ToolResultPruneConfig must be an object"]
+    unknown = sorted(set(config) - PRUNER_KEYS)
+    if unknown:
+        errors.append(f"ToolResultPruneConfig: unknown keys {unknown}")
+    threshold = config.get("thresholdChars", 8192)
+    head = config.get("headChars", 4096)
+    tail = config.get("tailChars", 1024)
+    if not (is_int(threshold) and threshold > 0):
+        errors.append("ToolResultPruneConfig.thresholdChars must be a positive integer")
+    for key, value in (("headChars", head), ("tailChars", tail)):
+        if not (is_int(value) and value >= 0):
+            errors.append(f"ToolResultPruneConfig.{key} must be a non-negative integer")
+    if is_int(threshold) and threshold > 0 and is_int(head) and head >= 0 and is_int(tail) and tail >= 0:
+        emitted = head + len(PRUNE_MARKER) + tail
+        if emitted > threshold:
+            errors.append(f"ToolResultPruneConfig: headChars + marker + tailChars ({emitted}) > thresholdChars ({threshold})")
+    return errors
+
+
 def main():
     failures = []
     upstream_port = free_port()
@@ -98,6 +207,41 @@ def main():
         print(("PASS" if cond else "FAIL"), name, ("" if cond else detail))
         if not cond:
             failures.append(name)
+
+    overlay = runpy.run_path(str(LAUNCHER))["overlay"]
+    expected_compaction = {"auto": True, "thresholdRatio": 0.25, "retainTokens": 36000, "maxTokens": 16384}
+    expected_pruner = {"thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024}
+    headless = overlay("http://localhost", "stub", "headless")
+    check("headless compaction",
+          [p["config"] for p in headless if p.get("id") == "compaction-basic"] == [expected_compaction])
+    check("headless pruner",
+          [p["config"] for p in headless if p.get("id") == "tool-result-pruner"] == [expected_pruner])
+    headless_metadata = [item.get("config", {}).get("metadata", {})
+                         for patch in headless for item in patch.get("insert", [])
+                         if item.get("id") == "jev-bridge"]
+    check("headless metadata logs compaction and pruner",
+          len(headless_metadata) == 1
+          and headless_metadata[0].get("compaction") == expected_compaction
+          and headless_metadata[0].get("pruner") == expected_pruner,
+          repr(headless_metadata))
+    tui = overlay("http://localhost", "stub", "dsh-tui")
+    presets = {item["config"]["preset"]: item["config"]["config"]
+               for patch in tui for item in patch.get("insert", [])
+               if item["id"].startswith("jev-compaction-")}
+    preset_names = ("standard", "ptc", "cordis", "liangshen")
+    expected_preset = {"compaction-basic": expected_compaction, "tool-result-pruner": expected_pruner}
+    check("tui presets covered", set(presets) == set(preset_names))
+    check("tui compaction and pruner", presets == dict.fromkeys(preset_names, expected_preset))
+    compaction_configs = [expected_compaction] + [cfg.get("compaction-basic") for cfg in presets.values()]
+    pruner_configs = [expected_pruner] + [cfg.get("tool-result-pruner") for cfg in presets.values()]
+    compaction_errors_found = [error for cfg in compaction_configs for error in compaction_errors(cfg)]
+    pruner_errors_found = [error for cfg in pruner_configs for error in pruner_errors(cfg)]
+    check("compaction config compatible", not compaction_errors_found, "; ".join(compaction_errors_found))
+    check("pruner config compatible", not pruner_errors_found, "; ".join(pruner_errors_found))
+    check("validator rejects unknown compaction field",
+          bool(compaction_errors({**expected_compaction, "summarizationPrompt": "x"})))
+    check("validator rejects unknown pruner field",
+          bool(pruner_errors({**expected_pruner, "enabled": False})))
 
     with tempfile.TemporaryDirectory(prefix="dsh-jev-test-") as td:
         base = Path(td)

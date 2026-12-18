@@ -23,6 +23,29 @@ KEYS = {
 }
 
 
+def repo_revision():
+    """Exact repository revision for the bridge metadata, with dirty marker."""
+    override = os.environ.get("JEV_BRIDGE_REVISION")
+    if override and override.strip():
+        return override.strip()
+    root = Path(__file__).resolve().parent.parent
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            dirty = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            suffix = "-dirty" if dirty.returncode == 0 and dirty.stdout.strip() else ""
+            return head.stdout.strip() + suffix
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
 def stop(process):
     if process.poll() is None:
         process.terminate()
@@ -66,8 +89,25 @@ def endpoint(process, port_file, log):
 
 def overlay(base_url, token, profile):
     compaction = {
-        "auto": True, "thresholdRatio": 0.17, "retainTokens": 40000,
+        "auto": True, "thresholdRatio": 0.25, "retainTokens": 36000,
         "maxTokens": 16384,
+    }
+    # compaction-basic prunes before summarizing and skips the summary when
+    # pruning alone drops pressure below the threshold, leaving a shallow
+    # ~150k reset. Keep the pruner mounted but inert on the pressure path so
+    # every threshold crossing summarizes down to retainTokens; read and
+    # spill-policy already bound tool output far below this threshold.
+    pruner = {
+        "thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024,
+    }
+    metadata = {
+        "bridge_version": "0.2.1",
+        "bridge_revision": repo_revision(),
+        "model": "deepseek-v4.1-flash",
+        "reasoning_effort": "high",
+        "compaction": compaction,
+        "pruner": pruner,
+        "profile": profile,
     }
     patches = [
         {"id": "llm-pi-ai", "config": {"providers": {
@@ -79,7 +119,7 @@ def overlay(base_url, token, profile):
         }},
         {"insert": [{
             "id": "jev-bridge", "name": (RUNTIME / "jev-bridge.mjs").as_uri(),
-            "config": {"baseURL": base_url, "controlToken": token},
+            "config": {"baseURL": base_url, "controlToken": token, "metadata": metadata},
         }]},
     ]
 
@@ -88,7 +128,10 @@ def overlay(base_url, token, profile):
             {
                 "id": f"jev-compaction-{preset}",
                 "name": "@deepseek-harness-tui/dsh-tui/preset-patch",
-                "config": {"preset": preset, "config": {"compaction-basic": compaction}},
+                "config": {"preset": preset, "config": {
+                    "compaction-basic": compaction,
+                    "tool-result-pruner": pruner,
+                }},
             }
             for preset in ("standard", "ptc", "cordis", "liangshen")
         ]})
@@ -99,6 +142,7 @@ def overlay(base_url, token, profile):
         }})
     else:
         patches.append({"id": "compaction-basic", "config": compaction})
+        patches.append({"id": "tool-result-pruner", "config": pruner})
     return patches
 
 
