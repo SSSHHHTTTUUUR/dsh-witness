@@ -1,4 +1,4 @@
-# DSH-Jev deployment and evaluation (2026-12-13)
+# DSH-Jev deployment and evaluation (2026-12-20)
 
 **The effect on independently verified completion remains uncertain.**
 On held-out tasks the automatic arm solved 2/4 against 1/4. Neither arm
@@ -8,22 +8,41 @@ attempt. The small samples and frequent truncation limit attribution.
 
 ## Deployment
 
-The release launcher, proxy and three modules are installed and match
-the staged sources byte for byte. The previous installation is in
-`~/.local/state/dsh-jev/backup-before-0.2.0/`; the earlier
-`backup-before-evidence/`, `backup-before-advisory/` and
-`~/.config/dsh/jev.toml` were left intact. The installed health check
-reports a healthy Jev with a reachable upstream proxy.
-The selected settings remain enforce, advisory, automatic diagnostics on,
-per-turn judging off and `typesafe/jev-1.14` via OpenRouter.
+Release `0.2.2` (revision `392c24b`) is installed via
+`scripts/install-local.sh` into `~/.local/bin/dsh-jev` and
+`~/.local/lib/dsh-jev/`, including the `0600` `revision` marker file.
+`jev-proxy` embeds `JEV_PROXY_REVISION` at compile time via `build.rs` and
+never reads live git state at runtime; the installed launcher and bridge read
+`~/.local/lib/dsh-jev/revision` when outside a checkout. Subsequent edits in
+the repository no longer mark the installed binary or bridge as `-dirty`.
+The previous backups under `~/.local/state/dsh-jev/` and
+`~/.dsh/jev-profiles-backup.*` were left intact (keep the profile backup
+until after a couple of successful runs). `~/.config/dsh/jev.toml` keeps
+`mode = "enforce"`, `workflow_mode = "advisory"`,
+`automatic_diagnostics = true`, `per_turn_judge = false`,
+`upstream_proxy = "http://127.0.0.1:1081"`,
+`expected_worker_model = "deepseek-v4.1-flash"`, and now explicitly lists
+`blocked_paths = ["/etc/sing-box"]` to preserve host protection after removing
+host-specific rules from code. `dsh-jev --check` reports a healthy Jev with a
+reachable upstream proxy (`proxy=392c24b, bridge=392c24b`).
 
 | Installed path relative to home | SHA-256 prefix |
 | --- | --- |
-| `.local/bin/dsh-jev` | `1e28d2985afbcfd1` |
-| `.local/lib/dsh-jev/jev-proxy` | `cd0d5ba9ff004025` |
-| `.local/lib/dsh-jev/jev-bridge.mjs` | `31daf9f80a851014` |
-| `.local/lib/dsh-jev/jev-evidence.mjs` | `89242548cad7fc67` |
-| `.local/lib/dsh-jev/jev-progress.mjs` | `53ac885fb74068c2` |
+| `.local/bin/dsh-jev` | `bfeda5b25281bacb` |
+| `.local/lib/dsh-jev/jev-proxy` | `391ec09253991c36` |
+| `.local/lib/dsh-jev/jev-bridge.mjs` | `beaff9a8a66d3fea` |
+| `.local/lib/dsh-jev/jev-evidence.mjs` | `7853a0a603dac7d3` |
+| `.local/lib/dsh-jev/jev-progress.mjs` | `e351f88c6cdd30bb` |
+| `.local/lib/dsh-jev/revision` | `269df87218063531` |
+
+Both `dsh-tui` and `headless` isolate `HOME` and `DSH_HOME` under
+`~/.local/state/dsh-jev/tui-home` and share `~/.dsh/profiles/` via a symlink
+(there is no longer a home-isolation asymmetry between the two profiles);
+`headless --inherit-home` opts out when a workflow genuinely needs the real
+home. Both the global `dsh-tui` launcher and the shared profile under
+`~/.dsh/profiles/dsh-tui` are aligned at `0.21.3`. See
+[dsh-0.3.0-audit.md](dsh-0.3.0-audit.md) for the pending Node 24+ and
+`dsh 0.3.0-rc.x` upgrade audit.
 
 The bridge ranks current observations per requirement, invalidates
 superseded checks and carries pending background writes across steering.
@@ -33,14 +52,13 @@ digests. A fresh process must recheck the workspace. A failed checkpoint
 control reports its session-only effect. An unreadable opt-out pauses
 diagnostics. See [retention, privacy and budgets](../README.md#automatic-dsh-diagnostics).
 
-The full-screen profile (0.21.2) entered the alternate screen in a 132×36
-PTY, answered status/off/on/reset and exited cleanly. The test copied the
-installed profile to a disposable home and used a local upstream. There
-was no interactive live-model task in the PTY. The installed dst launcher
-(0.21.0) passes through `dst dsh`. Its separate `dst -p` adapter rejects
-DSH 0.2.2-rc.5 with ADAPTER_UNAVAILABLE (3) before loading the bridge.
-Both installed adapters list releases only through 0.2.1-rc.5. No version
-checks or third-party packages were changed.
+The full-screen profile (0.21.2 when previously probed) entered the
+alternate screen in a 132×36 PTY, answered status/off/on/reset and exited
+cleanly. The test copied the installed profile to a disposable home and used
+a local upstream. There was no interactive live-model task in the PTY. The
+global `dsh-tui` launcher and shared profile are now both `0.21.3`; the
+separate `dst -p` adapter compatibility was not re-probed after the `0.21.3`
+update.
 
 ## Live paired trials
 
@@ -143,13 +161,14 @@ and usage, without model text or credentials.
   by hook simulation and request scoping. HTTP 503 and a dropped connection
   yielded unavailable and preserved worker completion. A healthy rerun
   passed. The policy and approval probes retained deterministic denials.
-* Rust 1.91.0 passed fmt, Clippy, release build and 222 tests. CI pins
-  1.95.0, unavailable locally. Node 22.23.4 passed 81 tests; the optional
-  patch roundtrip skips when the host dsh-tui `yaml` package is absent.
-  Python 3.15 ran 206 tests: 203 passed and 3 skipped host/historical checks without
-  the private journals or `JEV_VERIFY_SEMANTIC_DATA`. The review wrapper
-  passed 115 checks and the launcher fixture passed 24. No dependencies
-  were installed.
+* Rust 1.91.0 passed fmt, Clippy, release build and 241 tests (162 lib,
+  1 `command_fixtures`, 3 `policy_fixtures`, 75 `proxy`; note
+  `drift_advisory_respects_cooldown_and_dedup` failed once under parallel
+  execution and passed on rerun). CI pins 1.95.0, unavailable locally.
+  Node 22.23.4 passed 144 tests (0 failed, 0 skipped). Python 3.15.3 ran
+  224 tests (222 passed, 2 skipped). The review wrapper passed 115 checks
+  and `scripts/jev-launcher-test.py` passed 73 checks. No dependencies were
+  added to this repository.
 
 ## Reproduction from the repository root
 
@@ -226,7 +245,7 @@ Checked against the running machine on 2026-12-08. Evidence:
 | Verdict log | `~/.local/state/jev-proxy/verdicts.jsonl` (991 rows at 10:06 UTC on 2026-12-08) |
 | Substituted home | `~/.local/state/dsh-jev/tui-home` (candidate launcher): fixed, reused, read-only for agent processes |
 | Filesystem | whole `/home` is a read-only mount for agent processes; the session workspace is re-mounted rw; the platform temp area is a per-tool-call tmpfs (files do not survive across tool calls) |
-| Profiles | `dsh-tui`: `HOME`/`DSH_HOME` substituted. Headless: substituted by the candidate launcher (the installed launcher keeps the real home — asymmetry); `--inherit-home` opts out for workflows that genuinely need the real home |
+| Profiles | Current layout (2026-12-20): both `dsh-tui` and `headless` substitute `HOME`/`DSH_HOME` and share `~/.dsh/profiles/` via symlink; `--inherit-home` opts out for `headless` when a workflow genuinely needs the real home. (Historical 2026-12-08 note: the older installed launcher kept the real home for `headless`.) |
 
 ### Verified workarounds (read-only home)
 
