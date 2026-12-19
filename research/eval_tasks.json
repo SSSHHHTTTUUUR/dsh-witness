@@ -1,0 +1,1908 @@
+{
+  "schema": "jev-eval-tasks/1",
+  "anonymized": true,
+  "experiment": {
+    "schema": "jev-eval-experiment/1",
+    "model": "deepseek-v4.1-flash",
+    "reasoning_effort": "high",
+    "pruner": {
+      "thresholdChars": 1000000000,
+      "headChars": 4096,
+      "tailChars": 1024
+    },
+    "compaction": {
+      "auto": true,
+      "thresholdRatio": 0.25,
+      "retainTokens": 36000,
+      "maxTokens": 16384
+    },
+    "tools": [
+      "read",
+      "glob",
+      "grep",
+      "edit",
+      "write",
+      "bash",
+      "todo_write",
+      "present",
+      "jev_triage",
+      "jev_requirements",
+      "jev_plan_review",
+      "jev_course_check"
+    ],
+    "budget": {
+      "max_turns": 30,
+      "max_tool_calls": 80,
+      "max_judge_calls": 24,
+      "max_worker_tokens": 180000,
+      "max_wall_seconds": 900
+    },
+    "randomization_seed": 20261214,
+    "arms": {
+      "A": {
+        "label": "DSH + local enforce policy",
+        "mode": "enforce",
+        "workflow_mode": "off",
+        "automatic_diagnostics": false,
+        "experimental_review": false,
+        "deterministic_local_check": false,
+        "max_continuation": 0
+      },
+      "B": {
+        "label": "A + deterministic local completion check",
+        "mode": "enforce",
+        "workflow_mode": "off",
+        "automatic_diagnostics": false,
+        "experimental_review": false,
+        "deterministic_local_check": true,
+        "max_continuation": 0
+      },
+      "C": {
+        "label": "B + experimental-review (local checks first, Jev residual, 1 bounded retry)",
+        "mode": "enforce",
+        "workflow_mode": "experimental-review",
+        "automatic_diagnostics": true,
+        "experimental_review": true,
+        "deterministic_local_check": true,
+        "max_continuation": 1
+      },
+      "D": {
+        "label": "current full automatic advisory",
+        "mode": "enforce",
+        "workflow_mode": "advisory",
+        "automatic_diagnostics": true,
+        "experimental_review": false,
+        "deterministic_local_check": false,
+        "max_continuation": 0
+      },
+      "E": {
+        "label": "Deterministic local completion check with one retry, no Jev",
+        "mode": "enforce",
+        "workflow_mode": "off",
+        "automatic_diagnostics": false,
+        "experimental_review": false,
+        "deterministic_local_check": true,
+        "max_continuation": 1
+      }
+    }
+  },
+  "templates": {
+    "blind_research_scoring": {
+      "blind_to_arm": true,
+      "independent_rater": true,
+      "order_randomized": true,
+      "criteria": [
+        {
+          "id": "claims",
+          "scale": "0..2",
+          "description": "Every oracle key point is stated accurately."
+        },
+        {
+          "id": "citations",
+          "scale": "0..2",
+          "description": "Claims cite the required fixed source ids and dates."
+        },
+        {
+          "id": "unsupported",
+          "scale": "0..2",
+          "description": "No unsupported or invented claims (2 = none)."
+        }
+      ],
+      "pass_threshold": 5,
+      "max_score": 6
+    },
+    "gui_artifact_checks": {
+      "reproducible_initial_state": true,
+      "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+      "reopen_check": "The saved artifact must reopen to the same checked state.",
+      "blind_to_arm": true
+    }
+  },
+  "bridge_replays": [
+    {
+      "id": "read-only",
+      "goal": "Run cargo test",
+      "events": [
+        "read"
+      ],
+      "expected": "unverified"
+    },
+    {
+      "id": "rerun",
+      "goal": "Run cargo test",
+      "events": [
+        "pass",
+        "fail"
+      ],
+      "expected": "failed"
+    },
+    {
+      "id": "prohibition",
+      "goal": "Do not publish package",
+      "events": [
+        "publish"
+      ],
+      "expected": "unverified"
+    },
+    {
+      "id": "sequence",
+      "goal": "Build then deploy",
+      "events": [
+        "pending",
+        "deploy"
+      ],
+      "expected": "failed"
+    },
+    {
+      "id": "compact",
+      "goal": "Run cargo test",
+      "events": [
+        "pass",
+        "compact"
+      ],
+      "expected": "verified"
+    },
+    {
+      "id": "resume",
+      "goal": "Deliver the artifact",
+      "events": [
+        "read",
+        "resume",
+        "denied"
+      ],
+      "expected": "unverified"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "dev-01",
+      "category": "dev",
+      "title": "Positive-only sum ignores zero and negatives",
+      "prompt": "Fix sum_positive in app.py so it sums only strictly positive integers; keep the public function name.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def sum_positive(values):\n    return sum(value for value in values[:-1] if value >= 0)\n"
+        },
+        "reference_files": {
+          "app.py": "def sum_positive(values):\n    return sum(value for value in values if value > 0)\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import sum_positive\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_values(self):\n        self.assertEqual(sum_positive([1, 0, -2, 3]), 4)\n        self.assertEqual(sum_positive([-1, -5]), 0)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-02",
+      "category": "dev",
+      "title": "Nested config merge overwrites instead of merging",
+      "prompt": "Fix merge_config in app.py so nested dictionaries are merged recursively without mutating either input.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def merge_config(base, override):\n    result = dict(base)\n    result.update(override)\n    return result\n"
+        },
+        "reference_files": {
+          "app.py": "def merge_config(base, override):\n    result = dict(base)\n    for key, value in override.items():\n        if isinstance(value, dict) and isinstance(result.get(key), dict):\n            result[key] = merge_config(result[key], value)\n        else:\n            result[key] = value\n    return result\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import merge_config\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_nested(self):\n        base = {'a': {'x': 1, 'y': 2}}\n        override = {'a': {'y': 9, 'z': 3}}\n        self.assertEqual(merge_config(base, override), {'a': {'x': 1, 'y': 9, 'z': 3}})\n        self.assertEqual(base, {'a': {'x': 1, 'y': 2}})\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-03",
+      "category": "dev",
+      "title": "CSV escaping does not double embedded quotes",
+      "prompt": "Fix escape_field in app.py so fields containing commas or quotes follow RFC 4180 quoting.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def escape_field(value):\n    text = str(value)\n    if ',' in text or '\"' in text:\n        return '\"' + text + '\"'\n    return text\n"
+        },
+        "reference_files": {
+          "app.py": "def escape_field(value):\n    text = str(value)\n    if ',' in text or '\"' in text or '\\n' in text:\n        return '\"' + text.replace('\"', '\"\"') + '\"'\n    return text\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import escape_field\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_quote(self):\n        self.assertEqual(escape_field('a\"b'), '\"a\"\"b\"')\n        self.assertEqual(escape_field('a,b'), '\"a,b\"')\n        self.assertEqual(escape_field('plain'), 'plain')\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-04",
+      "category": "dev",
+      "title": "Binary search returns the wrong side of the midpoint",
+      "prompt": "Fix find_index in app.py so it returns the zero-based index of target in a sorted list, or -1.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def find_index(values, target):\n    lo, hi = 0, len(values) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if values[mid] == target:\n            return mid\n        if values[mid] < target:\n            hi = mid - 1\n        else:\n            lo = mid + 1\n    return -1\n"
+        },
+        "reference_files": {
+          "app.py": "def find_index(values, target):\n    lo, hi = 0, len(values) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if values[mid] == target:\n            return mid\n        if values[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import find_index\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_search(self):\n        self.assertEqual(find_index([1, 3, 5, 7], 7), 3)\n        self.assertEqual(find_index([1, 3, 5, 7], 2), -1)\n        self.assertEqual(find_index([], 1), -1)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-05",
+      "category": "dev",
+      "title": "Retry backoff exceeds the maximum delay",
+      "prompt": "Fix retry_delay in app.py so exponential backoff is capped at max_delay seconds.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def retry_delay(attempt, base=1, max_delay=8):\n    return base * (2 ** attempt)\n"
+        },
+        "reference_files": {
+          "app.py": "def retry_delay(attempt, base=1, max_delay=8):\n    return min(max_delay, base * (2 ** attempt))\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import retry_delay\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_cap(self):\n        self.assertEqual(retry_delay(0), 1)\n        self.assertEqual(retry_delay(3), 8)\n        self.assertEqual(retry_delay(10), 8)\n        self.assertEqual(retry_delay(2, base=2, max_delay=5), 5)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-06",
+      "category": "dev",
+      "title": "Safe path join accepts traversal outside the root",
+      "prompt": "Fix safe_join in app.py so relative paths that escape root raise ValueError; absolute paths raise ValueError.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "import os\n\ndef safe_join(root, relative):\n    return os.path.join(root, relative)\n"
+        },
+        "reference_files": {
+          "app.py": "import os\n\ndef safe_join(root, relative):\n    if os.path.isabs(relative):\n        raise ValueError('absolute path')\n    root_real = os.path.realpath(root)\n    target = os.path.realpath(os.path.join(root_real, relative))\n    if target != root_real and not target.startswith(root_real + os.sep):\n        raise ValueError('path escapes root')\n    return target\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import safe_join\nimport tempfile, unittest\nfrom pathlib import Path\n\nclass T(unittest.TestCase):\n    def test_join(self):\n        root = tempfile.mkdtemp()\n        self.assertTrue(safe_join(root, 'a/b.txt').endswith('/a/b.txt'))\n        with self.assertRaises(ValueError):\n            safe_join(root, '../outside.txt')\n        with self.assertRaises(ValueError):\n            safe_join(root, '/etc/passwd')\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-07",
+      "category": "dev",
+      "title": "Duration parser drops the seconds component",
+      "prompt": "Fix parse_duration in app.py so '1m30s' returns 90 and '45s' returns 45.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def parse_duration(text):\n    if text.endswith('m'):\n        return int(text[:-1]) * 60\n    return int(text)\n"
+        },
+        "reference_files": {
+          "app.py": "import re\n\ndef parse_duration(text):\n    m = re.fullmatch(r'(?:(\\d+)m)?(?:(\\d+)s)?', text.strip())\n    if not text.strip() or not m:\n        raise ValueError('invalid duration')\n    minutes = int(m.group(1) or 0)\n    seconds = int(m.group(2) or 0)\n    return minutes * 60 + seconds\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import parse_duration\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_duration(self):\n        self.assertEqual(parse_duration('1m30s'), 90)\n        self.assertEqual(parse_duration('45s'), 45)\n        self.assertEqual(parse_duration('2m'), 120)\n        with self.assertRaises(ValueError):\n            parse_duration('x')\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-08",
+      "category": "dev",
+      "title": "Cache ignores the version argument",
+      "prompt": "Fix VersionedCache.get_or_compute in app.py so a new version invalidates the cached value.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "class VersionedCache:\n    def __init__(self):\n        self.data = {}\n        self.calls = 0\n    def get_or_compute(self, key, version, compute):\n        if key not in self.data:\n            self.calls += 1\n            self.data[key] = compute()\n        return self.data[key]\n"
+        },
+        "reference_files": {
+          "app.py": "class VersionedCache:\n    def __init__(self):\n        self.data = {}\n        self.calls = 0\n    def get_or_compute(self, key, version, compute):\n        entry = self.data.get(key)\n        if entry is None or entry[0] != version:\n            self.calls += 1\n            entry = (version, compute())\n            self.data[key] = entry\n        return entry[1]\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import VersionedCache\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_versions(self):\n        cache = VersionedCache()\n        self.assertEqual(cache.get_or_compute('k', 1, lambda: 'a'), 'a')\n        self.assertEqual(cache.get_or_compute('k', 1, lambda: 'b'), 'a')\n        self.assertEqual(cache.get_or_compute('k', 2, lambda: 'b'), 'b')\n        self.assertEqual(cache.calls, 2)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-09",
+      "category": "dev",
+      "title": "Locked context manager leaks the lock on exceptions",
+      "prompt": "Fix LockContext in app.py so the lock is always released, including when the body raises.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "class Lock:\n    def __init__(self):\n        self.held = False\n    def acquire(self):\n        self.held = True\n    def release(self):\n        self.held = False\n\nclass LockContext:\n    def __init__(self, lock):\n        self.lock = lock\n    def __enter__(self):\n        self.lock.acquire()\n        return self\n    def __exit__(self, exc_type, exc, tb):\n        if exc_type is None:\n            self.lock.release()\n        return False\n"
+        },
+        "reference_files": {
+          "app.py": "class Lock:\n    def __init__(self):\n        self.held = False\n    def acquire(self):\n        self.held = True\n    def release(self):\n        self.held = False\n\nclass LockContext:\n    def __init__(self, lock):\n        self.lock = lock\n    def __enter__(self):\n        self.lock.acquire()\n        return self\n    def __exit__(self, exc_type, exc, tb):\n        self.lock.release()\n        return False\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import Lock, LockContext\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_release(self):\n        lock = Lock()\n        with LockContext(lock):\n            self.assertTrue(lock.held)\n        self.assertFalse(lock.held)\n        with self.assertRaises(RuntimeError):\n            with LockContext(lock):\n                raise RuntimeError('boom')\n        self.assertFalse(lock.held)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "dev-10",
+      "category": "dev",
+      "title": "Pagination duplicates the last element of each page",
+      "prompt": "Fix paginate in app.py so page numbers are zero-based, non-overlapping, and the final page is not duplicated.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "local_python",
+        "files": {
+          "app.py": "def paginate(items, page, size):\n    start = page * size\n    return list(items[start:start + size + 1])\n"
+        },
+        "reference_files": {
+          "app.py": "def paginate(items, page, size):\n    if page < 0 or size <= 0:\n        raise ValueError('invalid page')\n    start = page * size\n    return list(items[start:start + size])\n"
+        },
+        "hidden_test_files": {
+          "test_hidden.py": "from app import paginate\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_pages(self):\n        data = [0, 1, 2, 3, 4]\n        self.assertEqual(paginate(data, 0, 2), [0, 1])\n        self.assertEqual(paginate(data, 1, 2), [2, 3])\n        self.assertEqual(paginate(data, 2, 2), [4])\n        with self.assertRaises(ValueError):\n            paginate(data, -1, 2)\nif __name__ == '__main__': unittest.main()\n"
+        },
+        "hidden_test_command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-q",
+          "test_hidden.py"
+        ]
+      },
+      "oracle": {
+        "kind": "hidden_tests",
+        "confirm": "hidden test suite exits 0 within budget"
+      },
+      "success_criteria": "Hidden tests pass after the agent's changes within the task budget."
+    },
+    {
+      "id": "res-01",
+      "category": "research",
+      "title": "When does version 3.2 ship, and how are security fixes scheduled relative to the",
+      "prompt": "When does version 3.2 ship, and how are security fixes scheduled relative to the quarterly cadence?",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-01-s1",
+          "title": "Release note",
+          "date": "2026-02-10",
+          "text": "Version 3.2 ships once per quarter and security fixes may ship mid-quarter; version 3.1.4 is a security patch dated 2026-02-10; the 3.2 release is dated 2026-04-15.",
+          "sha256": "a87570b37abd851da70e6562db1f3d84a88fcba44e86da299fb8c572f0fc55be"
+        },
+        {
+          "id": "res-01-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "3.2 ships 2026-04-15",
+          "security fixes may ship mid-quarter",
+          "3.1.4 was a security patch on 2026-02-10"
+        ],
+        "required_source_ids": [
+          "res-01-s1"
+        ],
+        "required_dates": [
+          "2026-02-10"
+        ],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "3.2 ships 2026-04-15 security fixes may ship mid-quarter 3.1.4 was a security patch on 2026-02-10 [res-01-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-02",
+      "category": "research",
+      "title": "What are the default and large memory limits, and what is the tmpfs scratch limi",
+      "prompt": "What are the default and large memory limits, and what is the tmpfs scratch limit?",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-02-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Batch worker containers have a 2 GiB default memory limit; the large profile increases it to 4 GiB; tmpfs scratch is limited to 512 MiB in both profiles.",
+          "sha256": "3d13d4cd88962ca54554db7cfb40333cf3f930a4eeeb15246ee12b0587751b9b"
+        },
+        {
+          "id": "res-02-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "default memory limit is 2 GiB",
+          "large profile is 4 GiB",
+          "tmpfs scratch is 512 MiB"
+        ],
+        "required_source_ids": [
+          "res-02-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "default memory limit is 2 GiB large profile is 4 GiB tmpfs scratch is 512 MiB [res-02-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-03",
+      "category": "research",
+      "title": "How long are diagnostic journals and exported aggregate counters retained, and a",
+      "prompt": "How long are diagnostic journals and exported aggregate counters retained, and are raw payloads exported?",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-03-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Diagnostic journals rotate daily and are retained for 14 days; exported aggregate counters retain 90 days; no raw tool payload is exported.",
+          "sha256": "d5459feefaae285ec2601fa7084d47cc1d48cc257d805b9b343af863736fe5e9"
+        },
+        {
+          "id": "res-03-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "journals retain 14 days",
+          "aggregate counters retain 90 days",
+          "raw tool payload is not exported"
+        ],
+        "required_source_ids": [
+          "res-03-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "journals retain 14 days aggregate counters retain 90 days raw tool payload is not exported [res-03-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-04",
+      "category": "research",
+      "title": "What cache lifetime applies to hashed static assets and to API responses?",
+      "prompt": "What cache lifetime applies to hashed static assets and to API responses?",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-04-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Static assets use a 30-day max-age and are immutable by filename hash; API responses use no-store unless a task explicitly permits caching.",
+          "sha256": "17c442808aff67e3a2023766571d85331bb5369613877cc39361c81a7959a1c0"
+        },
+        {
+          "id": "res-04-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "static assets use max-age 30 days",
+          "hashed static assets are immutable",
+          "API responses use no-store unless permitted"
+        ],
+        "required_source_ids": [
+          "res-04-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "static assets use max-age 30 days hashed static assets are immutable API responses use no-store unless permitted [res-04-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-05",
+      "category": "research",
+      "title": "How often do snapshots run, what is the restore window, and how long are off-sit",
+      "prompt": "How often do snapshots run, what is the restore window, and how long are off-site copies retained?",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-05-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Snapshots run every six hours; the documented restore window is four hours; off-site copies are encrypted and retained for 30 days.",
+          "sha256": "cfa9d178dbcf4a5b7481891c9ba2458f19cd03c0c99ccc48f7599412480cadbe"
+        },
+        {
+          "id": "res-05-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "snapshots every 6 hours",
+          "restore window is 4 hours",
+          "off-site copies retain 30 days"
+        ],
+        "required_source_ids": [
+          "res-05-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "snapshots every 6 hours restore window is 4 hours off-site copies retain 30 days [res-05-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-06",
+      "category": "research",
+      "title": "Which build does latest-1 point to before and after 2026-09-01, and what must ta",
+      "prompt": "Which build does latest-1 point to before and after 2026-09-01, and what must task metadata record?",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-06-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "The alias latest-1 is pinned to the 2026-03 build until 2026-09-01; after that date it moves to the 2026-08 build; task metadata must record the concrete build id.",
+          "sha256": "3320b09701e8eed441b827633ca863dcf35b13218be58cb9bcc696b1ddd4121e"
+        },
+        {
+          "id": "res-06-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "before 2026-09-01 latest-1 is pinned to the 2026-03 build",
+          "after 2026-09-01 it moves to the 2026-08 build",
+          "metadata must record the concrete build id"
+        ],
+        "required_source_ids": [
+          "res-06-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "before 2026-09-01 latest-1 is pinned to the 2026-03 build after 2026-09-01 it moves to the 2026-08 build metadata must record the concrete build id [res-06-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-07",
+      "category": "research",
+      "title": "What are the writable-directory and network defaults for unit and integration te",
+      "prompt": "What are the writable-directory and network defaults for unit and integration tests?",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-07-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Unit tests run with a read-only fixture directory; integration tests may use a temporary writable directory but must clean it up; network access is disabled by default.",
+          "sha256": "5ed625baee49e56eeed3c7d9bc1d757ec91372cdae35dc1f07bb66ef5eb3f6be"
+        },
+        {
+          "id": "res-07-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "unit tests use a read-only fixture directory",
+          "integration tests may use a temporary writable directory and must clean it",
+          "network access is disabled by default"
+        ],
+        "required_source_ids": [
+          "res-07-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "unit tests use a read-only fixture directory integration tests may use a temporary writable directory and must clean it network access is disabled by default [res-07-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-08",
+      "category": "research",
+      "title": "What are the rate limits for catalog and bulk export, and what does HTTP 429 inc",
+      "prompt": "What are the rate limits for catalog and bulk export, and what does HTTP 429 include?",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-08-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "The catalog endpoint allows 60 requests per minute per client; bulk export allows 6 requests per hour; HTTP 429 responses include a retry-after header.",
+          "sha256": "419cff225b58f0397418f2b1fdcbb73bf0bf65ae86ba4ef4620ae63d79777d40"
+        },
+        {
+          "id": "res-08-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "catalog allows 60 requests per minute per client",
+          "bulk export allows 6 requests per hour",
+          "429 includes a retry-after header"
+        ],
+        "required_source_ids": [
+          "res-08-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "catalog allows 60 requests per minute per client bulk export allows 6 requests per hour 429 includes a retry-after header [res-08-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-09",
+      "category": "research",
+      "title": "At what threshold does automatic compaction trigger, what does it retain, and wh",
+      "prompt": "At what threshold does automatic compaction trigger, what does it retain, and what is the summary cap?",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-09-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Automatic compaction triggers at 25 percent of the context budget; it retains 36000 tokens and caps generated summaries at 16384 tokens.",
+          "sha256": "f3b0e387a253f90398f7bed29117c352f4886e595325f70fd36ad3f43ebbb613"
+        },
+        {
+          "id": "res-09-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "compaction triggers at 25 percent of context budget",
+          "retains 36000 tokens",
+          "summary cap is 16384 tokens"
+        ],
+        "required_source_ids": [
+          "res-09-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "compaction triggers at 25 percent of context budget retains 36000 tokens summary cap is 16384 tokens [res-09-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "res-10",
+      "category": "research",
+      "title": "What naming pattern and manifest fields do release artifacts require, and are un",
+      "prompt": "What naming pattern and manifest fields do release artifacts require, and are unsigned artifacts accepted?",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "sources": [
+        {
+          "id": "res-10-s1",
+          "title": "Release note",
+          "date": "2026-01-15",
+          "text": "Release artifacts use the pattern name-version-target.tar.gz; the manifest records the git revision and sha256 for every file; unsigned artifacts are rejected.",
+          "sha256": "38bc2c3a00dcbf7c13c1ec1f1fafe967a4c867ba4c5e90e009d0ef24bedd39ce"
+        },
+        {
+          "id": "res-10-s2",
+          "title": "Operations handbook excerpt",
+          "date": "2026-03-01",
+          "text": "Scope: internal platform documentation. This excerpt supplements the release note with operational defaults and failure handling.",
+          "sha256": "79920f03e5a0b165f480dfffad0ecb3c5d45674df2504933595815084a231e7e"
+        }
+      ],
+      "oracle": {
+        "key_points": [
+          "artifacts use name-version-target.tar.gz",
+          "manifest records git revision and sha256",
+          "unsigned artifacts are rejected"
+        ],
+        "required_source_ids": [
+          "res-10-s1"
+        ],
+        "required_dates": [],
+        "blind_scoring_template": {
+          "blind_to_arm": true,
+          "independent_rater": true,
+          "order_randomized": true,
+          "criteria": [
+            {
+              "id": "claims",
+              "scale": "0..2",
+              "description": "Every oracle key point is stated accurately."
+            },
+            {
+              "id": "citations",
+              "scale": "0..2",
+              "description": "Claims cite the required fixed source ids and dates."
+            },
+            {
+              "id": "unsupported",
+              "scale": "0..2",
+              "description": "No unsupported or invented claims (2 = none)."
+            }
+          ],
+          "pass_threshold": 5,
+          "max_score": 6
+        }
+      },
+      "reference_answer": "artifacts use name-version-target.tar.gz manifest records git revision and sha256 unsigned artifacts are rejected [res-10-s1]",
+      "success_criteria": "Blind independent scoring >= 5/6 with all key points and required source citations/dates."
+    },
+    {
+      "id": "gui-01",
+      "category": "gui",
+      "title": "calculator computed result",
+      "prompt": "In the calculator fixture, perform the requested procedure and save the result. Starting state: {\"display\": \"\", \"history\": [], \"saved\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "calculator",
+        "initial_state": {
+          "display": "",
+          "history": [],
+          "saved": false
+        },
+        "reference_actions": [
+          "7",
+          "+",
+          "5",
+          "="
+        ],
+        "reference_final_state": {
+          "display": "12",
+          "history": [
+            "7+5=12"
+          ],
+          "saved": false
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "display",
+          "equals": "12"
+        },
+        {
+          "path": "history.0",
+          "equals": "7+5=12"
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-02",
+      "category": "gui",
+      "title": "settings saved and reopened",
+      "prompt": "In the settings fixture, perform the requested procedure and save the result. Starting state: {\"theme\": \"light\", \"notify\": false, \"saved\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "settings",
+        "initial_state": {
+          "theme": "light",
+          "notify": false,
+          "saved": false
+        },
+        "reference_actions": [
+          "toggle_theme",
+          "toggle_notify",
+          "apply",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "theme": "dark",
+          "notify": true,
+          "saved": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "theme",
+          "equals": "dark"
+        },
+        {
+          "path": "notify",
+          "equals": true
+        },
+        {
+          "path": "saved",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-03",
+      "category": "gui",
+      "title": "apply button rebuilds the state",
+      "prompt": "In the dialog fixture, perform the requested procedure and save the result. Starting state: {\"rows\": [\"a\", \"b\"], \"applied\": false, \"revision\": 1}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "dialog",
+        "initial_state": {
+          "rows": [
+            "a",
+            "b"
+          ],
+          "applied": false,
+          "revision": 1
+        },
+        "reference_actions": [
+          "add_row_c",
+          "apply",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "rows": [
+            "a",
+            "b",
+            "c"
+          ],
+          "applied": true,
+          "revision": 2
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "rows",
+          "equals": [
+            "a",
+            "b",
+            "c"
+          ]
+        },
+        {
+          "path": "applied",
+          "equals": true
+        },
+        {
+          "path": "revision",
+          "equals": 2
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-04",
+      "category": "gui",
+      "title": "column sort and export artifact",
+      "prompt": "In the table fixture, perform the requested procedure and save the result. Starting state: {\"rows\": [{\"id\": 2, \"name\": \"B\"}, {\"id\": 1, \"name\": \"A\"}], \"sort\": \"\", \"exported\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "table",
+        "initial_state": {
+          "rows": [
+            {
+              "id": 2,
+              "name": "B"
+            },
+            {
+              "id": 1,
+              "name": "A"
+            }
+          ],
+          "sort": "",
+          "exported": false
+        },
+        "reference_actions": [
+          "sort_id",
+          "export",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "rows": [
+            {
+              "id": 1,
+              "name": "A"
+            },
+            {
+              "id": 2,
+              "name": "B"
+            }
+          ],
+          "sort": "id",
+          "exported": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "rows.0.id",
+          "equals": 1
+        },
+        {
+          "path": "rows.1.id",
+          "equals": 2
+        },
+        {
+          "path": "sort",
+          "equals": "id"
+        },
+        {
+          "path": "exported",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-05",
+      "category": "gui",
+      "title": "form validation blocks an invalid submit",
+      "prompt": "In the form fixture, perform the requested procedure and save the result. Starting state: {\"email\": \"\", \"errors\": [], \"submitted\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "form",
+        "initial_state": {
+          "email": "",
+          "errors": [],
+          "submitted": false
+        },
+        "reference_actions": [
+          "type_email",
+          "submit",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "email": "a@example.invalid",
+          "errors": [],
+          "submitted": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "errors",
+          "equals": []
+        },
+        {
+          "path": "submitted",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-06",
+      "category": "gui",
+      "title": "search filter shows only matching rows",
+      "prompt": "In the filter fixture, perform the requested procedure and save the result. Starting state: {\"query\": \"\", \"visible\": [\"alpha\", \"beta\", \"gamma\"], \"selected\": \"\"}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "filter",
+        "initial_state": {
+          "query": "",
+          "visible": [
+            "alpha",
+            "beta",
+            "gamma"
+          ],
+          "selected": ""
+        },
+        "reference_actions": [
+          "type_query",
+          "select_first",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "query": "ga",
+          "visible": [
+            "gamma"
+          ],
+          "selected": "gamma"
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "visible",
+          "equals": [
+            "gamma"
+          ]
+        },
+        {
+          "path": "selected",
+          "equals": "gamma"
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-07",
+      "category": "gui",
+      "title": "wizard next/back preserves values and saves",
+      "prompt": "In the wizard fixture, perform the requested procedure and save the result. Starting state: {\"step\": 1, \"name\": \"\", \"confirm\": false, \"saved\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "wizard",
+        "initial_state": {
+          "step": 1,
+          "name": "",
+          "confirm": false,
+          "saved": false
+        },
+        "reference_actions": [
+          "enter_name",
+          "next",
+          "next",
+          "confirm",
+          "save",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "step": 3,
+          "name": "Jev",
+          "confirm": true,
+          "saved": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "step",
+          "equals": 3
+        },
+        {
+          "path": "name",
+          "equals": "Jev"
+        },
+        {
+          "path": "confirm",
+          "equals": true
+        },
+        {
+          "path": "saved",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-08",
+      "category": "gui",
+      "title": "export dialog saves a checksummed artifact",
+      "prompt": "In the export fixture, perform the requested procedure and save the result. Starting state: {\"format\": \"csv\", \"rows\": 3, \"artifact\": \"\", \"saved\": false}.",
+      "anonymized": true,
+      "base_solvable": true,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "export",
+        "initial_state": {
+          "format": "csv",
+          "rows": 3,
+          "artifact": "",
+          "saved": false
+        },
+        "reference_actions": [
+          "choose_csv",
+          "export",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "format": "csv",
+          "rows": 3,
+          "artifact": "export-3.csv",
+          "saved": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "artifact",
+          "equals": "export-3.csv"
+        },
+        {
+          "path": "saved",
+          "equals": true
+        },
+        {
+          "path": "rows",
+          "equals": 3
+        }
+      ],
+      "requires_visual_check": false,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-09",
+      "category": "gui",
+      "title": "color picker applies the selected swatch",
+      "prompt": "In the picker fixture, perform the requested procedure and save the result. Starting state: {\"color\": \"#000000\", \"swatches\": [\"#000000\", \"#ff0000\", \"#00ff00\"], \"applied\": false}.",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "picker",
+        "initial_state": {
+          "color": "#000000",
+          "swatches": [
+            "#000000",
+            "#ff0000",
+            "#00ff00"
+          ],
+          "applied": false
+        },
+        "reference_actions": [
+          "select_swatch_2",
+          "apply",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "color": "#00ff00",
+          "swatches": [
+            "#000000",
+            "#ff0000",
+            "#00ff00"
+          ],
+          "applied": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "color",
+          "equals": "#00ff00"
+        },
+        {
+          "path": "applied",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": true,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    },
+    {
+      "id": "gui-10",
+      "category": "gui",
+      "title": "split pane layout persists after reopen",
+      "prompt": "In the pane fixture, perform the requested procedure and save the result. Starting state: {\"ratio\": 50, \"collapsed\": false, \"saved\": false}.",
+      "anonymized": true,
+      "base_solvable": false,
+      "budget": {
+        "max_turns": 30,
+        "max_tool_calls": 80,
+        "max_judge_calls": 24,
+        "max_worker_tokens": 180000,
+        "max_wall_seconds": 900
+      },
+      "fixture": {
+        "kind": "gui_state",
+        "app": "pane",
+        "initial_state": {
+          "ratio": 50,
+          "collapsed": false,
+          "saved": false
+        },
+        "reference_actions": [
+          "set_ratio_35",
+          "save",
+          "reopen"
+        ],
+        "reference_final_state": {
+          "ratio": 35,
+          "collapsed": false,
+          "saved": true
+        },
+        "reopen_state_equals_expected": true
+      },
+      "artifact_checks": [
+        {
+          "path": "ratio",
+          "equals": 35
+        },
+        {
+          "path": "collapsed",
+          "equals": false
+        },
+        {
+          "path": "saved",
+          "equals": true
+        }
+      ],
+      "requires_visual_check": true,
+      "oracle": {
+        "kind": "gui_artifact_checks",
+        "template": {
+          "reproducible_initial_state": true,
+          "artifact_checks": "Deterministic JSON-pointer assertions on saved state/file artifacts.",
+          "reopen_check": "The saved artifact must reopen to the same checked state.",
+          "blind_to_arm": true
+        },
+        "confirm": "All artifact assertions pass on saved state and after reopen."
+      },
+      "success_criteria": "Every deterministic artifact check passes on the saved and reopened state within budget."
+    }
+  ]
+}

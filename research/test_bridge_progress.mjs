@@ -24,8 +24,10 @@ test("changing probes, read-only inspection and acknowledgements have no call-co
 
 test("normalized failure survives a rewritten retry and fires once until new evidence", () => {
   const observe = createProgressDetector();
-  const first = probe("first", "window not found", 7);
-  const retry = probe("second", "unknown window", 1);
+  // Categorized failures now carry a short fingerprint of command plus
+  // normalized text; rewriting only a volatile address still collides.
+  const first = probe("check target", "window not found at 0x1", 7);
+  const retry = probe("check target", "window not found at 0x2", 7);
   assert.equal(observe(first), null);
   assert.equal(observe(retry), "repeated_failure_no_progress: target_unavailable");
   assert.equal(observe(first), null);
