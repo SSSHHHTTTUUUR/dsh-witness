@@ -36,7 +36,7 @@ import {
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { posix as posixPath } from "node:path";
 
@@ -58,11 +58,24 @@ export function classifyAnchorEvidence(selected) {
 }
 export const inject = ["tools", "commands"];
 export const BRIDGE_VERSION = "0.2.1";
-function detectRevision() {
-  const environment = process.env.DSH_JEV_BRIDGE_REVISION || process.env.JEV_BRIDGE_REVISION;
-  if (environment && environment.trim()) return environment.trim();
+function readRevisionFile(url) {
   try {
-    const root = fileURLToPath(new URL("../", import.meta.url));
+    const info = lstatSync(url);
+    if (!info.isFile() || (info.mode & 0o022) !== 0) return null;
+    const line = readFileSync(url, "utf8").trim().split(/\r?\n/, 1)[0]?.trim();
+    return line || null;
+  } catch {
+    return null;
+  }
+}
+
+export function detectRevision(moduleUrl = import.meta.url, env = process.env) {
+  const environment = env.DSH_JEV_BRIDGE_REVISION || env.JEV_BRIDGE_REVISION;
+  if (environment && environment.trim()) return environment.trim().split(/\r?\n/, 1)[0].trim();
+  const sibling = readRevisionFile(new URL("./revision", moduleUrl));
+  if (sibling) return sibling;
+  try {
+    const root = fileURLToPath(new URL("../", moduleUrl));
     const git = (args) => execFileSync("git", ["-C", root, ...args], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }).trim();

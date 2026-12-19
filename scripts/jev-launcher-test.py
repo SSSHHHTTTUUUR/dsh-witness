@@ -456,6 +456,37 @@ def run_tests(root):
         check("check exits 0", result.returncode == 0, result.stderr[-400:])
         check("check prints health line", "healthy" in result.stdout)
 
+        rev_file = home / ".local" / "lib" / "dsh-jev" / "revision"
+        installed_launcher = home / ".local" / "bin" / "dsh-jev"
+        shutil.copy2(LAUNCHER, installed_launcher)
+        installed_launcher.chmod(0o755)
+        rev_file.write_text("deadbeef\n")
+        rev_file.chmod(0o600)
+        base_env = {"PATH": os.environ["PATH"], "HOME": str(home), "RECORD_FILE": os.environ["RECORD_FILE"]}
+        result = subprocess.run([sys.executable, str(installed_launcher), "--check"],
+                                env=base_env, capture_output=True, text=True, timeout=60)
+        check("installed launcher reports revision from file",
+              result.returncode == 0 and "bridge=deadbeef" in result.stdout and "proxy=" in result.stdout,
+              result.stdout + result.stderr)
+        result = subprocess.run([sys.executable, str(installed_launcher), "--check"],
+                                env=dict(base_env, DSH_JEV_BRIDGE_REVISION="override1"),
+                                capture_output=True, text=True, timeout=60)
+        check("env overrides revision file", result.returncode == 0 and "bridge=override1" in result.stdout,
+              result.stdout + result.stderr)
+        rev_file.chmod(0o664)
+        launcher_ns = runpy.run_path(str(installed_launcher))
+        check("launcher rejects group-writable revision file",
+              launcher_ns["read_revision_file"](rev_file) is None)
+        rev_file.unlink()
+        real_rev = rev_file.with_name("real-revision")
+        real_rev.write_text("symrev\n")
+        real_rev.chmod(0o600)
+        rev_file.symlink_to(real_rev)
+        check("launcher rejects symlink revision file",
+              launcher_ns["read_revision_file"](rev_file) is None)
+        rev_file.unlink()
+        real_rev.unlink()
+
     server.shutdown()
     print("failures:", failures if failures else "none")
     return 1 if failures else 0

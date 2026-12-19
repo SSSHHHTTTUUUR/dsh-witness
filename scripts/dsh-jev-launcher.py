@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,12 +26,41 @@ KEYS = {
 }
 
 
+def read_revision_file(path):
+    """Read a single-line revision marker without following symlinks or unsafe files."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o022):
+            return None
+        text = os.read(fd, 128).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    lines = text.strip().splitlines()
+    line = lines[0].strip() if lines else ""
+    return line or None
+
+
 def repo_revision():
-    """Exact repository revision for the bridge metadata, with dirty marker."""
-    override = os.environ.get("JEV_BRIDGE_REVISION")
-    if override and override.strip():
-        return override.strip()
+    """Build or installed revision for bridge metadata, with dirty marker."""
+    for var in ("DSH_JEV_BRIDGE_REVISION", "JEV_BRIDGE_REVISION"):
+        override = os.environ.get(var, "").strip()
+        if override:
+            return override.splitlines()[0].strip()
     root = Path(__file__).resolve().parent.parent
+    sibling = read_revision_file(root / "lib/dsh-jev/revision")
+    if sibling:
+        return sibling
+    if not (root / ".git").exists():
+        installed = read_revision_file(RUNTIME / "revision")
+        if installed:
+            return installed
     try:
         head = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
@@ -386,7 +416,12 @@ def main(args):
                 base_url, config = endpoint(proxy, port, log)
                 control.unlink()
                 if args == ["--check"]:
-                    print("dsh-jev: Jev is healthy and its upstream proxy is reachable")
+                    proxy_rev = config.get("proxy_revision", "unknown")
+                    bridge_rev = repo_revision()
+                    print(
+                        "dsh-jev: Jev is healthy and its upstream proxy is reachable "
+                        f"(proxy={proxy_rev}, bridge={bridge_rev})"
+                    )
                     return 0
                 scratch = Path(directory) / "scratch"
                 for name in ("cache", "state", "share", "cargo", "npm-cache"):

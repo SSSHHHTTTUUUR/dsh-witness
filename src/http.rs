@@ -1207,46 +1207,25 @@ struct LogLine<'a> {
     diagnostic_id: Option<&'a str>,
 }
 
-/// Exact runtime revision when available: explicit environment, then the
-/// repository HEAD (with a dirty marker). Never fabricates a commit hash when
-/// the build or runtime has no git metadata.
+/// Exact revision when available: explicit runtime environment override, then
+/// the revision baked in at compile time by build.rs. Never reads live git
+/// state at runtime, so editing the checkout cannot relabel an installed binary.
+fn resolve_proxy_revision(runtime: Option<&str>, embedded: Option<&str>) -> String {
+    for candidate in [runtime, embedded].into_iter().flatten() {
+        let trimmed = candidate.trim().lines().next().unwrap_or("").trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
 fn proxy_revision() -> &'static str {
     static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     REVISION
         .get_or_init(|| {
-            if let Ok(value) = std::env::var("JEV_PROXY_REVISION") {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-            if let Some(value) = option_env!("JEV_PROXY_REVISION") {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-            let manifest = env!("CARGO_MANIFEST_DIR");
-            let git = |args: &[&str]| {
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(manifest)
-                    .args(args)
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-                    .filter(|value| !value.is_empty())
-            };
-            if let Some(revision) = git(&["rev-parse", "--short", "HEAD"]) {
-                let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
-                return if dirty {
-                    format!("{revision}-dirty")
-                } else {
-                    revision
-                };
-            }
-            "unknown".to_string()
+            let runtime = std::env::var("JEV_PROXY_REVISION").ok();
+            resolve_proxy_revision(runtime.as_deref(), option_env!("JEV_PROXY_REVISION"))
         })
         .as_str()
 }
@@ -2887,5 +2866,21 @@ mod tests {
             "deepseek-v4-pro"
         ));
         assert!(worker_model_pinned("", "deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn proxy_revision_prefers_runtime_then_embedded_then_unknown() {
+        assert_eq!(
+            resolve_proxy_revision(Some(" live123\nextra "), Some("build456")),
+            "live123"
+        );
+        assert_eq!(
+            resolve_proxy_revision(Some("   "), Some("build456")),
+            "build456"
+        );
+        assert_eq!(resolve_proxy_revision(None, Some("build456")), "build456");
+        assert_eq!(resolve_proxy_revision(None, Some("")), "unknown");
+        assert_eq!(resolve_proxy_revision(None, None), "unknown");
+        assert_ne!(proxy_revision(), "");
     }
 }

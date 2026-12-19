@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   BRIDGE_REVISION,
   BRIDGE_VERSION,
   apply,
   checkIntent,
+  detectRevision,
   didMutate,
   localDeny,
   markReminded,
@@ -2395,4 +2397,23 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
   assert.ok(cancelled);
   assert.equal(cancelled.reason, "command_off");
   assert.match(cancelled.diagnostic_id, /^diag-/);
+});
+
+test("detectRevision reads sibling revision file safely and prefers env override", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-rev-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const moduleUrl = pathToFileURL(join(dir, "jev-bridge.mjs"));
+  const revPath = join(dir, "revision");
+  assert.equal(detectRevision(moduleUrl, {}), "unknown");
+  writeFileSync(revPath, "abc1234-dirty\nextra\n", { mode: 0o600 });
+  assert.equal(detectRevision(moduleUrl, {}), "abc1234-dirty");
+  assert.equal(detectRevision(moduleUrl, { DSH_JEV_BRIDGE_REVISION: "env999\n" }), "env999");
+  assert.equal(detectRevision(moduleUrl, { JEV_BRIDGE_REVISION: "env888" }), "env888");
+  chmodSync(revPath, 0o664);
+  assert.equal(detectRevision(moduleUrl, {}), "unknown");
+  rmSync(revPath);
+  const target = join(dir, "real-revision");
+  writeFileSync(target, "sym123\n", { mode: 0o600 });
+  symlinkSync(target, revPath);
+  assert.equal(detectRevision(moduleUrl, {}), "unknown");
 });
