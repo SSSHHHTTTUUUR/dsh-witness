@@ -24,7 +24,7 @@ Facts observed in the installed runtime:
     instead of stopping.
   - lines 962–971: the assistant message is committed to the session before
     the turn-stopping dispatch runs.
-- Bridge hooks already present in `bridge/home/tea/config/dsh/jev-bridge.mjs`:
+- Bridge hooks already present in `bridge/jev-bridge.mjs`:
   `agent/pre-step` (injects notices for the next model request) and
   `agent/turn-stopping` (finishes diagnostics; advisory/TUI path was
   deliberately non-blocking).

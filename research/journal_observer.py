@@ -2191,7 +2191,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _normalize_cli_argv(argv: Sequence[str]) -> list[str]:
-    """Allow real DSH slugs (``--home-tea--``) as ``--cwd-slug`` values.
+    """Allow real DSH slugs (``--home-user--``) as ``--cwd-slug`` values.
 
     argparse otherwise interprets a leading ``--`` token as an option.  Only a
     token that looks like a slug (leading and trailing double dash) is folded

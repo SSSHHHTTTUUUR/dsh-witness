@@ -21,7 +21,7 @@ chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-jev" "$stage/confi
 install -m 0755 target/release/jev-proxy "$stage/lib/dsh-jev/jev-proxy"
 install -m 0755 scripts/dsh-jev-launcher.py "$stage/bin/dsh-jev"
 for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs; do
-    install -m 0600 "bridge/home/tea/config/dsh/$module" "$stage/lib/dsh-jev/$module"
+    install -m 0600 "bridge/$module" "$stage/lib/dsh-jev/$module"
 done
 install -m 0600 config.example.toml "$stage/config/jev.toml.example"
 install -m 0644 README.md CHANGELOG.md LICENSE "$stage/share/doc/jev-proxy/"
@@ -56,7 +56,7 @@ chmod 0644 "$tarball"
 install -m 0755 target/release/jev-proxy "$assets/jev-proxy-v${version}-linux-x86_64"
 install -m 0755 scripts/dsh-jev-launcher.py "$assets/dsh-jev-v${version}"
 for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs; do
-    install -m 0600 "bridge/home/tea/config/dsh/$module" "$assets/$module"
+    install -m 0600 "bridge/$module" "$assets/$module"
 done
 install -m 0600 config.example.toml "$assets/jev.toml.example"
 install -m 0755 "$stage/install.sh" "$assets/install.sh"

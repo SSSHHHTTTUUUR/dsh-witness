@@ -169,9 +169,50 @@ impl std::fmt::Display for DecisionsRoute {
     }
 }
 
+pub const DEFAULT_WORKER_MODEL: &str = "deepseek-v4.1-flash";
+
+fn default_effort() -> String {
+    "high".into()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostPolicy {
+    pub blocked_paths: Vec<String>,
+    pub blocked_commands: Vec<Vec<String>>,
+}
+
+impl Default for HostPolicy {
+    fn default() -> Self {
+        Self {
+            blocked_paths: ["/etc/shadow", "/etc/gshadow", "/etc/ssl/private"]
+                .map(String::from)
+                .into(),
+            blocked_commands: [
+                "reboot",
+                "poweroff",
+                "shutdown",
+                "halt",
+                "systemctl reboot",
+                "systemctl poweroff",
+                "systemctl halt",
+            ]
+            .map(|cmd| cmd.split_whitespace().map(String::from).collect())
+            .into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    #[serde(default)]
+    pub worker_model: Option<String>,
+    #[serde(default = "default_effort", alias = "reasoningEffort")]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub blocked_paths: Vec<String>,
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
     #[serde(default)]
     pub mode: Mode,
     #[serde(default = "default_listen")]
@@ -223,9 +264,9 @@ pub struct FileConfig {
     pub openrouter_fallback: bool,
     /// Substring the worker model id must contain, e.g. `deepseek-v4.1-flash`.
     /// A `:latest` alias fails even when the substring is present. Empty
-    /// skips the pin check so older files keep working.
+    /// disables the check. An omitted pin follows an explicit worker_model.
     #[serde(default)]
-    pub expected_worker_model: String,
+    pub expected_worker_model: Option<String>,
     #[serde(default)]
     pub enforce_pinned_model: ModelPin,
     #[serde(default)]
@@ -377,6 +418,10 @@ impl Default for FileConfig {
         Self {
             mode: Mode::Shadow,
             listen: default_listen(),
+            worker_model: None,
+            reasoning_effort: default_effort(),
+            blocked_paths: Vec::new(),
+            blocked_commands: Vec::new(),
             upstream_proxy: default_proxy(),
             worker_origin: default_origin(),
             decisions_url: None,
@@ -394,7 +439,7 @@ impl Default for FileConfig {
             tui_field: default_tui_field(),
             openrouter_origin: default_openrouter_origin(),
             openrouter_fallback: default_openrouter_fallback(),
-            expected_worker_model: String::new(),
+            expected_worker_model: None,
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
             workflow_mode: WorkflowMode::default(),
@@ -490,6 +535,9 @@ matching x-jev-control-token header.
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub worker_model: String,
+    pub reasoning_effort: String,
+    pub host_policy: HostPolicy,
     pub mode: Mode,
     pub listen: SocketAddr,
     pub upstream_proxy: String,
@@ -556,6 +604,48 @@ impl Settings {
         let upstream_proxy = cli.upstream_proxy.clone().unwrap_or(file.upstream_proxy);
         let listen_addr = parse_loopback(&listen)?;
         check_proxy(&upstream_proxy)?;
+        let worker_model = file
+            .worker_model
+            .as_deref()
+            .unwrap_or(DEFAULT_WORKER_MODEL)
+            .to_owned();
+        if worker_model.is_empty()
+            || worker_model.contains(char::is_whitespace)
+            || worker_model.contains('/')
+        {
+            anyhow::bail!(
+                "worker_model must be an OpenCode Go catalog id without whitespace or slashes"
+            );
+        }
+        if file.reasoning_effort.is_empty() || file.reasoning_effort.contains(char::is_whitespace) {
+            anyhow::bail!("reasoning_effort must be a non-empty provider effort id");
+        }
+        let mut host_policy = HostPolicy::default();
+        for path in file.blocked_paths {
+            if path.trim_matches('/').is_empty()
+                || !path.starts_with('/')
+                || path.split('/').any(|part| matches!(part, "." | ".."))
+                || path.trim() != path
+                || path.contains(char::is_control)
+            {
+                anyhow::bail!("blocked_paths requires absolute paths without dot components");
+            }
+            host_policy
+                .blocked_paths
+                .push(path.trim_end_matches('/').to_owned());
+        }
+        for command in file.blocked_commands {
+            let words: Vec<_> = command.split_whitespace().map(String::from).collect();
+            if words.is_empty()
+                || words[0].contains('/')
+                || command.contains(['|', '&', ';', '\n', '"', '\\', '\''])
+            {
+                anyhow::bail!(
+                    "blocked_commands requires a program name and optional literal arguments"
+                );
+            }
+            host_policy.blocked_commands.push(words);
+        }
         if !(0.0..=1.0).contains(&file.stop_noul) {
             anyhow::bail!("stop_noul must be between 0 and 1");
         }
@@ -679,6 +769,9 @@ impl Settings {
             None => None,
         };
         Ok(Self {
+            worker_model,
+            reasoning_effort: file.reasoning_effort,
+            host_policy,
             mode: file.mode,
             listen: listen_addr,
             upstream_proxy,
@@ -699,7 +792,10 @@ impl Settings {
             tui_notice: file.tui_notice,
             tui_field: file.tui_field,
             openrouter_origin: file.openrouter_origin,
-            expected_worker_model: file.expected_worker_model,
+            expected_worker_model: file
+                .expected_worker_model
+                .or(file.worker_model)
+                .unwrap_or_default(),
             enforce_pinned_model: file.enforce_pinned_model,
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
@@ -745,6 +841,9 @@ impl Settings {
         Self {
             mode,
             listen: "127.0.0.1:0".parse().unwrap(),
+            worker_model: DEFAULT_WORKER_MODEL.into(),
+            reasoning_effort: default_effort(),
+            host_policy: HostPolicy::default(),
             upstream_proxy: upstream_proxy.to_string(),
             worker_origin: worker_origin.to_string(),
             decisions_url: "http://127.0.0.1:9/unused".to_string(),
@@ -1004,7 +1103,7 @@ enable_jev_tool = true
         assert_eq!(cfg.read_only_streak_turns, 15);
         assert_eq!(cfg.tui_notice, TuiNotice::Stop);
         assert_eq!(cfg.tui_field, TuiField::Auto);
-        assert!(cfg.expected_worker_model.is_empty());
+        assert!(cfg.expected_worker_model.is_none());
         assert_eq!(cfg.enforce_pinned_model, ModelPin::Warn);
         assert_eq!(cfg.openrouter_origin, "https://openrouter.ai/api");
         assert_eq!(cfg.decisions_route, None);
@@ -1150,6 +1249,32 @@ enable_jev_tool = true
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_settings_reject_unusable_rules_and_preserve_explicit_pins() {
+        let load = |text| {
+            Settings::from_file(
+                toml::from_str(text).unwrap(),
+                &test_cli(),
+                "worker".into(),
+                String::new(),
+            )
+        };
+        for invalid in [
+            "blocked_paths = ['relative']",
+            "blocked_paths = ['/']",
+            "blocked_commands = [' ']",
+            "blocked_commands = ['run | sh']",
+            "worker_model = ''",
+            "reasoning_effort = ' '",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+        let settings = load("worker_model = 'custom'\nexpected_worker_model = ''").unwrap();
+        assert_eq!(settings.worker_model, "custom");
+        assert!(settings.expected_worker_model.is_empty());
+        assert_eq!(settings.reasoning_effort, "high");
     }
 
     fn test_cli() -> Cli {

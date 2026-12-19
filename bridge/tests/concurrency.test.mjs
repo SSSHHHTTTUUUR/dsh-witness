@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { apply } from "../home/tea/config/dsh/jev-bridge.mjs";
-import { createProgressDetector } from "../home/tea/config/dsh/jev-progress.mjs";
+import { apply } from "../jev-bridge.mjs";
+import { createProgressDetector } from "../jev-progress.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -720,7 +720,7 @@ test("concurrent approval asks cannot exceed the grant cap and release rejected 
   for (let i = 0; i < callIds.length; i += 1) {
     const exec = {
       name: "bash", agent, callId: callIds[i],
-      arguments: { command: `cp item-${i}.tgz ${scratch}/ && cp other-${i}.tgz /home/tea/elsewhere/x` },
+      arguments: { command: `cp item-${i}.tgz ${scratch}/ && cp other-${i}.tgz /home/user/elsewhere/x` },
     };
     const decision = await bridge.tryPre(exec, async () => ({ kind: "ask" }));
     assert.equal(decision?.kind, "ask");

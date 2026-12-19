@@ -18,7 +18,7 @@ import {
   apply,
   didMutate,
   localDenyDetail,
-} from "../home/tea/config/dsh/jev-bridge.mjs";
+} from "../jev-bridge.mjs";
 
 const raw = JSON.parse(
   readFileSync(new URL("../../tests/policy-fixtures.json", import.meta.url), "utf8"),
@@ -407,7 +407,7 @@ test("approval assist answers only live pre-execute sightings and fails closed",
     // Unparseable commands delegate instead of guessing a scope.
     const eight = agent("sess-9");
     await pre(
-      { name: "bash", agent: eight, callId: "call-opaque", arguments: { command: "make build OUT=/home/tea/scratch/x" } },
+      { name: "bash", agent: eight, callId: "call-opaque", arguments: { command: "make build OUT=/home/user/scratch/x" } },
       async () => ({ kind: "ask" }),
     );
     assert.equal(
@@ -485,7 +485,7 @@ test("approval assist ambiguous cases go through the judge with a strict binary 
     // Partially in scope: judge decides, match=false delegates.
     const two = agent("judge-2");
     await pre(
-      { name: "bash", agent: two, callId: "mix-1", arguments: { command: `cp a.txt ${SCRATCH_DIR}/ && cp b.txt /home/tea/elsewhere/x` } },
+      { name: "bash", agent: two, callId: "mix-1", arguments: { command: `cp a.txt ${SCRATCH_DIR}/ && cp b.txt /home/user/elsewhere/x` } },
       async () => ({ kind: "ask" }),
     );
     assessReply = { match: false };
@@ -496,7 +496,7 @@ test("approval assist ambiguous cases go through the judge with a strict binary 
     assert.equal(assessBodies.length, 2);
     assert.equal(assessBodies[1].operation_class, "write");
     assert.equal(assessBodies[1].targets.length, 2);
-    assert.ok(assessBodies[1].targets.includes("/home/tea/elsewhere/x"));
+    assert.ok(assessBodies[1].targets.includes("/home/user/elsewhere/x"));
 
     // Fail-closed contract: 503, malformed body, and a thrown fetch all delegate.
     for (const reply of [503, "malformed"]) {
@@ -550,7 +550,7 @@ test("approval assist ambiguous cases go through the judge with a strict binary 
 
 test("approval assist: invalid or rejected scope roots delegate without a steer", async () => {
   const origFetch = globalThis.fetch;
-  let scopeRoot = "/home/tea/bridge-approval-missing";
+  let scopeRoot = "/home/user/bridge-approval-missing";
   globalThis.fetch = async () =>
     new Response(
       JSON.stringify({
@@ -680,7 +680,7 @@ test("bridge-local denies post a sanitized /jev/deny-log to a live stub server",
     const pre = ctx.hooks.get("tools/pre-execute");
     const one = agent("deny-sess");
     const denied = await pre(
-      { name: "read", agent: one, arguments: { path: "/etc/sing-box/config.json" }, callId: "dl-1" },
+      { name: "read", agent: one, arguments: { path: "/etc/ssl/private/config.json" }, callId: "dl-1" },
       async () => ({ kind: "allow" }),
     );
     assert.equal(denied.kind, "deny");
@@ -692,10 +692,10 @@ test("bridge-local denies post a sanitized /jev/deny-log to a live stub server",
     assert.match(entry.body.fingerprint, /^[0-9a-f]{64}$/);
     assert.equal(
       entry.body.argument_bytes,
-      Buffer.byteLength(JSON.stringify({ path: "/etc/sing-box/config.json" }), "utf8"),
+      Buffer.byteLength(JSON.stringify({ path: "/etc/ssl/private/config.json" }), "utf8"),
     );
     assert.ok(
-      !JSON.stringify(entry.body).includes("sing-box/config.json"),
+      !JSON.stringify(entry.body).includes("private/config.json"),
       "argument content must never be posted",
     );
     // The proxy schema is strict (deny_unknown_fields): no extra keys ride

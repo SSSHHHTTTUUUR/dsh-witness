@@ -163,7 +163,7 @@ python3 -B -m unittest discover -s research
 bash scripts/tests/test-opencode-review.sh
 python3 -B research/replay_bridge_progress.py
 proxy="$PWD/target/release/jev-proxy"
-bridge="$PWD/bridge/home/tea/config/dsh/jev-bridge.mjs"
+bridge="$PWD/bridge/jev-bridge.mjs"
 dsh_bin="$(command -v dsh)"
 python3 -B - "$proxy" "$bridge" <<'PYTHON'
 import os, subprocess, sys, tempfile
@@ -213,19 +213,16 @@ python3 -B eval/summarize_pairs.py "$out"/*.jsonl
 ## Historical inventory (2026-12-08)
 
 Checked against the running machine on 2026-12-08. Evidence:
-`target/jev-audit/evidence-digest.md` in the main checkout. This file
-supersedes the layout facts in
-[dsh-jev-deployment.md](dsh-jev-deployment.md) (the retired NixOS
-deployment, kept as history).
+`target/jev-audit/evidence-digest.md` in the main checkout.
 
 | Component | Current state |
 | --- | --- |
-| DSH runtime | **0.2.2-rc.5**, npm layout (no nix on this host) |
+| DSH runtime | **0.2.2-rc.5**, npm layout |
 | Launcher | python, `~/.local/bin/dsh-jev` |
 | Runtime tree | `~/.local/lib/dsh-jev` (the candidate launcher starts the proxy binary through the dynamic loader) |
 | Supervisor config | `~/.config/dsh/jev.toml`, created from `config.example.toml`, mode 0600 |
 | Proxy | loopback, fresh port per invocation; credentials are injected only into the proxy process env — the DSH worker gets a synthetic token |
-| Egress | pinned local egress proxy; the evidence digest records port **1081** on this machine (the code default is 1080; the launcher honors an env override) |
+| Egress | `upstream_proxy` in `jev.toml`, overridden by `DSH_JEV_UPSTREAM_PROXY` on launch |
 | Verdict log | `~/.local/state/jev-proxy/verdicts.jsonl` (991 rows at 10:06 UTC on 2026-12-08) |
 | Substituted home | `~/.local/state/dsh-jev/tui-home` (candidate launcher): fixed, reused, read-only for agent processes |
 | Filesystem | whole `/home` is a read-only mount for agent processes; the session workspace is re-mounted rw; the platform temp area is a per-tool-call tmpfs (files do not survive across tool calls) |
@@ -241,8 +238,6 @@ deployment, kept as history).
 ### Not verified in this audit
 
 - Exact installed bridge path and hashes under the npm layout.
-- The ownership of the upstream egress proxy on port 1081 vs the 1080
-  default (see the note above; reconcile before relying on either).
 - Preset inventory of the installed profiles beyond the two above.
 
 The launcher candidate (`scripts/dsh-jev-launcher.py` in this repo) is

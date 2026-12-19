@@ -66,7 +66,7 @@ python3 journal_observer.py --enable --once --session <uuid> --session <uuid>
 
 # Exact project slug, including the leading and trailing dashes used on disk.
 # The equals form is safest; the CLI also accepts the separated slug token.
-python3 journal_observer.py --enable --once --cwd-slug=--home-tea--
+python3 journal_observer.py --enable --once --cwd-slug=--home-user--
 
 # Skip events older than an ISO-8601 time or epoch seconds.
 python3 journal_observer.py --enable --once --since 2026-12-01T00:00:00Z

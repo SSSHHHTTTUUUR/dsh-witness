@@ -14,6 +14,17 @@
 
 mode = "shadow"
 
+# OpenCode Go catalog id for DSH and worker-side reviews.
+worker_model = "deepseek-v4.1-flash"
+# DSH reasoningEffort for headless and TUI sessions.
+reasoning_effort = "high"
+
+# Additional absolute paths (including descendants) and literal commands.
+# Examples: ["/srv/private"] and ["deploy apply", "format-disk"].
+# Linux defaults remain active even with empty arrays.
+blocked_paths = []
+blocked_commands = []
+
 # Loopback only. 127.0.0.1:0 lets the kernel pick a free port.
 listen = "127.0.0.1:0"
 
@@ -103,7 +114,8 @@ openrouter_fallback = false
 # Substring the worker model must contain. A :latest alias is rejected even
 # when this substring is present. off | warn | block.
 # Empty expected_worker_model disables the check.
-expected_worker_model = "deepseek-v4.1-flash"
+# Defaults to worker_model when set. Override only for a different pin.
+# expected_worker_model = ""
 enforce_pinned_model = "warn"
 
 # Opt in with "staged" to require requirements and plan approval on complex

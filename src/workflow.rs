@@ -44,9 +44,6 @@ const READINESS_MIN_CONFIDENCE: f64 = 0.7;
 /// A rejection explanation is worth more than one short sentence. The same
 /// budget covers the remaining document reviews.
 const REVIEW_MAX_TOKENS: u32 = 1024;
-/// Document reviews and unexplained approval rejections both use this id on
-/// the worker origin.
-const REVIEW_MODEL: &str = "deepseek-v4.1-flash";
 /// If the worker origin cannot answer, a configured OpenRouter key retries the
 /// same bounded request on this pinned checkpoint. Without it, the caller
 /// falls back to the structured checklist.
@@ -166,7 +163,7 @@ pub fn pre_execute_with_paths(
     command: &str,
     paths: &[String],
 ) -> Gate {
-    if let Some(denied) = safety_block_rule(command, &state.workspace) {
+    if let Some(denied) = safety_block_rule(command, &state.workspace, &settings.host_policy) {
         return Gate {
             action: "deny",
             reason: denied.message,
@@ -175,7 +172,7 @@ pub fn pre_execute_with_paths(
     }
     if policy::is_fs_or_search_tool(tool) {
         for operand in paths {
-            if let Some(kind) = policy::secret_path_for_operand(operand) {
+            if let Some(kind) = policy::secret_path_for_operand(operand, &settings.host_policy) {
                 return Gate {
                     action: "deny",
                     reason: policy::secret_reason(kind).to_string(),
@@ -184,7 +181,9 @@ pub fn pre_execute_with_paths(
             }
         }
         if paths.is_empty() && !command.trim().is_empty() {
-            if let Some(kind) = policy::secret_path_for_operand(command.trim()) {
+            if let Some(kind) =
+                policy::secret_path_for_operand(command.trim(), &settings.host_policy)
+            {
                 return Gate {
                     action: "deny",
                     reason: policy::secret_reason(kind).to_string(),
@@ -792,7 +791,13 @@ pub async fn judge_approved(
             (false, rejection_with_next_step(kind, &answer.reason))
         }
         "no" => {
-            let payload = readiness_payload(kind, pinned, approved_requirements, text);
+            let payload = readiness_payload(
+                &settings.worker_model,
+                kind,
+                pinned,
+                approved_requirements,
+                text,
+            );
             independent_readiness(egress, settings, session, kind, payload, &deadline).await
         }
         // A malformed choice is an unavailable check, not a rejection reason.
@@ -910,7 +915,13 @@ fn rejection_checklist(kind: &str) -> String {
 /// check. The whole accepted goal, approved requirements, and submission are
 /// passed in; the check is separate from the Decisions call so the token
 /// budget and the redaction surface stay easy to review.
-fn readiness_payload(kind: &str, pinned: &str, approved_requirements: &str, text: &str) -> Value {
+fn readiness_payload(
+    model: &str,
+    kind: &str,
+    pinned: &str,
+    approved_requirements: &str,
+    text: &str,
+) -> Value {
     let requirements = if kind == "requirements" {
         ""
     } else {
@@ -922,7 +933,7 @@ fn readiness_payload(kind: &str, pinned: &str, approved_requirements: &str, text
         PLAN_STATE_CAP
     };
     json!({
-        "model": REVIEW_MODEL,
+        "model": model,
         "temperature": 0,
         "max_tokens": REVIEW_MAX_TOKENS,
         "messages": [
@@ -1187,7 +1198,7 @@ async fn call_review(
         _ => return Err(ReviewError::InvalidVerdict(format!("unknown review part {part}"))),
     };
     let payload = json!({
-        "model": REVIEW_MODEL,
+        "model": settings.worker_model,
         "temperature": 0,
         "max_tokens": REVIEW_MAX_TOKENS,
         "messages": [
@@ -1317,9 +1328,9 @@ impl ReviewRoute {
         }
     }
 
-    fn model(self) -> &'static str {
+    fn model(self, worker_model: &str) -> &str {
         match self {
-            Self::Worker => REVIEW_MODEL,
+            Self::Worker => worker_model,
             Self::Router => REVIEW_FALLBACK_MODEL,
         }
     }
@@ -1335,9 +1346,9 @@ async fn review_once<T>(
     parse: impl Fn(&Value) -> Result<T, ReviewAttemptError>,
 ) -> Result<T, ReviewAttemptError> {
     let operation = route.label();
-    let model = route.model();
+    let model = route.model(&settings.worker_model);
     let url = map_upstream(route.origin(settings), "/chat/completions");
-    let payload = prepare_review_payload(payload, route);
+    let payload = prepare_review_payload(payload, route, model);
     let mut request = egress
         .client()
         .post(&url)
@@ -1407,8 +1418,8 @@ async fn review_once<T>(
 /// (`none` turns reasoning off). Same spellings `reasoning_effort_of` already
 /// records; they are not sent on the same body because a DeepSeek provider
 /// behind OpenRouter rejects `reasoning_effort: none`.
-fn prepare_review_payload(mut payload: Value, route: ReviewRoute) -> Value {
-    payload["model"] = json!(route.model());
+fn prepare_review_payload(mut payload: Value, route: ReviewRoute, model: &str) -> Value {
+    payload["model"] = json!(model);
     match route {
         ReviewRoute::Worker => {
             payload["reasoning_effort"] = json!("none");
@@ -1637,11 +1648,15 @@ fn parse_finding(item: &Value) -> Result<Finding, String> {
 }
 
 pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
-    safety_block_rule(command, workspace).map(|denied| denied.message)
+    safety_block_rule(command, workspace, &Default::default()).map(|denied| denied.message)
 }
 
 /// The same hard-block decision, with the rule id that produced it.
-pub fn safety_block_rule(command: &str, workspace: &str) -> Option<policy::Denial> {
+fn safety_block_rule(
+    command: &str,
+    workspace: &str,
+    host: &crate::config::HostPolicy,
+) -> Option<policy::Denial> {
     if command.trim().is_empty() {
         return None;
     }
@@ -1653,11 +1668,11 @@ pub fn safety_block_rule(command: &str, workspace: &str) -> Option<policy::Denia
             Some(trimmed)
         }
     };
-    policy::hard_shell_denial_rule(command, workspace)
+    policy::hard_shell_denial_rule(command, workspace, host)
 }
 
 /// A command whose only effect is running verification. Every segment must
-/// either be a standalone verifier (`cargo test`, `nix flake check`, ...) or
+/// either be a standalone verifier (`cargo test`, `cargo check`, ...) or
 /// a read-only prefix such as `git status &&`. This is what clears the dirty
 /// flag after a post-execute note; a verifier chained with a real write
 /// (`cargo test && rm -f src/tmp.rs`) is not pure.
@@ -2765,6 +2780,7 @@ pub(crate) fn pin_goal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_WORKER_MODEL as REVIEW_MODEL;
     use crate::diagnostics;
 
     #[test]
@@ -3131,11 +3147,11 @@ mod tests {
         // with a directory change and an echo separator.
         assert!(!is_mutating(
             "bash",
-            "cd ~/nixos/personal && git status --short && echo '---' && git log --oneline -5"
+            "cd ~/projects/example && git status --short && echo '---' && git log --oneline -5"
         ));
         assert!(!is_mutating(
             "bash",
-            "cd ~/nixos/personal && git status --short && echo '---' && ls"
+            "cd ~/projects/example && git status --short && echo '---' && ls"
         ));
         assert!(!is_mutating("bash", "cd /tmp"));
         // A real redirection writes a file, so the command is mutating.
@@ -3157,7 +3173,7 @@ mod tests {
             "grep -n 'x' src/lib.rs 2>&1 | head",
             "command -v dsh; ls",
             "which readlink",
-            "cd ~/nixos/personal && git status --short && echo '---' && git log --oneline -5",
+            "cd ~/projects/example && git status --short && echo '---' && git log --oneline -5",
         ] {
             let gate = pre_execute(&state, &settings, "bash", command);
             assert_eq!(gate.action, "allow", "{command}");
@@ -3320,6 +3336,7 @@ mod tests {
     fn readiness_payload_marks_workflow_and_results_out_of_scope() {
         for kind in ["requirements", "plan"] {
             let payload = readiness_payload(
+                REVIEW_MODEL,
                 kind,
                 "pinned prompt",
                 "approved requirements",
@@ -3353,7 +3370,7 @@ mod tests {
         let pinned = format!("{}PINNED-TAIL", "p".repeat(8990));
         let requirements = format!("{}REQ-TAIL", "r".repeat(DOCUMENT_MAX_BYTES - 8));
         let plan = format!("{}PLAN-TAIL", "l".repeat(DOCUMENT_MAX_BYTES - 9));
-        let payload = readiness_payload("plan", &pinned, &requirements, &plan);
+        let payload = readiness_payload(REVIEW_MODEL, "plan", &pinned, &requirements, &plan);
         let user = payload["messages"][1]["content"]
             .as_str()
             .unwrap_or_default();
@@ -3498,7 +3515,7 @@ mod tests {
         let deadline = Deadline {
             at: tokio::time::Instant::now() - std::time::Duration::from_millis(1),
         };
-        let payload = readiness_payload("requirements", "goal", "", "submission");
+        let payload = readiness_payload(REVIEW_MODEL, "requirements", "goal", "", "submission");
         let (approved, feedback) = independent_readiness(
             &egress,
             &settings,
@@ -3666,6 +3683,7 @@ mod tests {
     #[test]
     fn readiness_payload_raises_the_token_budget() {
         let payload = readiness_payload(
+            REVIEW_MODEL,
             "plan",
             "pinned prompt",
             "approved requirements",
@@ -3911,7 +3929,7 @@ still thinking";
             .unwrap();
         assert_eq!(verdict.verdict, "PASS");
 
-        let payload = readiness_payload("requirements", "goal", "", "sample");
+        let payload = readiness_payload(REVIEW_MODEL, "requirements", "goal", "", "sample");
         let deadline = Deadline::new(settings.judge_timeout);
         let (approved, feedback) =
             independent_readiness(&egress, &settings, "", "requirements", payload, &deadline).await;
@@ -4010,12 +4028,12 @@ still thinking";
             "sess-review-42"
         );
 
-        let payload = readiness_payload("requirements", "pinned", "", "submission");
-        let worker = prepare_review_payload(payload.clone(), ReviewRoute::Worker);
+        let payload = readiness_payload(REVIEW_MODEL, "requirements", "pinned", "", "submission");
+        let worker = prepare_review_payload(payload.clone(), ReviewRoute::Worker, REVIEW_MODEL);
         assert_eq!(worker["model"], REVIEW_MODEL);
         assert_eq!(worker["reasoning_effort"], "none");
         assert!(worker.get("reasoning").is_none());
-        let router = prepare_review_payload(payload, ReviewRoute::Router);
+        let router = prepare_review_payload(payload, ReviewRoute::Router, REVIEW_FALLBACK_MODEL);
         assert_eq!(router["model"], REVIEW_FALLBACK_MODEL);
         assert_eq!(router["reasoning"]["effort"], "none");
         assert!(router.get("reasoning_effort").is_none());
@@ -4023,6 +4041,7 @@ still thinking";
         let review = prepare_review_payload(
             json!({"temperature": 0, "max_tokens": REVIEW_MAX_TOKENS, "messages": []}),
             ReviewRoute::Worker,
+            REVIEW_MODEL,
         );
         assert_eq!(review["reasoning_effort"], "none");
         assert_eq!(review["model"], REVIEW_MODEL);
@@ -4035,7 +4054,7 @@ still thinking";
             "set -u",
             "set -o pipefail",
             "set -euo pipefail",
-            "git -C ~/nixos/personal status --short",
+            "git -C ~/projects/example status --short",
             "git --no-pager diff --stat",
             "git --git-dir=/tmp/repo/.git --work-tree=/tmp/repo log --oneline -5",
             "git ls-files",

@@ -52,7 +52,7 @@ only. The diagnostic ID joins it to the request.
 
 ## Evidence and structured requirements
 
-- `bridge/home/tea/config/dsh/jev-evidence.mjs`:
+- `bridge/jev-evidence.mjs`:
   - hard bounds for selection (≤24 evidence items, ≤12 per context/course,
     ≤24 acceptance items, 24 KB total) with prioritized retention: unique
     requirement coverage → recency → informativeness; successful anchors are

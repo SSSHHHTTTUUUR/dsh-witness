@@ -18,8 +18,8 @@ mod workflow;
 
 pub use config::{
     default_config_path, load_or_create, parse_cli, ApprovalAssist, ApprovalAssistScope, Cli,
-    CliParse, DecisionsRoute, FileConfig, Mode, ModelPin, Settings, TuiField, TuiNotice,
-    WorkflowMode, USAGE,
+    CliParse, DecisionsRoute, FileConfig, HostPolicy, Mode, ModelPin, Settings, TuiField,
+    TuiNotice, WorkflowMode, USAGE,
 };
 pub use egress::Egress;
 pub use enforce::{local_enforce, Hit};

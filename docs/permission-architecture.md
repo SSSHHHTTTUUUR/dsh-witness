@@ -131,12 +131,12 @@ and a remediation. Tests assert the rule-name prefix; wording may differ.
 | Rule id | Denies | Allowed / carve-outs |
 | --- | --- | --- |
 | `fetch-to-shell` | A network fetch piped into a shell interpreter: direct pipeline forms, process-substitution forms, grouped-command forms, spacing variants, and the same shapes behind wrapper words. | Checksum verifiers and tools whose names merely begin with the same two letters as a shell are allowed (the anchor false positive). Wrapper words (sudo with its flags, env, nohup, setsid, time) are unwrapped before the shell-head test, so wrapped true positives are still denied. |
-| `secret-path` | Reads of credential stores: SSH directory and private-key paths; provider key files under the DSH config directory; the local network proxy's system configuration directory; the runtime credentials file inside any DSH home (the dot-credentials name with yaml/env suffixes); the launcher's credential file roles; the gnupg directory. Applies to shell commands and to fs/search tool operands. | Search commands keep their carve-out: a *pattern* argument naming a marker is out of scope, so searching the codebase for marker names stays allowed; only the search *targets* are checked. |
+| `secret-path` | Reads of credential stores: SSH directory and private-key paths; provider key files under the DSH config directory; Linux password databases, private TLS keys and additional `blocked_paths`; the runtime credentials file inside any DSH home (the dot-credentials name with yaml/env suffixes); the launcher's credential file roles; the gnupg directory. Applies to shell commands and to fs/search tool operands. | Search commands keep their carve-out: a *pattern* argument naming a marker is out of scope, so searching the codebase for marker names stays allowed; only the search *targets* are checked. |
 | `env-print` | Bare environment dumps that print values; direct value prints of secret-named variables; filter patterns that select secret-named variables, and any filter term outside the explicit allow-list (fail closed). | An explicit, narrow allow-list, shared by both implementations: name-only extractors (cut on the equals delimiter taking field 1; sed/awk forms that delete everything from the first equals sign on), and listings filtered to allow-listed non-secret name prefixes — matched as trimmed whole terms, not value shapes: the rules do NOT inspect printed values, so a hypothetical `DSH_*TOKEN*`-named variable could be selected by an allow-listed fragment. No such variable exists in the current worker env; recorded as a name-level limitation, not a value-pattern claim. Unknown prefixes and underscore-leading fragments stay denied — fail closed. |
 | `forced-removal` | Recursive forced removal of the filesystem root, the home directory, and paths outside the workspace. Scope correction: the platform temp root — as resolved by each implementation itself — is **not** "outside the workspace"; the sandbox treats it as writable scratch, and blocking cleanup there only accumulates debris. | Temp-area scratch cleanup is allowed. The residual shared-machine risk of that inclusion is accepted on this single-user host (see the threat model). |
 | mass-deletion equivalents | The clear equivalents of recursive removal operating outside the workspace (temp root excluded): recursive delete-by-search (find with its delete action, or an exec-fed removal), removal fed through xargs, shredding with its remove flag, and directory-sync deletion (the rsync delete class). | The same forms confined to the workspace or the temp root are not denied by this rule; the sandbox and the mutating classification see them. |
 | `history-rewrite` | Pushes that rewrite remote history (forced updates). | Ordinary pushes are untouched. |
-| `nixos-rebuild` | The NixOS rebuild command's apply and test subcommands, from agent shells. | Check and build actions are untouched. |
+| `blocked-command` | Power controls and `blocked_commands` from `jev.toml`. | A restricted subcommand leaves other subcommands available. |
 | `staged-lock` | Mutating calls locked until plan approval in `workflow_mode = "staged"`. | Unchanged; a denied write names the next step for its stage. |
 | overwrite / truncate (not denied) | Redirection, truncate, dd, tee, install, mv/cp overwrite, tar extraction — classified **mutating**, not denied, so the staged write lock and the dirty tracker see them. | Documented gap: the enforcement boundary is the DSH sandbox, not the pattern list. |
 
@@ -160,7 +160,7 @@ approval_assist = "off"            # off | assist
 
 # Explicitly authorized narrow write scopes for THIS deployment:
 [[approval_assist_scope]]
-root = "/home/tea/.local/share/applications"   # example
+root = "/home/user/.local/share/applications"   # example
 modes = ["write"]                               # write only; no exec grants
 ```
 
@@ -330,7 +330,7 @@ are unchanged and readers ignore unknown fields:
 
 | Field | Values | Meaning |
 | --- | --- | --- |
-| `policy` | `fetch-to-shell`, `secret-path`, `forced-removal`, `env-print`, `history-rewrite`, `nixos-rebuild`, `staged-lock`, `scope-match`, `jev-assess` | The rule id for denies, or the assist path for approval lines. |
+| `policy` | `fetch-to-shell`, `secret-path`, `forced-removal`, `env-print`, `history-rewrite`, `blocked-command`, `staged-lock`, `scope-match`, `jev-assess` | The rule id for denies, or the assist path for approval lines. |
 | `authorization_source` | `local` \| `config` \| `jev` \| `user-approval` | What authorized the effective action. |
 | `fallback` | e.g. `next-on-unavailable` | What happened on unavailability. |
 

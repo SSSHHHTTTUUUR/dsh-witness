@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   loadDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence,
-} from "../home/tea/config/dsh/jev-evidence.mjs";
+} from "../jev-evidence.mjs";
 
 const read = (n, text, ok = true) => ({ id: "r1-" + n, tool: "read", text, ok });
 const headers = { "x-jev-session": "session", "x-jev-agent": "agent", "x-jev-control-token": "sensitive" };

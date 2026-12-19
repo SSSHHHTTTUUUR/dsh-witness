@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   apply, buildCompactionAnchor, classifyAnchorEvidence,
-} from "../home/tea/config/dsh/jev-bridge.mjs";
+} from "../jev-bridge.mjs";
 
 function makeCtx() {
   const hooks = new Map();

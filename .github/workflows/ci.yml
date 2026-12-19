@@ -34,7 +34,7 @@ jobs:
       - name: Test launcher against the release proxy
         env:
           REAL_PROXY: ${{ github.workspace }}/target/release/jev-proxy
-          REAL_BRIDGE: ${{ github.workspace }}/bridge/home/tea/config/dsh/jev-bridge.mjs
+          REAL_BRIDGE: ${{ github.workspace }}/bridge/jev-bridge.mjs
           RECORD_FILE: ${{ runner.temp }}/launcher-env
         run: python3 -B scripts/jev-launcher-test.py
   python:

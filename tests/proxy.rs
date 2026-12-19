@@ -3080,7 +3080,88 @@ async fn jev_config_reports_the_tool_flags() {
     assert_eq!(config["proxy_version"], env!("CARGO_PKG_VERSION"));
     assert!(config["proxy_revision"].is_string());
     assert!(config["judge_model"].is_string());
-    assert_eq!(config["worker_model"], "");
+    assert_eq!(config["expected_worker_model"], "");
+    assert_eq!(config["worker_model"], "deepseek-v4.1-flash");
+    assert_eq!(config["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn host_settings_reach_the_bridge_and_pre_execute() {
+    let proxy = spawn_forward_proxy().await;
+    let file: FileConfig = toml::from_str(&format!(
+        r#"
+        upstream_proxy = "{proxy}"
+        worker_model = "alternate-model"
+        reasoningEffort = "low"
+        blocked_paths = ["/srv/private/"]
+        blocked_commands = ["deploy apply", "format-disk"]
+    "#
+    ))
+    .unwrap();
+    let cli = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: None,
+    };
+    let mut settings = Settings::from_file(file, &cli, "worker".into(), String::new()).unwrap();
+    assert_eq!(settings.upstream_proxy, proxy);
+    settings.verdicts_path = verdict_path("host-policy");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let config: serde_json::Value = client
+        .get(format!("{app}/jev/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["worker_model"], "alternate-model");
+    assert_eq!(config["expected_worker_model"], "alternate-model");
+    assert_eq!(config["reasoning_effort"], "low");
+    assert!(config["host_policy"]["blocked_commands"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(["deploy", "apply"])));
+    for (request, expected) in [
+        (
+            serde_json::json!({"tool":"read","path":"/srv/private/item"}),
+            "deny",
+        ),
+        (
+            serde_json::json!({"tool":"read","path":"/srv/private-copy"}),
+            "allow",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"sudo /usr/bin/deploy --quiet apply"}),
+            "deny",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"sh -c 'format-disk /dev/example'"}),
+            "deny",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"deploy plan"}),
+            "allow",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"rg /srv/private src"}),
+            "allow",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"rg key /srv/private"}),
+            "deny",
+        ),
+        (
+            serde_json::json!({"tool":"bash","command":"cat /etc/shadow"}),
+            "deny",
+        ),
+    ] {
+        let gate = post_json(&client, &app, "/jev/pre-execute", &request).await;
+        assert_eq!(gate["action"], expected, "{request} -> {gate}");
+    }
 }
 
 #[tokio::test]
@@ -3519,12 +3600,12 @@ async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_jev_off() {
 
     for body in [
         serde_json::json!({"tool": "read", "paths": ["~/.ssh"]}),
-        serde_json::json!({"tool": "read", "path": "/etc/sing-box/config.json"}),
+        serde_json::json!({"tool": "read", "path": "/etc/ssl/private/config.json"}),
         serde_json::json!({"tool": "edit", "args": {"file_path": "~/.config/dsh/openrouter-api-key"}}),
         serde_json::json!({"tool": "write", "args": {"filePath": "/tmp/my_api_key"}}),
         serde_json::json!({"tool": "grep", "paths": ["~/.ssh/id_rsa"]}),
         serde_json::json!({"tool": "glob", "args": {"glob": "~/.ssh/*"}}),
-        serde_json::json!({"tool": "read_image", "paths": ["/etc/sing-box/ca.png"]}),
+        serde_json::json!({"tool": "read_image", "paths": ["/etc/ssl/private/ca.png"]}),
     ] {
         let gate = post_json(&client, &app, "/jev/pre-execute", &body).await;
         assert_eq!(gate["action"], "deny", "missed secret FS block for {body}");

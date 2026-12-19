@@ -90,7 +90,7 @@ def replay(windows):
     cases = [observations(events) for events in windows]
     output = subprocess.run(
         ["node", "--input-type=module", "-e", DRIVER], check=True,
-        cwd=HERE.parent / "bridge/home/tea/config/dsh",
+        cwd=HERE.parent / "bridge",
         input=json.dumps([events for events, _ in cases]), capture_output=True, text=True,
     )
     for (events, loops), result in zip(cases, json.loads(output.stdout), strict=True):

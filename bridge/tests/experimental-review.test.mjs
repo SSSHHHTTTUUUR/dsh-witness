@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { apply } from "../home/tea/config/dsh/jev-bridge.mjs";
+import { apply } from "../jev-bridge.mjs";
 
 function makeCtx() {
   const hooks = new Map();

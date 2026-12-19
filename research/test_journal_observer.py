@@ -121,7 +121,7 @@ def turn(seq, image="image-same", *, turn_number=1, reasoning_text="try again"):
     ]
 
 
-def journal_path(root: Path, session: str, slug="--home-tea--") -> Path:
+def journal_path(root: Path, session: str, slug="--home-user--") -> Path:
     directory = Path(root) / slug / session
     directory.mkdir(parents=True, exist_ok=True)
     return directory / "session.v4.jsonl.zstd"
@@ -771,7 +771,7 @@ class JudgeTests(Base):
             )
         with self.assertRaises(ValueError):
             observer.build_judge_payload(
-                "repeated_image", {"path": "/home/tea/private"}
+                "repeated_image", {"path": "/home/user/private"}
             )
         with self.assertRaises(ValueError):
             observer.build_judge_payload(
@@ -780,7 +780,7 @@ class JudgeTests(Base):
         with self.assertRaises(ValueError):
             observer.build_judge_payload(
                 "repeated_image", {"repeated_images": 1},
-                note="/home/tea/private",
+                note="/home/user/private",
                 note_scrubbed=True,
             )
         with self.assertRaises(ValueError):
@@ -805,7 +805,7 @@ class JudgeTests(Base):
             dict(payload, kind="other"),
             dict(payload, question="different"),
             dict(payload, options=["continue"]),
-            dict(payload, context="path /home/tea/private"),
+            dict(payload, context="path /home/user/private"),
         ):
             with self.subTest(mutation=mutation):
                 with self.assertRaises(ValueError):

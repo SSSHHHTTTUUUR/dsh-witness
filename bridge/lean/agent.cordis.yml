@@ -13,7 +13,7 @@
 # Persona matches upstream. dsh-persona 0.2.2-rc.1 takes `prefix` / `suffix`
 # (`prefix` is required). A `text` override is not in the schema, and a rigid
 # token-discipline paragraph does not belong in the persona: judgment lives in
-# ~/.claude/CLAUDE.md, which harness.nix links to ~/.dsh/AGENTS.md.
+# ~/.dsh/AGENTS.md.
 #
 # Every deviation from that plugins list:
 #

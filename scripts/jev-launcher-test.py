@@ -7,6 +7,7 @@ No real credential is read; key files contain synthetic marker values only.
 """
 import hashlib
 import http.server
+import json
 import os
 import runpy
 import shutil
@@ -43,7 +44,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-def build_home(base, record):
+def build_home(base):
     home = base / "home"
     home.mkdir()
     config = home / ".config" / "dsh"
@@ -52,6 +53,8 @@ def build_home(base, record):
     (config / ORFILE).write_text("synthetic-openrouter\n")
     example = (Path(__file__).parents[1] / "config.example.toml").read_text()
     example = example.replace("http://127.0.0.1:1080", os.environ["STUB_UPSTREAM"])
+    example = example.replace('worker_model = "deepseek-v4.1-flash"', 'worker_model = "alternate-model"')
+    example = example.replace('reasoning_effort = "high"', 'reasoning_effort = "low"')
     (config / "jev.toml").write_text(example)
     runtime = home / ".local" / "lib" / "dsh-jev"
     runtime.mkdir(parents=True)
@@ -65,7 +68,20 @@ def build_home(base, record):
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
     dsh = bin_dir / "dsh"
-    dsh.write_text("#!/bin/sh\nenv > \"" + record + "\"\nexit 0\n")
+    dsh.write_text("""#!/bin/sh
+set -eu
+env > "$RECORD_FILE"
+if [ "${5:-}" = github-probe ]; then
+    cd "$HOME"
+    git --no-pager var GIT_AUTHOR_IDENT
+    git --no-pager config --global --list
+    git --no-pager ls-remote --get-url git@github.com:example/repo.git
+    git --no-pager ls-remote --get-url git@example.org:example/repo.git
+    if command -v gh >/dev/null; then
+        gh config get editor
+    fi
+fi
+""")
     dsh.chmod(0o755)
     (home / ".rustup").mkdir()
     return home
@@ -216,7 +232,13 @@ def run_tests(root):
         if not cond:
             failures.append(name)
 
-    overlay = runpy.run_path(str(LAUNCHER))["overlay"]
+    make_overlay = runpy.run_path(str(LAUNCHER))["overlay"]
+    config = {"worker_model": "alternate-model", "reasoning_effort": "low",
+              "host_policy": {"blocked_paths": ["/srv/private"], "blocked_commands": []}}
+
+    def overlay(url, token, profile):
+        return make_overlay(url, token, profile, config)
+
     expected_compaction = {"auto": True, "thresholdRatio": 0.25, "retainTokens": 36000, "maxTokens": 16384}
     expected_pruner = {"thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024}
     headless = overlay("http://localhost", "stub", "headless")
@@ -240,6 +262,12 @@ def run_tests(root):
     control.parent.mkdir(parents=True)
     control.write_text('{"exports": {"./list-agents": "./list.js"}}')
     tui = overlay("http://localhost", "stub", "dsh-tui")
+    for patches in (headless, tui):
+        defaults = next(p["config"] for p in patches if p.get("id") == "agent-default-model")
+        check("configured model and effort", defaults["model"] == "alternate-model"
+              and defaults["reasoningEffort"] == "low")
+    tui_config = next(p["config"] for p in tui if p.get("id") == "dsh-tui")
+    check("TUI model and effort", tui_config["model"] == "alternate-model" and tui_config["effort"] == tui_config["effortDefault"] == "low")
     presets = {item["config"]["preset"]: item["config"]["config"]
                for patch in tui for item in patch.get("insert", [])
                if item["id"].startswith("jev-compaction-")}
@@ -250,7 +278,7 @@ def run_tests(root):
     block = prompt["personaSuffix"]
     encoded = block.encode("utf-8")
     check("exact static brief", hashlib.sha256(encoded).hexdigest() ==
-          "2c3b261baf62de77e0755b2baec6a2516f0749f818157a735bcbbb421003a9f7")
+          "ec584fe703c8b85215249598f52e0b34e31d24292de0c0c987aca11eabf88434")
     check("prompt budget and no template variables", len(encoded) <= 2000 and "{{" not in block)
     check("headless keeps deployment role", prompt == {"personaPrefix": role, "personaSuffix": block})
     for name, cfg in presets.items():
@@ -300,7 +328,7 @@ def run_tests(root):
 
     with tempfile.TemporaryDirectory(prefix="dsh-jev-test-") as td:
         base = Path(td)
-        home = build_home(base, record)
+        home = build_home(base)
         tui_home = home / ".local" / "state" / "dsh-jev" / "tui-home"
 
         real = home / ".dsh"
@@ -325,6 +353,36 @@ def run_tests(root):
         check("npm cache redirected", env.get("npm_config_cache", "").endswith("/scratch/npm-cache"))
         check("rustup passed through read-only", env.get("RUSTUP_HOME") == str(home / ".rustup"))
         check("scratch cleaned after exit", not Path(env.get("XDG_CACHE_HOME", "/nonexistent")).exists())
+        check("no host gh config by default", "GH_CONFIG_DIR" not in env)
+
+        (home / ".gitconfig").write_text(
+            '[user]\nname = Example Dev\nemail = test@example.invalid\nsigningkey = ~/fixture.pub\n'
+            '[gpg]\nformat = ssh\n[commit]\ngpgsign = true\n'
+            '[alias]\nunsafe = !false\n[credential]\nhelper = store\n')
+        for profile in ("headless", "tui"):
+            gh_dir = home / (".config/gh" if profile == "headless" else "custom-gh")
+            gh_dir.mkdir(parents=True)
+            (gh_dir / "config.yml").write_text("editor: fixture-editor\n")
+            extra = {} if profile == "headless" else {"GH_CONFIG_DIR": str(gh_dir)}
+            result = run_launcher(home, [profile, "--github", "github-probe"], **extra)
+            check(f"{profile} GitHub worker", result.returncode == 0, result.stderr[-400:])
+            env = read_env(record)
+            check(f"{profile} gh login path with isolated home", env.get("GH_CONFIG_DIR") == str(gh_dir)
+                  and env.get("HOME") == str(tui_home) and env.get("DSH_HOME") == str(isolated)
+                  and env.get("GH_PROMPT_DISABLED") == "1" and env.get("GIT_TERMINAL_PROMPT") == "0")
+            if shutil.which("gh"):
+                check(f"{profile} gh reads config offline", "fixture-editor" in result.stdout)
+            check(f"{profile} Git identity and signing", "Example Dev <test@example.invalid>" in result.stdout
+                  and f"user.signingkey={home}/fixture.pub" in result.stdout
+                  and "commit.gpgsign=true" in result.stdout and "gpg.format=ssh" in result.stdout)
+            check(f"{profile} GitHub-only credentials and URL rewrite",
+                  "credential.https://github.com.helper=!gh auth git-credential" in result.stdout
+                  and "https://github.com/example/repo.git" in result.stdout
+                  and "git@example.org:example/repo.git" in result.stdout
+                  and "helper=store" not in result.stdout and "alias.unsafe" not in result.stdout)
+            git_file = Path(env["GIT_CONFIG_GLOBAL"])
+            check(f"{profile} temporary Git config cleaned", git_file.parent.parent == tui_home.parent
+                  and not git_file.parent.exists())
 
         result = run_launcher(home, ["--profile", "headless", "--inherit-home", "probe"])
         check("inherit-home run exits 0", result.returncode == 0, result.stderr[-400:])
@@ -336,6 +394,8 @@ def run_tests(root):
         check("tui run exits 0", result.returncode == 0, result.stderr[-400:])
         env = read_env(record)
         check("tui HOME substituted", env.get("HOME") == str(tui_home))
+        check("configured model reaches saved TUI selection",
+              json.loads((tui_home / ".dsh-tui/model.json").read_text())["model"] == "alternate-model")
         check("tui backend set", env.get("DSH_TUI_BACKEND") == "dsh")
         check("both profiles use shared tree", profiles.is_symlink() and profiles.samefile(real / "profiles")
               and (profiles / "dsh-tui/package.json").read_text() == "shared")

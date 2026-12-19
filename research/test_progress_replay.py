@@ -18,9 +18,7 @@ SPEC = importlib.util.spec_from_file_location("progress_replay_under_test", MODU
 progress_replay = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(progress_replay)
 
-DEFAULT_SESSIONS = Path(
-    "/home/tea/.local/state/dsh-jev/tui-home/.dsh/sessions"
-)
+DEFAULT_SESSIONS = Path.home() / ".local/state/dsh-jev/tui-home/.dsh/sessions"
 SESSIONS = Path(os.environ.get("DSH_SESSIONS", str(DEFAULT_SESSIONS)))
 
 

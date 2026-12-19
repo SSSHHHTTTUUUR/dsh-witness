@@ -22,7 +22,7 @@ import {
   scopeHeaderMap,
   verificationKind,
   workspaceWrite,
-} from "../home/tea/config/dsh/jev-bridge.mjs";
+} from "../jev-bridge.mjs";
 import { createJsTag } from "../scripts/jev-dsh-patch.mjs";
 
 const require = createRequire(import.meta.url);
@@ -459,6 +459,34 @@ test("document review preserves real verdicts and reports unavailable review as 
   }
 });
 
+test("host policy applies at startup and after proxy configuration loads", async () => {
+  const saved = globalThis.fetch;
+  const host_policy = { blocked_paths: ["/srv/private"], blocked_commands: [["deploy", "apply"]] };
+  globalThis.fetch = async (url) => new Response(JSON.stringify(
+    String(url).endsWith("/jev/config") ? { host_policy, workflow_mode: "off" } : {}));
+  try {
+    const ctx = makeCtx();
+    let guard;
+    ctx.tools.guard = callback => { guard = callback; };
+    apply(ctx, { baseURL: "http://127.0.0.1:9999", host_policy: {
+      blocked_paths: ["/srv/startup"], blocked_commands: [],
+    } });
+    assert.match(guard({ name: "read", arguments: { path: "/srv/startup/a" } }), /host policy/);
+    await ctx.whensMap.get("jev_triage")();
+    const shell = command => guard({ name: "bash", arguments: { command } });
+    assert.match(shell("sh -c 'sudo /bin/deploy --quiet apply'"), /host policy/);
+    assert.match(shell("rg key /srv/private"), /host policy/);
+    assert.match(guard({ name: "read", arguments: { path: "/srv/private/a" } }), /host policy/);
+    assert.equal(shell("rg /srv/private src"), undefined);
+    assert.equal(shell("deploy plan"), undefined);
+    assert.equal(shell("cat /srv/private-copy"), undefined);
+    assert.equal(shell("cat /tmp/srv/private/file"), undefined);
+    assert.match(shell("cat /srv/public/../private/file"), /host policy/);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
 test("tools/pre-execute blocks secret FS paths before next and passes paths", async () => {
   const origFetch = globalThis.fetch;
   const posted = [];
@@ -475,7 +503,7 @@ test("tools/pre-execute blocks secret FS paths before next and passes paths", as
     const pre = ctx.hooks.get("tools/pre-execute");
     let nextCalled = false;
     const denied = await pre(
-      { name: "read", arguments: { path: "/etc/sing-box/config.json" } },
+      { name: "read", arguments: { path: "/etc/ssl/private/config.json" } },
       async () => {
         nextCalled = true;
         return { kind: "allow" };
@@ -492,8 +520,8 @@ test("tools/pre-execute blocks secret FS paths before next and passes paths", as
     assert.equal(denyLogEntry.body.tool, "read");
     assert.equal(denyLogEntry.body.rule, "secret-path");
     assert.match(denyLogEntry.body.fingerprint, /^[0-9a-f]{64}$/);
-    assert.equal(denyLogEntry.body.argument_bytes, Buffer.byteLength('{"path":"/etc/sing-box/config.json"}', "utf8"));
-    assert.equal(JSON.stringify(denyLogEntry).includes("sing-box/config.json"), false, "no argument content may be sent");
+    assert.equal(denyLogEntry.body.argument_bytes, Buffer.byteLength('{"path":"/etc/ssl/private/config.json"}', "utf8"));
+    assert.equal(JSON.stringify(denyLogEntry).includes("private/config.json"), false, "no argument content may be sent");
 
     const allowed = await pre(
       { name: "grep", arguments: { pattern: "api-key", path: "src/" } },
@@ -535,11 +563,11 @@ test("localDeny parity covers FS tools, chains, rm variants, env dumps, and wrap
   const blocked = [
     { name: "read", arguments: { path: "~/.ssh" } },
     { name: "read", arguments: { file_path: "~/.ssh/id_rsa" } },
-    { name: "edit", arguments: { filePath: "/etc/sing-box/config.json" } },
+    { name: "edit", arguments: { filePath: "/etc/ssl/private/config.json" } },
     { name: "write", arguments: { path: "~/.config/dsh/openrouter-api-key" } },
     { name: "glob", arguments: { glob: "~/.ssh/*" } },
     { name: "read_image", arguments: { path: "/tmp/my_api_key" } },
-    { name: "apply_patch", arguments: { patch: "*** Update File: /etc/sing-box/config.json\n@@" } },
+    { name: "apply_patch", arguments: { patch: "*** Update File: /etc/ssl/private/config.json\n@@" } },
     { name: "bash", arguments: { command: "ls\nrm -rf /" } },
     { name: "bash", arguments: { command: "ls & rm -rf /" } },
     { name: "bash", arguments: { command: "rm --recursive /" } },
@@ -585,7 +613,7 @@ test("localDeny parity covers ANSI-C quotes, env -S, rg --pre, and fish pipeline
     { name: "bash", arguments: { command: "env -S cat ~/.config/dsh/openrouter-api-key" } },
     { name: "bash", arguments: { command: "env -S 'rm -rf' ~/" } },
     { name: "bash", arguments: { command: "env -S 'git push' --force" } },
-    { name: "bash", arguments: { command: "env -S 'nixos-rebuild' switch" } },
+    { name: "bash", arguments: { command: "env -S 'systemctl' reboot" } },
     { name: "bash", arguments: { command: "env -S \"sh -c\" 'echo $OPENROUTER_API_KEY'" } },
     { name: "bash", arguments: { command: "env -S \"sh -c\" 'rm -rf ~/'" } },
     { name: "bash", arguments: { command: "env -S \"sh -c\" 'git push --force'" } },
@@ -1295,9 +1323,9 @@ test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
         YAML_DIR,
         "http://127.0.0.1:4321",
         outPath,
-        "home/tea/config/dsh/lean",
         "lean",
-        "home/tea/config/dsh/jev-bridge.mjs",
+        "lean",
+        "jev-bridge.mjs",
         tokenPath,
       ],
       { cwd: new URL("..", import.meta.url).pathname },

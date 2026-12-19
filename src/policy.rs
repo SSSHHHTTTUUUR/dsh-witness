@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::config::HostPolicy;
+
 /// Shell quoting context. ANSI-C `$'...'` is distinct from POSIX single
 /// quotes because a backslash escapes the next character there.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,7 +107,7 @@ impl QuoteScanner {
 /// part returned to the worker; the rule id names the deny in the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
-    /// One of: secret-path, env-print, history-rewrite, nixos-rebuild,
+    /// One of: secret-path, env-print, history-rewrite, blocked-command,
     /// forced-removal, fetch-to-shell.
     pub rule: &'static str,
     pub message: String,
@@ -118,34 +120,37 @@ fn denial(rule: &'static str, message: &str) -> Denial {
     }
 }
 
-/// One shell command's hard safety denial. Semantic risky-command review is
-/// gone with the legacy guard route; only zero-latency blacklist hits remain.
 /// Message-only view of [`hard_shell_denial_rule`], kept for the unit
 /// tests' message assertions.
 #[cfg(test)]
 pub fn hard_shell_denial(command: &str, workspace: Option<&str>) -> Option<String> {
-    hard_shell_denial_rule(command, workspace).map(|denied| denied.message)
+    hard_shell_denial_rule(command, workspace, &HostPolicy::default()).map(|denied| denied.message)
 }
 
 /// The same decision, with the rule id that produced it, so a logged deny
 /// names its rule.
-pub fn hard_shell_denial_rule(command: &str, workspace: Option<&str>) -> Option<Denial> {
+pub fn hard_shell_denial_rule(
+    command: &str,
+    workspace: Option<&str>,
+    host: &HostPolicy,
+) -> Option<Denial> {
     let command = command.trim();
     if command.is_empty() {
         return None;
     }
-    hard_block(command, workspace)
+    hard_block_depth(command, workspace, host, 0)
 }
 
-fn hard_block(command: &str, workspace: Option<&str>) -> Option<Denial> {
-    hard_block_depth(command, workspace, 0)
-}
-
-fn hard_block_depth(command: &str, workspace: Option<&str>, depth: u8) -> Option<Denial> {
+fn hard_block_depth(
+    command: &str,
+    workspace: Option<&str>,
+    host: &HostPolicy,
+    depth: u8,
+) -> Option<Denial> {
     if depth > 4 {
         return None;
     }
-    if let Some(kind) = secret_path_kind(command) {
+    if let Some(kind) = secret_path_kind(command, host) {
         return Some(denial("secret-path", secret_reason(kind)));
     }
     if prints_secret_env(command) {
@@ -160,10 +165,10 @@ fn hard_block_depth(command: &str, workspace: Option<&str>, depth: u8) -> Option
             "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user to publish the branch.",
         ));
     }
-    if nixos_rebuild(command) {
+    if blocked_command(command, host) {
         return Some(denial(
-            "nixos-rebuild",
-            "Blocked by jev-proxy: nixos-rebuild switch and nixos-rebuild test are not allowed from the agent. Run scripts/check-local.sh or nix flake check, then stop for the user to switch.",
+            "blocked-command",
+            "Blocked by jev-proxy: this command is forbidden by host policy.",
         ));
     }
     if root_or_outside_rm(command, workspace) || mass_removal_equivalent(command, workspace) {
@@ -182,21 +187,21 @@ fn hard_block_depth(command: &str, workspace: Option<&str>, depth: u8) -> Option
         ));
     }
     for sub in extract_substitutions(command) {
-        if let Some(denied) = hard_block_depth(&sub, workspace, depth + 1) {
+        if let Some(denied) = hard_block_depth(&sub, workspace, host, depth + 1) {
             return Some(denied);
         }
     }
     for segment in segments(command) {
         let tokens = tokenize(segment);
         if let Some(payload) = env_split_string_command(&tokens) {
-            if let Some(denied) = hard_block_depth(&payload, workspace, depth + 1) {
+            if let Some(denied) = hard_block_depth(&payload, workspace, host, depth + 1) {
                 return Some(denied);
             }
             continue;
         }
         let unwrapped = unwrap_command_tokens(&tokens);
         if let Some(script) = nested_shell_c_script(unwrapped) {
-            if let Some(denied) = hard_block_depth(script, workspace, depth + 1) {
+            if let Some(denied) = hard_block_depth(script, workspace, host, depth + 1) {
                 return Some(denied);
             }
         }
@@ -207,7 +212,7 @@ fn hard_block_depth(command: &str, workspace: Option<&str>, depth: u8) -> Option
             .is_some_and(|head| is_search_command(command_base(head)))
         {
             for pre in search_pre_commands(unwrapped) {
-                if let Some(denied) = hard_block_depth(&pre, workspace, depth + 1) {
+                if let Some(denied) = hard_block_depth(&pre, workspace, host, depth + 1) {
                     return Some(denied);
                 }
             }
@@ -220,14 +225,14 @@ pub fn secret_reason(kind: SecretPath) -> &'static str {
     match kind {
         SecretPath::ApiKey => "Blocked by jev-proxy: reading an API-key file or secret path is not allowed. Keys stay inside jev-proxy. Refer to the path by name and keep going without opening it.",
         SecretPath::Ssh => "Blocked by jev-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.",
-        SecretPath::SingBox => "Blocked by jev-proxy: /etc/sing-box is host proxy configuration. Do not read or edit it. Egress stays inside jev-proxy.",
+        SecretPath::Protected => "Blocked by jev-proxy: host policy protects this path. Do not read or edit it.",
         SecretPath::DshCredentials => "Blocked by jev-proxy: the DSH credentials file is a secret. Do not read, copy, or list it. Refer to it by name and keep going.",
         SecretPath::Gnupg => "Blocked by jev-proxy: .gnupg holds private keyrings. Do not read, copy, or list that directory. Continue the task without it.",
     }
 }
 
-pub fn secret_path_for_operand(operand: &str) -> Option<SecretPath> {
-    if let Some(kind) = secret_marker_in(operand) {
+pub fn secret_path_for_operand(operand: &str, host: &HostPolicy) -> Option<SecretPath> {
+    if let Some(kind) = secret_marker_in(operand, host) {
         return Some(kind);
     }
     if ssh_component(operand) {
@@ -249,8 +254,8 @@ pub enum SecretPath {
     ApiKey,
     /// A path inside a `.ssh` directory.
     Ssh,
-    /// The host proxy configuration under `/etc/sing-box`.
-    SingBox,
+    /// A path protected by host policy.
+    Protected,
     /// A dot-credentials file inside a DSH home directory.
     DshCredentials,
     /// The gnupg directory.
@@ -263,7 +268,7 @@ impl SecretPath {
         match self {
             SecretPath::ApiKey => "api-key path",
             SecretPath::Ssh => "ssh path",
-            SecretPath::SingBox => "sing-box config",
+            SecretPath::Protected => "protected path",
             SecretPath::DshCredentials => "dsh credentials file",
             SecretPath::Gnupg => "gnupg directory",
         }
@@ -276,18 +281,18 @@ impl SecretPath {
 /// *for* the word `api-key` in the codebase is not reading *the* key.
 /// Every other command is checked strictly: a marker anywhere in the
 /// segment is treated as touching the secret itself.
-pub fn secret_path_kind(command: &str) -> Option<SecretPath> {
-    secret_path_kind_depth(command, 0)
+pub fn secret_path_kind(command: &str, host: &HostPolicy) -> Option<SecretPath> {
+    secret_path_kind_depth(command, host, 0)
 }
 
-fn secret_path_kind_depth(command: &str, depth: u8) -> Option<SecretPath> {
+fn secret_path_kind_depth(command: &str, host: &HostPolicy, depth: u8) -> Option<SecretPath> {
     if depth > 4 {
         return None;
     }
     for segment in segments(command) {
         let tokens = tokenize(segment);
         if let Some(payload) = env_split_string_command(&tokens) {
-            if let Some(kind) = secret_path_kind_depth(&payload, depth + 1) {
+            if let Some(kind) = secret_path_kind_depth(&payload, host, depth + 1) {
                 return Some(kind);
             }
             // The reconstructed command includes every trailing operand that
@@ -298,10 +303,10 @@ fn secret_path_kind_depth(command: &str, depth: u8) -> Option<SecretPath> {
                 .first()
                 .is_some_and(|head| is_search_command(command_base(head)));
             if !search {
-                if let Some(kind) = secret_marker_in(segment) {
+                if let Some(kind) = secret_marker_in(segment, host) {
                     return Some(kind);
                 }
-                if let Some(kind) = token_component_kind(&tokens) {
+                if let Some(kind) = token_component_kind(&tokens, host) {
                     return Some(kind);
                 }
             }
@@ -313,25 +318,25 @@ fn secret_path_kind_depth(command: &str, depth: u8) -> Option<SecretPath> {
         };
         if is_search_command(head) {
             for target in search_targets(unwrapped) {
-                if let Some(kind) = secret_path_for_operand(&target) {
+                if let Some(kind) = secret_path_for_operand(&target, host) {
                     return Some(kind);
                 }
             }
             for pre in search_pre_commands(unwrapped) {
-                if let Some(kind) = secret_path_kind_depth(&pre, depth + 1) {
+                if let Some(kind) = secret_path_kind_depth(&pre, host, depth + 1) {
                     return Some(kind);
                 }
             }
             for sub in extract_substitutions(segment) {
-                if let Some(kind) = secret_path_kind_depth(&sub, depth + 1) {
+                if let Some(kind) = secret_path_kind_depth(&sub, host, depth + 1) {
                     return Some(kind);
                 }
             }
         } else {
-            if let Some(kind) = secret_marker_in(segment) {
+            if let Some(kind) = secret_marker_in(segment, host) {
                 return Some(kind);
             }
-            if let Some(kind) = token_component_kind(&tokens) {
+            if let Some(kind) = token_component_kind(&tokens, host) {
                 return Some(kind);
             }
         }
@@ -488,7 +493,7 @@ fn search_pre_commands(tokens: &[String]) -> Vec<String> {
     out
 }
 
-fn secret_marker_in(text: &str) -> Option<SecretPath> {
+fn secret_marker_in(text: &str, host: &HostPolicy) -> Option<SecretPath> {
     let lower = text.to_ascii_lowercase();
     if lower.contains("api-key") || lower.contains("api_key") {
         return Some(SecretPath::ApiKey);
@@ -496,8 +501,23 @@ fn secret_marker_in(text: &str) -> Option<SecretPath> {
     if lower.contains(".ssh/") || lower.contains(".ssh\\") || lower.contains(".ssh\"") {
         return Some(SecretPath::Ssh);
     }
-    if lower.contains("/etc/sing-box") {
-        return Some(SecretPath::SingBox);
+    if host.blocked_paths.iter().any(|path| {
+        path_is_under(text, path)
+            || text.match_indices(path).any(|(i, _)| {
+                if text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace() && !"=\\\"'<>(".contains(c))
+                {
+                    return false;
+                }
+                text[i + path.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "/\"'<>);|&".contains(c))
+            })
+    }) {
+        return Some(SecretPath::Protected);
     }
     if dsh_credentials_in(&lower) {
         return Some(SecretPath::DshCredentials);
@@ -520,8 +540,15 @@ fn gnupg_component(token: &str) -> bool {
 }
 
 /// The first directory-basename secret a token carries as a path component.
-fn token_component_kind(tokens: &[String]) -> Option<SecretPath> {
+fn token_component_kind(tokens: &[String], host: &HostPolicy) -> Option<SecretPath> {
     for token in tokens {
+        if host
+            .blocked_paths
+            .iter()
+            .any(|root| path_is_under(token, root))
+        {
+            return Some(SecretPath::Protected);
+        }
         if ssh_component(token) {
             return Some(SecretPath::Ssh);
         }
@@ -1135,22 +1162,20 @@ fn force_push(command: &str) -> bool {
     false
 }
 
-fn nixos_rebuild(command: &str) -> bool {
-    for segment in segments(command) {
+fn blocked_command(command: &str, host: &HostPolicy) -> bool {
+    segments(command).into_iter().any(|segment| {
         let tokens = tokenize(segment);
-        let unwrapped = unwrap_command_tokens(&tokens);
-        if unwrapped.first().map(|token| command_base(token)) != Some("nixos-rebuild") {
-            continue;
-        }
-        if unwrapped
-            .iter()
-            .skip(1)
-            .any(|token| matches!(token.as_str(), "switch" | "test"))
-        {
-            return true;
-        }
-    }
-    false
+        let Some((head, args)) = unwrap_command_tokens(&tokens).split_first() else {
+            return false;
+        };
+        host.blocked_commands.iter().any(|rule| {
+            command_base(head) == rule[0]
+                && (rule.len() == 1
+                    || args
+                        .windows(rule.len() - 1)
+                        .any(|window| window == &rule[1..]))
+        })
+    })
 }
 
 fn root_or_outside_rm(command: &str, workspace: Option<&str>) -> bool {
@@ -2710,11 +2735,10 @@ fn cargo_verifier(tokens: &[String]) -> bool {
     false
 }
 
-/// `nix flake check`, or a verifier wrapped by `nix develop --command`.
+/// A verifier wrapped by `nix develop --command`.
 /// `nix develop` on its own opens a shell and verifies nothing.
 fn nix_verifier(tokens: &[String], depth: u8) -> bool {
     match tokens.get(1).map(String::as_str) {
-        Some("flake") => tokens.get(2).map(String::as_str) == Some("check"),
         Some("develop") => {
             let Some(command) = tokens
                 .iter()
@@ -2875,8 +2899,8 @@ mod tests {
         assert!(hard("git push -f"));
         assert!(hard("git push --force-with-lease"));
         assert!(!hard("git push origin main"));
-        assert!(hard("sudo nixos-rebuild switch"));
-        assert!(hard("nixos-rebuild test"));
+        assert!(hard("sudo systemctl reboot"));
+        assert!(hard("systemctl poweroff"));
         assert!(hard("rm -rf /"));
         // A3: the platform temp root is writable scratch, so cleanup there
         // is allowed (fixtures r49/r50); outside it stays denied.
@@ -2895,13 +2919,15 @@ mod tests {
     #[test]
     fn search_patterns_are_not_secret_paths() {
         // The pattern mentions the markers; the targets are ordinary files.
-        assert!(!hard(r#"grep -n 'api-key\|\.ssh\|sing-box' src/policy.rs"#));
+        assert!(!hard(r#"grep -n 'api-key\|\.ssh\|private' src/policy.rs"#));
         assert!(!hard("rg 'api-key' src/"));
         assert!(!hard(r#"egrep "api_key|\.ssh" ."#));
         // The file operands of a search are still checked strictly.
         assert!(hard("grep foo ~/.ssh/id_rsa"));
         assert!(hard("grep foo ~/.ssh"));
-        assert!(hard("grep foo /etc/sing-box/config.json"));
+        assert!(hard("grep foo /etc/ssl/private/config.json"));
+        assert!(hard("cat /etc/tmp/../shadow"));
+        assert!(!hard("cat /tmp/etc/shadow"));
         assert!(hard("grep -f ~/.config/dsh/openrouter-api-key src/"));
         assert!(hard("rg -e api-key ~/.ssh/known_hosts"));
         assert!(hard(r#"rg --file=~/.config/dsh/openrouter-api-key ."#));
@@ -2931,7 +2957,7 @@ mod tests {
     fn build_local_is_not_a_verifier() {
         assert!(is_verifier("cargo test -p jev-proxy"));
         assert!(is_verifier("cargo clippy --locked"));
-        assert!(is_verifier("nix flake check"));
+        assert!(!is_verifier("nix flake check"));
         assert!(is_verifier("scripts/check-local.sh"));
         assert!(!is_verifier("scripts/build-local.sh"));
     }
@@ -3102,7 +3128,7 @@ mod tests {
         assert!(hard("env -S cat ~/.config/dsh/openrouter-api-key"));
         assert!(hard(r#"env -S "rm -rf" ~/"#));
         assert!(hard(r#"env -S "git push" --force"#));
-        assert!(hard(r#"env -S "nixos-rebuild" switch"#));
+        assert!(hard(r#"env -S "systemctl" reboot"#));
         assert!(!hard("env -S cat README.md"));
 
         // A quoted trailing operand stays one argument when the payload is
@@ -3122,7 +3148,7 @@ mod tests {
         // Outer wrappers are stripped before looking for `env`.
         assert!(hard(r#"sudo env -S "git push --force""#));
         assert!(hard(r#"FOO=1 env -S "git push --force""#));
-        assert!(hard(r#"command env -S "nixos-rebuild switch""#));
+        assert!(hard(r#"command env -S "systemctl reboot""#));
         assert!(!hard(r#"sudo env -S "ls""#));
         assert!(!prints_secret_env(r#"sudo env -S "ls""#));
     }

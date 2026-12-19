@@ -14,7 +14,7 @@ The running installation resolves to:
 | `@deepseek-ai/dsh-llm-pi-ai` | **0.2.2-rc.5** | `$DSH/node_modules/@deepseek-ai/dsh-llm-pi-ai/package.json` |
 | `@earendil-works/pi-ai` | **1.8.0** (dependency range `^1.3.0`) | `$DSH/node_modules/@earendil-works/pi-ai/package.json` |
 
-`$DSH` is `/home/tea/.local/lib/node_modules/@deepseek-ai/dsh`; `$PI` is
+`$DSH` is `$HOME/.local/lib/node_modules/@deepseek-ai/dsh`; `$PI` is
 `$DSH/node_modules/@earendil-works/pi-ai`.
 
 The offline capture also hashes the exact source it exercises:
@@ -202,12 +202,12 @@ Commands run:
 
 ```sh
 node research/capture_dsh_image_reuse.mjs \
-  /home/tea/.local/lib/node_modules/@deepseek-ai/dsh \
+  $HOME/.local/lib/node_modules/@deepseek-ai/dsh \
   --json research/image_reuse_results.json        # exit 0
 node research/capture_observation_request.mjs \
-  /home/tea/.local/lib/node_modules/@deepseek-ai/dsh | wc -c   # 132590
+  $HOME/.local/lib/node_modules/@deepseek-ai/dsh | wc -c   # 132590
 node research/capture_observation_request.mjs \
-  /home/tea/.local/lib/node_modules/@deepseek-ai/dsh --reuse | wc -c # 66748
+  $HOME/.local/lib/node_modules/@deepseek-ai/dsh --reuse | wc -c # 66748
 PYTHONPATH=research python3 -m unittest research/test_observation_reuse.py -v # 8/8
 node --check research/capture_dsh_image_reuse.mjs
 python3 -m py_compile research/observation_reuse.py

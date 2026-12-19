@@ -102,7 +102,7 @@ independent interface version and is not coupled to this number.
 - The bridge read `approval_assist_scope` objects from `/jev/config` while
   `jev-proxy` emits the roots as `approval_assist_scope_roots` strings; every
   scope grant therefore delegated. Both wire shapes are now accepted.
-- The Node patch-roundtrip test assumed a fixed `/home/tea` profile path and
+- The Node patch-roundtrip test assumed a fixed user profile path and
   failed on a clean runner. It now resolves the host dsh-tui profile and
   skips with a reason when that optional package is absent.
 - `research/replay_bridge_progress.py` without a usable journal directory

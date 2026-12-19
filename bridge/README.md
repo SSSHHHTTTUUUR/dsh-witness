@@ -1,20 +1,20 @@
 # DSH-Jev bridge
 
 The bridge, evidence manager and progress detector that run beside
-`jev-proxy` in the `dsh-jev` launcher. They mirror the installed layout under
-`bridge/home/tea/config/dsh/` so the tests can import them without a build
-step.
+`jev-proxy` in the `dsh-jev` launcher. Tests import the modules directly from `bridge/`.
+The launcher passes the effective host policy at startup and the bridge
+refreshes it with the other flags from `/jev/config`.
 
 ## Modules
 
-- `home/tea/config/dsh/jev-bridge.mjs` — the DSH plugin: hard policy
+- `jev-bridge.mjs` — the DSH plugin: hard policy
   forwarding, staged workflow hooks, diagnostics lifecycle, evidence-backed
   acceptance, checkpoint restore, opt-out handling and the optional
   approval-assist answerer.
-- `home/tea/config/dsh/jev-evidence.mjs` — observation ranking, per-obligation
+- `jev-evidence.mjs` — observation ranking, per-obligation
   selection with a bounded citation for every target, UTF-8 clipping and the
   private checkpoint store.
-- `home/tea/config/dsh/jev-progress.mjs` — local accessibility, image-identity
+- `jev-progress.mjs` — local accessibility, image-identity
   and repeated-probe signals. It adds no image requests and only advises.
 - `tests/jev.test.mjs` — lifecycle, hook, diagnostics, resume/off and policy
   tests.
@@ -25,9 +25,6 @@ step.
   wire shape.
 - `scripts/jev-dsh-patch.mjs` — `!!js` scalar roundtrip helper used by the
   patch test; it is not required at runtime.
-
-`changes-vs-installed.patch` is a historical diff from the 2026-12-08 audit,
-not the current installer.
 
 ## Shared policy fixtures
 

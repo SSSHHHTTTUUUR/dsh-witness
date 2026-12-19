@@ -13,8 +13,8 @@ delete process.env.DSH_TUI_BACKEND;
 delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
 
 const model = "deepseek-v4.1-flash";
-const files = ["../target/release/jev-proxy", "../bridge/home/tea/config/dsh/jev-bridge.mjs",
-  "../bridge/home/tea/config/dsh/jev-evidence.mjs", "../bridge/home/tea/config/dsh/jev-progress.mjs"].map(p => fileURLToPath(new URL(p, import.meta.url)));
+const files = ["../target/release/jev-proxy", "../bridge/jev-bridge.mjs",
+  "../bridge/jev-evidence.mjs", "../bridge/jev-progress.mjs"].map(p => fileURLToPath(new URL(p, import.meta.url)));
 const fingerprint = () => files.map(p => createHash("sha256").update(readFileSync(p)).digest("hex"));
 let initial, apply, scopeHeadersFromAgent;
 const split = process.argv[2];

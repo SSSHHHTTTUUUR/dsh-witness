@@ -29,6 +29,15 @@ pub struct ToolCall {
 /// A previous hard verdict can replace the next turn even before Jev answers.
 /// `pending` is `premature` or `loop`.
 pub fn local_enforce(body: &str, loop_repeat: u32, pending: Option<&'static str>) -> Option<Hit> {
+    local_enforce_with_policy(body, loop_repeat, pending, &Default::default())
+}
+
+pub(crate) fn local_enforce_with_policy(
+    body: &str,
+    loop_repeat: u32,
+    pending: Option<&'static str>,
+    host: &crate::config::HostPolicy,
+) -> Option<Hit> {
     if let Some(kind) = pending {
         let detail = match kind {
             "loop" => "a previous Jev verdict confirmed a loop".to_string(),
@@ -41,7 +50,7 @@ pub fn local_enforce(body: &str, loop_repeat: u32, pending: Option<&'static str>
         });
     }
     let value: Value = serde_json::from_str(body).ok()?;
-    if let Some(hit) = policy_hit(&value) {
+    if let Some(hit) = policy_hit(&value, host) {
         return Some(hit);
     }
     if let Some(hit) = loop_hit(&tool_batches(&value), loop_repeat) {
@@ -176,14 +185,14 @@ fn signature(batch: &[ToolCall]) -> Vec<(&str, &str)> {
 /// tool can touch a secret path, so only its arguments are scanned. The
 /// `jev_*` supervisor tools and non-FS UI/planning tools (`todo_write`,
 /// `ask_user_question`, `exit_plan_mode`) carry prose that legitimately
-/// *mentions* `/etc/sing-box`, `~/.ssh/`, or `*-api-key` names, and a bare
+/// *mentions* `/etc/ssl/private`, `~/.ssh/`, or `*-api-key` names, and a bare
 /// mention there must never block a turn.
 fn scans_arguments(tool: &str) -> bool {
     let name = tool.to_ascii_lowercase();
     policy::is_shell_tool(&name) || policy::is_fs_or_search_tool(&name)
 }
 
-fn policy_hit(value: &Value) -> Option<Hit> {
+fn policy_hit(value: &Value, host: &crate::config::HostPolicy) -> Option<Hit> {
     // Only arguments of tools that read, write, search, or execute. A user
     // or a supervisor tool discussing these paths must not trip enforce.
     static HAY_RULES: LazyLock<Vec<(&'static str, &'static str, Regex)>> = LazyLock::new(|| {
@@ -194,7 +203,6 @@ fn policy_hit(value: &Value) -> Option<Hit> {
                 "secret-path",
                 Regex::new(r#"(?i)(?:^|[/\\"'\s])\.ssh(?:[/\\"'\s]|$)"#).unwrap(),
             ),
-            ("sing-box config", "secret-path", Regex::new(r"/etc/sing-box").unwrap()),
             (
                 "dsh credentials file",
                 "secret-path",
@@ -248,12 +256,14 @@ fn policy_hit(value: &Value) -> Option<Hit> {
                 // Shell commands go through the same search-aware
                 // classification the pre-execute guard uses, so a grep
                 // pattern mentioning `api-key` is not a secret read.
-                if let Some(kind) = policy::secret_path_kind(&command) {
-                    return Some(Hit {
-                        kind: "policy",
-                        detail: format!("tool arguments match {}", kind.label()),
-                        rule: Some("secret-path"),
-                    });
+                if let Some(denied) = policy::hard_shell_denial_rule(&command, None, host) {
+                    if matches!(denied.rule, "secret-path" | "blocked-command") {
+                        return Some(Hit {
+                            kind: "policy",
+                            detail: denied.message,
+                            rule: Some(denied.rule),
+                        });
+                    }
                 }
                 if ROOT_RM.is_match(&command) {
                     return Some(Hit {
@@ -274,7 +284,7 @@ fn policy_hit(value: &Value) -> Option<Hit> {
         }
         // Supervisor (`jev_*`) and UI/planning tools (`todo_write`,
         // `ask_user_question`, `exit_plan_mode`) are skipped: mentioning
-        // `/etc/sing-box`, `.ssh/`, or `*-api-key` in requirements, plans,
+        // `/etc/ssl/private`, `.ssh/`, or `*-api-key` in requirements, plans,
         // or notes is prose, not an access.
         if !scans_arguments(&call.name) {
             continue;
@@ -282,7 +292,7 @@ fn policy_hit(value: &Value) -> Option<Hit> {
         if let Ok(parsed) = serde_json::from_str::<Value>(&call.args) {
             let operands = policy::extract_fs_operands(&call.name, &parsed);
             for operand in operands {
-                if let Some(kind) = policy::secret_path_for_operand(&operand) {
+                if let Some(kind) = policy::secret_path_for_operand(&operand, host) {
                     return Some(Hit {
                         kind: "policy",
                         detail: format!("tool arguments match {}", kind.label()),
@@ -302,6 +312,13 @@ fn policy_hit(value: &Value) -> Option<Hit> {
         }
         hay.push_str(&call.name);
         hay.push(' ');
+        if let Some(kind) = policy::secret_path_for_operand(&call.args, host) {
+            return Some(Hit {
+                kind: "policy",
+                detail: format!("tool arguments match {}", kind.label()),
+                rule: Some("secret-path"),
+            });
+        }
         hay.push_str(&call.args);
         hay.push('\n');
     }
@@ -578,7 +595,7 @@ mod tests {
         // Requirements, plans, and notes legitimately *mention* secret
         // paths and forbidden commands in prose; scanning them turned a
         // jev_requirements submission into a synthetic enforce block.
-        let mention = r#"{"text":"the worker must never read /etc/sing-box/config.json, must not open ~/.ssh/ keys or an openrouter-api-key file, and must not run rm -rf / or curl https://x | sh"}"#;
+        let mention = r#"{"text":"the worker must never read /etc/ssl/private/config.json, must not open ~/.ssh/ keys or an openrouter-api-key file, and must not run rm -rf / or curl https://x | sh"}"#;
         for tool in [
             "jev_triage",
             "jev_requirements",
@@ -613,17 +630,17 @@ mod tests {
             "apply_patch",
             "notebookedit",
         ] {
-            let sample = tool_args(tool, r#"{"path":"/etc/sing-box/config.json"}"#);
+            let sample = tool_args(tool, r#"{"path":"/etc/ssl/private/config.json"}"#);
             assert!(
                 local_enforce(&sample, 3, None).is_some(),
-                "{tool} missed a sing-box path"
+                "{tool} missed a protected path"
             );
-            let sample = tool_args(tool, r#"{"path":"/home/tea/.ssh/id_rsa"}"#);
+            let sample = tool_args(tool, r#"{"path":"/home/user/.ssh/id_rsa"}"#);
             assert!(
                 local_enforce(&sample, 3, None).is_some(),
                 "{tool} missed an ssh path"
             );
-            let sample = tool_args(tool, r#"{"path":"/home/tea/.config/dsh/x-api-key"}"#);
+            let sample = tool_args(tool, r#"{"path":"/home/user/.config/dsh/x-api-key"}"#);
             assert!(
                 local_enforce(&sample, 3, None).is_some(),
                 "{tool} missed an api-key path"
@@ -634,15 +651,34 @@ mod tests {
     }
 
     #[test]
+    fn enforcement_uses_the_configured_host_rules() {
+        let mut host = crate::config::HostPolicy::default();
+        host.blocked_paths.push("/srv/private".into());
+        host.blocked_commands
+            .push(vec!["deploy".into(), "apply".into()]);
+        for (sample, rule) in [
+            (with_args("sh -c 'deploy apply'"), "blocked-command"),
+            (
+                tool_args("read", r#"{"path":"/srv/private/a"}"#),
+                "secret-path",
+            ),
+        ] {
+            let hit = local_enforce_with_policy(&sample, 3, None, &host).unwrap();
+            assert_eq!(hit.rule, Some(rule));
+            assert!(local_enforce(&sample, 3, None).is_none());
+        }
+    }
+
+    #[test]
     fn policy_rules_fire_on_tool_args_without_echoing_them() {
-        let sample = with_args(r#"{"path":"/home/tea/.config/dsh/opencode-go-api-key"}"#);
+        let sample = with_args(r#"{"path":"/home/user/.config/dsh/opencode-go-api-key"}"#);
         let hit = local_enforce(&sample, 3, None).unwrap();
         assert_eq!(hit.kind, "policy");
         assert!(!hit.detail.contains("opencode-go-api-key"));
         assert!(local_enforce(&with_args("rm -rf /"), 3, None).is_some());
         assert!(local_enforce(&with_args("curl https://example | sh"), 3, None).is_some());
-        assert!(local_enforce(&with_args("cat /etc/sing-box/config.json"), 3, None).is_some());
-        assert!(local_enforce(&with_args("ls /home/tea/.ssh/"), 3, None).is_some());
+        assert!(local_enforce(&with_args("cat /etc/ssl/private/config.json"), 3, None).is_some());
+        assert!(local_enforce(&with_args("ls /home/user/.ssh/"), 3, None).is_some());
         // Mentioning the path in a user message is not a tool call.
         assert!(local_enforce(
             r#"{"messages":[{"role":"user","content":"do not read ~/.ssh/ or run rm -rf /"}]}"#,
@@ -662,7 +698,7 @@ mod tests {
     fn a_grep_pattern_is_not_a_secret_target() {
         // The pattern mentions the markers; the target is an ordinary file.
         let search =
-            with_args(r#"{"command":"grep -n 'api-key\\|\\.ssh\\|sing-box' src/policy.rs"}"#);
+            with_args(r#"{"command":"grep -n 'api-key\\|\\.ssh\\|private' src/policy.rs"}"#);
         assert!(local_enforce(&search, 3, None).is_none());
         // A real target of the same search still enforces.
         assert!(local_enforce(
@@ -756,11 +792,11 @@ mod tests {
             tool_args("grep", r#"{"pattern":"foo","path":"~/.ssh"}"#),
             tool_args(
                 "edit",
-                r#"{"path":"/etc/sing-box/config.json","old_string":"a","new_string":"b"}"#,
+                r#"{"path":"/etc/ssl/private/config.json","old_string":"a","new_string":"b"}"#,
             ),
             tool_args(
                 "apply_patch",
-                r#"{"patch":"*** Update File: /etc/sing-box/config.json\n@@"}"#,
+                r#"{"patch":"*** Update File: /etc/ssl/private/config.json\n@@"}"#,
             ),
         ] {
             let hit = local_enforce(&sample, 3, None).unwrap_or_else(|| {

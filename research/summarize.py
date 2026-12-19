@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 
-CHECK = re.compile(r"\b(cargo (check|test|clippy)|pytest|npm (test|run (test|check))|go test|nix flake check)\b")
+CHECK = re.compile(r"\b(cargo (check|test|clippy)|pytest|npm (test|run (test|check))|go test)\b")
 INFRASTRUCTURE_ERROR_CODES = frozenset(
     {
         "AUTH",

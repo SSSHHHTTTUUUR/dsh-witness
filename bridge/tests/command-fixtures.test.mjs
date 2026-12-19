@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   didMutate, mutationOutcome, verificationKind, workspaceWrite,
-} from "../home/tea/config/dsh/jev-bridge.mjs";
+} from "../jev-bridge.mjs";
 
 const root = new URL("../../", import.meta.url);
 const fixtures = JSON.parse(readFileSync(new URL("tests/command-fixtures.json", root), "utf8"));

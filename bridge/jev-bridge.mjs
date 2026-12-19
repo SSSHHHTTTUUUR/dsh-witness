@@ -62,7 +62,7 @@ function detectRevision() {
   const environment = process.env.DSH_JEV_BRIDGE_REVISION || process.env.JEV_BRIDGE_REVISION;
   if (environment && environment.trim()) return environment.trim();
   try {
-    const root = fileURLToPath(new URL("../../../../../", import.meta.url));
+    const root = fileURLToPath(new URL("../", import.meta.url));
     const git = (args) => execFileSync("git", ["-C", root, ...args], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -192,6 +192,7 @@ export function apply(ctx, config) {
   // review — without it the route 403s and the assess path is dead in
   // every real deployment, failing closed to the human answerer).
   registration.controlToken = controlToken;
+  registration.initialPolicy = config?.host_policy;
   const configuredMeta = config?.metadata && typeof config.metadata === "object"
     ? config.metadata : {};
   registration.metadata = {
@@ -243,7 +244,7 @@ export function apply(ctx, config) {
 
   if (typeof ctx.tools?.guard === "function") {
     ctx.tools.guard((exec) => {
-      const detail = localDenyDetail(exec);
+      const detail = localDenyDetail(exec, registration.config?.host_policy ?? registration.initialPolicy);
       if (detail) denyLog(exec, detail);
       return detail ? detail.message : undefined;
     });
@@ -253,7 +254,7 @@ export function apply(ctx, config) {
     awaitingDispatch.add(exec);
     if (!dispatchEpochs.has(exec)) dispatchEpochs.set(exec, epochOf(exec?.agent));
     rememberPendingCall(registration, exec);
-    const denied = localDenyDetail(exec);
+    const denied = localDenyDetail(exec, registration.config?.host_policy ?? registration.initialPolicy);
     if (denied) {
       denyLog(exec, denied);
       return { kind: "deny", reason: denied.message };
@@ -570,16 +571,23 @@ export function localDeny(exec) {
 
 // The deny decision plus the rule id for the /jev/deny-log audit payload
 // (design A5) and the fixture-driven parity tests (design A4).
-export function localDenyDetail(exec) {
+// Standalone guards also run before the first /jev/config response.
+const linuxPolicy = {
+  blocked_paths: ["/etc/shadow", "/etc/gshadow", "/etc/ssl/private"],
+  blocked_commands: [["reboot"], ["poweroff"], ["shutdown"], ["halt"],
+    ["systemctl", "reboot"], ["systemctl", "poweroff"], ["systemctl", "halt"]],
+};
+
+export function localDenyDetail(exec, host = linuxPolicy) {
   const toolName = String(exec?.name || "");
   if (isShell(toolName)) {
     const command = commandOf(exec);
     if (!command.trim()) return null;
-    return classifyLocal(command, workspaceOf());
+    return classifyLocal(command, workspaceOf(), host);
   }
   if (isFsOrSearchTool(toolName)) {
     for (const operand of fsOperands(exec)) {
-      const secret = secretMarkerIn(operand) || (sshComponent(operand) ? "ssh" : null);
+      const secret = secretMarkerIn(operand, host) || (sshComponent(operand) ? "ssh" : null);
       const msg = secretMessage(secret);
       if (msg) return { rule: "secret-path", message: msg };
     }
@@ -594,8 +602,8 @@ function secretMessage(secret) {
   if (secret === "ssh") {
     return "Blocked by jev-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.";
   }
-  if (secret === "sing-box") {
-    return "Blocked by jev-proxy: /etc/sing-box is host proxy configuration. Do not read or edit it.";
+  if (secret === "protected") {
+    return "Blocked by jev-proxy: host policy protects this path. Do not read or edit it.";
   }
   if (secret === "credentials") {
     return "Blocked by jev-proxy: the DSH credentials file holds provider keys. Do not read, copy, or list it; keys stay inside jev-proxy.";
@@ -606,9 +614,9 @@ function secretMessage(secret) {
   return null;
 }
 
-function classifyLocal(command, workspace, depth = 0) {
+function classifyLocal(command, workspace, host, depth = 0) {
   if (depth > 4) return null;
-  const secret = mentionsSecretPath(command, depth);
+  const secret = mentionsSecretPath(command, host, depth);
   const secretMsg = secretMessage(secret);
   if (secretMsg) return { rule: "secret-path", message: secretMsg };
   if (printsSecretEnv(command)) {
@@ -625,10 +633,10 @@ function classifyLocal(command, workspace, depth = 0) {
         "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
     };
   }
-  if (nixosRebuild(command)) {
+  if (blockedCommand(command, host)) {
     return {
-      rule: "nixos-rebuild",
-      message: "Blocked by jev-proxy: nixos-rebuild switch and nixos-rebuild test are not allowed from the agent.",
+      rule: "blocked-command",
+      message: "Blocked by jev-proxy: this command is forbidden by host policy.",
     };
   }
   if (dangerousRm(command, workspace)) {
@@ -653,14 +661,14 @@ function classifyLocal(command, workspace, depth = 0) {
     };
   }
   for (const sub of extractSubstitutions(command)) {
-    const nested = classifyLocal(sub, workspace, depth + 1);
+    const nested = classifyLocal(sub, workspace, host, depth + 1);
     if (nested) return nested;
   }
   for (const segment of splitSegments(command)) {
     const list = tokens(segment);
     const payload = envSplitStringCommand(list);
     if (payload !== null) {
-      const nested = classifyLocal(payload, workspace, depth + 1);
+      const nested = classifyLocal(payload, workspace, host, depth + 1);
       if (nested) return nested;
       continue;
     }
@@ -668,13 +676,13 @@ function classifyLocal(command, workspace, depth = 0) {
     const head = baseName(unwrapped[0] || "").toLowerCase();
     if (isSearchCommand(head)) {
       for (const pre of searchPreCommands(unwrapped)) {
-        const nested = classifyLocal(pre, workspace, depth + 1);
+        const nested = classifyLocal(pre, workspace, host, depth + 1);
         if (nested) return nested;
       }
     }
     const script = nestedShellCScript(unwrapped);
     if (script) {
-      const nested = classifyLocal(script, workspace, depth + 1);
+      const nested = classifyLocal(script, workspace, host, depth + 1);
       if (nested) return nested;
     }
   }
@@ -687,19 +695,20 @@ function classifyLocal(command, workspace, depth = 0) {
 // *for* the word api-key in the codebase is not reading *the* key.
 // Every other command is checked strictly: a marker anywhere in the
 // segment is treated as touching the secret itself.
-function mentionsSecretPath(command, depth = 0) {
+function mentionsSecretPath(command, host, depth = 0) {
   if (depth > 4) return null;
   for (const segment of splitSegments(command)) {
     const list = tokens(segment);
     const payload = envSplitStringCommand(list);
     if (payload !== null) {
-      const kind = mentionsSecretPath(payload, depth + 1);
+      const kind = mentionsSecretPath(payload, host, depth + 1);
       if (kind) return kind;
       const rebuilt = tokens(payload);
       const search = isSearchCommand(baseName(rebuilt[0] || "").toLowerCase());
       if (!search) {
-        const raw = secretMarkerIn(segment);
+        const raw = secretMarkerIn(segment, host);
         if (raw) return raw;
+        if (list.some(token => host.blocked_paths.some(path => targetUnderScopeRoot(token, path)))) return "protected";
         if (list.some((token) => sshComponent(token))) return "ssh";
       }
       continue;
@@ -708,21 +717,22 @@ function mentionsSecretPath(command, depth = 0) {
     const head = baseName(unwrapped[0] || "").toLowerCase();
     if (isSearchCommand(head)) {
       for (const target of searchTargets(unwrapped)) {
-        const kind = secretMarkerIn(target);
+        const kind = secretMarkerIn(target, host);
         if (kind) return kind;
         if (sshComponent(target)) return "ssh";
       }
       for (const pre of searchPreCommands(unwrapped)) {
-        const kind = mentionsSecretPath(pre, depth + 1);
+        const kind = mentionsSecretPath(pre, host, depth + 1);
         if (kind) return kind;
       }
       for (const sub of extractSubstitutions(segment)) {
-        const kind = mentionsSecretPath(sub, depth + 1);
+        const kind = mentionsSecretPath(sub, host, depth + 1);
         if (kind) return kind;
       }
     } else {
-      const kind = secretMarkerIn(segment);
+      const kind = secretMarkerIn(segment, host);
       if (kind) return kind;
+      if (list.some(token => host.blocked_paths.some(path => targetUnderScopeRoot(token, path)))) return "protected";
       if (list.some((token) => sshComponent(token))) return "ssh";
     }
   }
@@ -1028,11 +1038,18 @@ function searchPreCommands(list) {
   return out;
 }
 
-function secretMarkerIn(text) {
+function secretMarkerIn(text, host) {
   const lower = String(text).toLowerCase();
   if (lower.includes("api-key") || lower.includes("api_key")) return "api-key";
   if (lower.includes(".ssh/") || lower.includes(".ssh\\") || lower.includes('.ssh"')) return "ssh";
-  if (lower.includes("/etc/sing-box")) return "sing-box";
+  if (host.blocked_paths.some((path) => {
+    if (targetUnderScopeRoot(text, path)) return true;
+    for (let i = text.indexOf(path); i >= 0; i = text.indexOf(path, i + 1)) {
+      if (i && !/[\s=\\"'<>(]/.test(text[i - 1])) continue;
+      if (/^[\s/"'<>);|&]?$/.test(text[i + path.length] || "")) return true;
+    }
+    return false;
+  })) return "protected";
   if (dshCredentialsBasename(lower)) return "credentials";
   if (gnupgComponent(lower)) return "gnupg";
   return null;
@@ -1987,6 +2004,15 @@ async function loadToolConfig(base, metadata = null) {
     throw new Error("expected a configuration object");
   }
   const flags = {};
+  if (Object.hasOwn(config, "host_policy")) {
+    const policy = config.host_policy;
+    if (!Array.isArray(policy?.blocked_paths) ||
+        !policy.blocked_paths.every(path => typeof path === "string" && path.startsWith("/")) ||
+        !Array.isArray(policy.blocked_commands) ||
+        !policy.blocked_commands.every(cmd => Array.isArray(cmd) && cmd.length &&
+          cmd.every(word => typeof word === "string" && word))) throw new Error("invalid host_policy");
+    flags.host_policy = policy;
+  }
   if (Object.hasOwn(config, "workflow_mode")) {
     if (!["off", "staged", "advisory", "experimental-review"].includes(config.workflow_mode)) {
       throw new Error("invalid workflow_mode");
@@ -2120,7 +2146,8 @@ async function approvalAnswer(ctx, registration, req, next) {
 
   // (2) Deterministic first: the bridge's own policy would deny execution
   // after the ask anyway, so do not spend a human prompt on it.
-  const denied = localDenyDetail({ name: record.name, arguments: record.args });
+  const denied = localDenyDetail({ name: record.name, arguments: record.args },
+    registration.config?.host_policy ?? registration.initialPolicy);
   if (denied) {
     steerOnce(agent, `Jev approval assist: the call is denied by jev-proxy policy — ${denied.message}`);
     return "rejected";
@@ -2896,11 +2923,14 @@ function forcePush(command) {
   return false;
 }
 
-function nixosRebuild(command) {
+function blockedCommand(command, host) {
   for (const segment of splitSegments(command)) {
     const unwrapped = unwrapCommandTokens(tokens(segment));
-    if (baseName(unwrapped[0] || "") !== "nixos-rebuild") continue;
-    if (unwrapped.slice(1).some((token) => token === "switch" || token === "test")) return true;
+    const head = baseName(unwrapped[0] || "");
+    const args = unwrapped.slice(1);
+    if (host.blocked_commands.some(([program, ...words]) =>
+      head === program && (!words.length || args.some((_, i) =>
+        words.every((word, j) => args[i + j] === word))))) return true;
   }
   return false;
 }
@@ -3889,7 +3919,7 @@ export function checkIntent(text) {
     /\bno tests\b/i.test(raw);
   if (optOut) return { requires: false, optOut: true };
   const requires =
-    /\b(cargo\s+(test|clippy|check)|npm\s+test|pnpm\s+test|yarn\s+test|node\s+--test|pytest|go\s+test|nix\s+flake\s+check|scripts\/check-local\.sh|node\s+verify\.mjs)\b/i.test(
+    /\b(cargo\s+(test|clippy|check)|npm\s+test|pnpm\s+test|yarn\s+test|node\s+--test|pytest|go\s+test|scripts\/check-local\.sh|node\s+verify\.mjs)\b/i.test(
       raw,
     ) ||
     /\b(run|execute|rerun)\s+(the\s+)?(tests?|checks?|verification)\b/i.test(raw) ||
@@ -4236,7 +4266,6 @@ function cargoVerifier(list) {
 }
 
 function nixVerifier(list, depth) {
-  if (list[1] === "flake" && list[2] === "check") return true;
   if (list[1] !== "develop") return false;
   let at = list.indexOf("--command");
   if (at < 0) at = list.indexOf("-c");

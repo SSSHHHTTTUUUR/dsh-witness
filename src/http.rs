@@ -29,7 +29,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::config::{ApprovalAssist, Mode, ModelPin, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
-use crate::enforce::local_enforce;
+use crate::enforce::local_enforce_with_policy;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
 use crate::policy;
 use crate::route::map_upstream;
@@ -365,7 +365,12 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
         None
     };
     let hit = if checkpoint {
-        local_enforce(&body_text, app.inner.settings.loop_repeat, pending)
+        local_enforce_with_policy(
+            &body_text,
+            app.inner.settings.loop_repeat,
+            pending,
+            &app.inner.settings.host_policy,
+        )
     } else {
         None
     };
@@ -880,7 +885,7 @@ fn reject_unpinned_model(
         return Ok(false);
     }
     let message = format!(
-        "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go deepseek-v4.1-flash"
+        "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go {}", app.inner.settings.worker_model
     );
     // The warn used to fire once per worker request (256 identical lines in
     // one morning). Log the first warn per scope and stay silent while the
@@ -1187,7 +1192,7 @@ struct LogLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
     /// Rule id of the deny (design E): fetch-to-shell, secret-path,
-    /// forced-removal, env-print, history-rewrite, nixos-rebuild,
+    /// forced-removal, env-print, history-rewrite, blocked-command,
     /// staged-lock, scope-match, jev-assess. Serialized only when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<&'a str>,
@@ -1406,7 +1411,10 @@ async fn jev_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse {
         "proxy_version": env!("CARGO_PKG_VERSION"),
         "proxy_revision": proxy_revision(),
         "judge_model": app.inner.settings.model,
-        "worker_model": app.inner.settings.expected_worker_model,
+        "worker_model": app.inner.settings.worker_model,
+        "expected_worker_model": app.inner.settings.expected_worker_model,
+        "reasoning_effort": app.inner.settings.reasoning_effort,
+        "host_policy": app.inner.settings.host_policy,
     }))
 }
 
@@ -2414,7 +2422,7 @@ const DENY_LOG_RULES: [&str; 14] = [
     "rm",
     "history-rewrite",
     "force-push",
-    "nixos-rebuild",
+    "blocked-command",
     "staged-lock",
     "scope-match",
     "jev-assess",

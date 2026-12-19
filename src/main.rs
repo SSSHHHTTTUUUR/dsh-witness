@@ -34,7 +34,7 @@ async fn run(cli: jev_proxy::Cli) -> anyhow::Result<()> {
     let router_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
     let settings = Settings::from_file(file, &cli, worker_key, router_key)?;
     let app = ProxyApp::new(settings.clone())?;
-    // Fail closed before accepting clients. A dead sing-box must not become
+    // Fail closed before accepting clients. A failed upstream proxy must not become
     // a direct connection on the first request.
     app.ensure_upstream().await?;
     let listener = tokio::net::TcpListener::bind(settings.listen).await?;
