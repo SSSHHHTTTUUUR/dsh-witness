@@ -164,3 +164,95 @@ test("wide anchors use a head and tail excerpt instead of dropping the end", () 
   assert.equal(selected.length, 24);
   for (const [i, entry] of selected.entries()) assert.match(entry.text, new RegExp("DECISIVE_TAIL_" + i));
 });
+
+test("24 requirements plus one error never exceed the 24-item contract", () => {
+  const t = task();
+  t.requirements = Array.from({ length: 24 }, (_, i) => "feature" + i);
+  for (let i = 0; i < 24; i++) recordEvidence(t, read(i, ("feature" + i + " ").padEnd(1300, "x")));
+  recordEvidence(t, read(99, "command failed", false), "cargo test");
+  const selected = selectEvidence(t, [], "acceptance");
+  assert.equal(selected.length, 24);
+  assert.equal(new Set(selected.map(e => e.id)).size, 24);
+  assert.ok(selected.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 24_000);
+  const context = selectEvidence(t, [], "context");
+  assert.equal(context.length, 12);
+  assert.ok(context.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 24_000);
+});
+
+test("24 requirements plus 24 errors respect both the item cap and byte budget", () => {
+  const t = task();
+  t.requirements = Array.from({ length: 24 }, (_, i) => "feature" + i);
+  for (let i = 0; i < 24; i++) recordEvidence(t, read(i, ("feature" + i + " ").padEnd(1500, "x")));
+  for (let i = 0; i < 24; i++) recordEvidence(t, read(100 + i, ("error " + i + " ").padEnd(900, "e"), false), "cargo test " + i);
+  const selected = selectEvidence(t, [], "acceptance");
+  assert.ok(selected.length <= 24);
+  assert.ok(selected.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 24_000);
+  assert.equal(new Set(selected.map(e => e.id)).size, selected.length);
+  for (const kind of ["context", "course_check"]) {
+    const narrow = selectEvidence(t, [], kind);
+    assert.ok(narrow.length <= 12);
+    assert.ok(narrow.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 24_000);
+  }
+});
+
+test("12 successes (1550 B) and 12 errors (1900 B) keep successful confirmations", () => {
+  const t = task();
+  t.requirements = Array.from({ length: 12 }, (_, i) => "req" + i);
+  for (let i = 0; i < 12; i++) {
+    recordEvidence(t, read(i, ("req" + i + " ").padEnd(1550, "s")));
+  }
+  for (let i = 0; i < 12; i++) {
+    recordEvidence(t, read(50 + i, ("fatal failing requirement " + i + " ").padEnd(1900, "e"), false), "cargo test " + i);
+  }
+  const selected = selectEvidence(t, [], "acceptance");
+  assert.ok(selected.length <= 24);
+  assert.ok(selected.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 24_000);
+  for (let i = 0; i < 12; i++) {
+    const success = selected.find(e => e.id === "r1-" + i);
+    assert.ok(success, "success r1-" + i + " was evicted by errors");
+    assert.equal(Buffer.byteLength(success.text), 1550);
+  }
+  assert.equal(selected.filter(e => !e.ok).length, 12);
+});
+
+test("narrow kinds enforce 12 items even with 12 successes and one error", () => {
+  const t = task();
+  t.requirements = Array.from({ length: 12 }, (_, i) => "req" + i);
+  for (let i = 0; i < 12; i++) recordEvidence(t, read(i, "req" + i));
+  recordEvidence(t, read(99, "failed", false), "make test");
+  const selected = selectEvidence(t, [], "context");
+  assert.equal(selected.length, 12);
+  assert.ok(selectEvidence(t, [], "course_check").length <= 12);
+  assert.ok(selectEvidence(t, [], "search_relevance").length <= 12);
+});
+
+test("matching failures never evict successful confirmations for the same requirements", () => {
+  const t = task();
+  t.requirements = Array.from({ length: 24 }, (_, i) => "feature" + i);
+  for (let i = 0; i < 24; i++) recordEvidence(t, read(i, "feature" + i + " confirmed"));
+  for (let i = 0; i < 24; i++) {
+    recordEvidence(t, read(100 + i, "feature" + i + " failed", false), "cargo test " + i);
+  }
+  const selected = selectEvidence(t, [], "acceptance");
+  assert.equal(selected.length, 24);
+  for (let i = 0; i < 24; i++) {
+    assert.ok(selected.some(entry => entry.id === "r1-" + i && entry.ok),
+      "successful confirmation r1-" + i + " was evicted by a matching failure");
+  }
+  assert.ok(selected.reduce((n, entry) => n + Buffer.byteLength(entry.text), 0) <= 24_000);
+});
+
+
+test("many successes matching one requirement are not evicted by newer failures", () => {
+  const t = task();
+  t.requirements = ["Check export"];
+  for (let i = 0; i < 12; i++) recordEvidence(t, read(i, "Check export confirmed " + i));
+  for (let i = 0; i < 12; i++) {
+    recordEvidence(t, read(100 + i, "Check export failed " + i, false), "cargo test " + i);
+  }
+  const selected = selectEvidence(t, [], "acceptance");
+  const successes = selected.filter(entry => entry.ok);
+  assert.equal(successes.length, 12);
+  assert.ok(selected.length <= 24);
+  assert.ok(selected.reduce((n, entry) => n + Buffer.byteLength(entry.text), 0) <= 24_000);
+});

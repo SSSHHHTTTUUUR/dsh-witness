@@ -27,7 +27,12 @@
 
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { clipExcerpt, compactObligations, enableDiagnostic, isPythonInvocation, isReadOnlyPythonCommand, normalizeRequirements, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
+import {
+  applyAddressableMutation, clipExcerpt, compactObligations, enableDiagnostic,
+  normalizeEvidence, normalizeRequirements, planChangedSignificantly, planSignature,
+  isPythonInvocation, isReadOnlyPythonCommand, precheckDiagnostic, readDiagnostic, recordEvidence,
+  rememberVerdict, removeDiagnostic, saveDiagnostic, selectAddressableEvidence, selectEvidence,
+} from "./jev-evidence.mjs";
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -358,7 +363,7 @@ export function apply(ctx, config) {
 
     // DSH snapshots registered definitions before evaluating conditions.
     // Register the whole catalog up front and await the config inside when().
-    const staged = (flags) => ["staged", "advisory"].includes(flags?.workflow_mode);
+    const staged = (flags) => ["staged", "advisory", "experimental-review"].includes(flags?.workflow_mode);
     const catalog = [
       ...diagnostics.tools.map((definition) => [definition, diagnostics.enabled]),
       [consultTool(base), (flags) => flags.enable_consult_tool],
@@ -416,6 +421,9 @@ export function apply(ctx, config) {
       }
     }
     const done = diagnostics.finish(agent);
+    // Experimental review must finish its bounded verdict before the driver
+    // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
+    if (diagnostics.experimental()) return done;
     // Headless tears the proxy down on exit. An interactive session can
     // display the pending outcome via /jev status while it settles.
     if (process.env.DSH_TUI_BACKEND !== "dsh") return done;
@@ -1980,12 +1988,12 @@ async function loadToolConfig(base, metadata = null) {
   }
   const flags = {};
   if (Object.hasOwn(config, "workflow_mode")) {
-    if (!["off", "staged", "advisory"].includes(config.workflow_mode)) {
+    if (!["off", "staged", "advisory", "experimental-review"].includes(config.workflow_mode)) {
       throw new Error("invalid workflow_mode");
     }
     flags.workflow_mode = config.workflow_mode;
   }
-  for (const key of ["enable_consult_tool", "enable_doc_tools", "automatic_diagnostics"]) {
+  for (const key of ["enable_consult_tool", "enable_doc_tools", "automatic_diagnostics", "experimental_review"]) {
     if (!Object.hasOwn(config, key)) continue;
     if (typeof config[key] !== "boolean") throw new Error(`invalid ${key}`);
     flags[key] = config[key];
@@ -4338,10 +4346,171 @@ function taskDiagnostics(registration) {
   const off = new WeakSet();
   const skipRestore = new WeakSet();
   const unreadable = new WeakSet();
-  const enabled = (flags) => flags?.automatic_diagnostics === true &&
-    flags.workflow_mode === "advisory";
+  const experimentalMode = (flags) => flags?.workflow_mode === "experimental-review" ||
+    (flags?.workflow_mode === "advisory" && flags?.experimental_review === true);
+  const enabled = (flags) => experimentalMode(flags)
+    ? true
+    : flags?.automatic_diagnostics === true && flags?.workflow_mode === "advisory";
   const key = (agent) => agent?.session || agent;
   const unavailable = { status: "unavailable", summary: "Jev diagnostic unavailable" };
+
+  function sessionMetadata() {
+    const base = registration.metadata || {};
+    const flags = registration.config || {};
+    const experimental = experimentalMode(flags);
+    const meta = {
+      ...base,
+      workflow_mode: experimental ? "experimental-review"
+        : typeof flags.workflow_mode === "string" ? flags.workflow_mode : "off",
+      automatic_diagnostics: flags.automatic_diagnostics === true,
+      experimental_review: experimental,
+    };
+    if (typeof flags.mode === "string") meta.mode = flags.mode;
+    if (experimental) meta.mode = "experimental-review";
+    if (typeof flags.proxy_version === "string") meta.proxy_version = flags.proxy_version;
+    if (typeof flags.proxy_revision === "string") meta.proxy_revision = flags.proxy_revision;
+    return meta;
+  }
+
+  function wireEvidence(entries) {
+    return entries.map((entry) => {
+      const normalized = normalizeEvidence(entry);
+      const out = {
+        id: normalized.id,
+        tool: normalized.tool,
+        text: normalized.text,
+        ok: normalized.ok,
+        status: normalized.status,
+      };
+      for (const key of ["requirement_id", "source", "revision", "fingerprint", "artifact", "reason"]) {
+        if (typeof normalized[key] === "string" && normalized[key]) out[key] = normalized[key].slice(0, 1024);
+      }
+      if (normalized.timestamp != null) {
+        if (typeof normalized.timestamp === "number" && Number.isFinite(normalized.timestamp)) out.timestamp = normalized.timestamp;
+        else if (typeof normalized.timestamp === "string") out.timestamp = normalized.timestamp.slice(0, 128);
+      }
+      const scope = normalized.scope;
+      if (scope && typeof scope === "object") {
+        const clean = {};
+        for (const key of ["kind", "resource", "path", "target", "step"]) {
+          const value = scope[key];
+          if (typeof value === "string") clean[key] = value.slice(0, 512);
+          else if (Number.isInteger(value)) clean[key] = value;
+        }
+        if (Object.keys(clean).length) out.scope = clean;
+      }
+      return out;
+    });
+  }
+
+  function normalizeStatus(status) {
+    switch (status) {
+      case "pass": return "verified";
+      case "incomplete":
+      case "missing":
+      case "uncertain": return "unverified";
+      case "defect": return "failed";
+      default: return status;
+    }
+  }
+
+  function normalizeResponse(response, kind) {
+    const status = normalizeStatus(response?.status) || "unavailable";
+    const items = Array.isArray(response?.items)
+      ? response.items.map((item) => ({ ...item, status: normalizeStatus(item?.status) }))
+      : [];
+    return {
+      ...response,
+      status,
+      items,
+      diagnostic_id: response?.diagnostic_id,
+      kind,
+    };
+  }
+
+  function trace(task, event, details = {}) {
+    const kind = details.kind || "";
+    const trigger = details.trigger || "";
+    const reason = details.reason || "";
+    const payload = {
+      diagnostic_id: String(details.diagnosticId || task.lastDiagnosticId || "system"),
+      event,
+      kind,
+      trigger,
+      reason: String(reason).slice(0, 512),
+      detail: diagnosticText(details.detail || "", 500),
+      metadata: sessionMetadata(),
+    };
+    task.lifecycle = task.lifecycle || [];
+    task.lifecycle.push({ event, diagnostic_id: payload.diagnostic_id, kind, trigger, reason, ts: Date.now() });
+    if (task.lifecycle.length > 64) task.lifecycle.shift();
+    // The proxy trace log is available in real sessions, where the launcher
+    // configures diagnostic persistence. Keeping it off otherwise avoids
+    // extra network calls in hosts that only use hook endpoints.
+    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || !registration.base || !task.headers) return;
+    void postJson(registration.base, "/jev/diagnostic-event", payload, 1000, task.headers).catch(() => {});
+  }
+
+  function funnelCounters(task) {
+    return task.funnel ??= {
+      tool_results: 0, eligible: 0, recorded: 0, dropped_aborted: 0,
+      invalidated_stale: 0, evicted_budget: 0,
+    };
+  }
+
+  function acceptanceSnapshot(task, selected) {
+    const counters = funnelCounters(task);
+    const current = task.evidence.filter(e => e.status !== "stale").length;
+    return {
+      ...counters, current, selected,
+      dropped_non_proof: counters.tool_results - counters.dropped_aborted - counters.recorded,
+      evicted_budget: counters.evicted_budget + current - selected,
+    };
+  }
+
+  function nextDiagnosticId(task) {
+    task.diagnosticSeq = (task.diagnosticSeq || 0) + 1;
+    if (!task.diagnosticBase) {
+      const scope = `${task.headers?.["x-jev-session"] || "s"}:${task.headers?.["x-jev-agent"] || "a"}`;
+      task.diagnosticBase = createHash("sha256")
+        .update(`${scope}:${process.pid}:${Date.now()}:${randomUUID()}`)
+        .digest("hex").slice(0, 12);
+    }
+    return `diag-${task.diagnosticBase}-${task.diagnosticSeq}`;
+  }
+
+  function clearNotice(task, reason) {
+    if (task.notice) {
+      trace(task, "notice_cancelled", {
+        diagnosticId: task.noticeMeta?.diagnosticId,
+        kind: task.noticeMeta?.kind,
+        reason,
+      });
+    }
+    task.notice = null;
+    task.noticeMeta = null;
+  }
+
+  function setNotice(task, text, meta = {}) {
+    if (task.notice && (task.notice !== text ||
+        task.noticeMeta?.diagnosticId !== meta.diagnosticId ||
+        task.noticeMeta?.kind !== meta.kind ||
+        task.noticeMeta?.reason !== meta.reason)) {
+      trace(task, "notice_overwritten", {
+        diagnosticId: task.noticeMeta?.diagnosticId,
+        kind: task.noticeMeta?.kind,
+        reason: `replaced_by:${meta.kind || "notice"}`,
+      });
+    }
+    task.notice = text;
+    task.noticeMeta = meta;
+    trace(task, "notice_set", {
+      diagnosticId: meta.diagnosticId,
+      kind: meta.kind,
+      reason: meta.reason || "",
+      detail: text,
+    });
+  }
 
   function checkpoint(task) {
     if (task.cancelled || !process.env.DSH_JEV_DIAGNOSTIC_DIR) return;
@@ -4375,6 +4544,13 @@ function taskDiagnostics(registration) {
     const writers = Array.isArray(saved.pendingWriters) ? saved.pendingWriters : [];
     const task = {
       ...saved, headers, restored: true, ready: Promise.resolve(),
+      requirementSpecs: Array.isArray(saved.requirementSpecs) && saved.requirementSpecs.length
+        ? normalizeRequirements(saved.requirementSpecs) : normalizeRequirements(saved.requirements || []),
+      evidenceArchive: [],
+      continuations: Number.isSafeInteger(saved.continuations) ? Math.min(saved.continuations, 1) : 0,
+      verdictCache: new Map(),
+      limitation: typeof saved.limitation === "string" && saved.limitation ? saved.limitation : null,
+      reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
       jobs: new Map(writers.map((id) => [id, { inherited: true, mayWrite: true }])),
       detect: createProgressDetector(saved.progress, saved.sourceRevision),
       unknownWriter: saved.pendingWriter === true && writers.length === 0,
@@ -4384,42 +4560,136 @@ function taskDiagnostics(registration) {
     return task;
   }
 
-  async function ask(task, kind, context = "", items = []) {
-    if (task.cancelled || !enabled(registration.config)) return unavailable;
+  async function ask(task, kind, context = "", items = [], trigger = "") {
+    if (task.cancelled || !enabled(registration.config)) {
+      const id = nextDiagnosticId(task);
+      task.lastDiagnosticId = id;
+      trace(task, "request_cancelled", {
+        diagnosticId: id, kind, trigger,
+        reason: task.cancelled ? "task_cancelled" : "diagnostics_disabled",
+      });
+      return { ...unavailable, diagnostic_id: id };
+    }
+    const id = nextDiagnosticId(task);
+    task.lastDiagnosticId = id;
+    trace(task, "trigger", {
+      diagnosticId: id, kind, trigger: trigger || task.phase || "diagnostic",
+      reason: task.phase || "",
+    });
+    const experimental = experimentalMode(registration.config);
+    const evidence = kind === "triage" || kind === "plan_review" ? [] :
+      kind === "course_check" ? task.trace :
+      experimental ? selectAddressableEvidence(task, items, kind) : selectEvidence(task, items, kind);
+    trace(task, "request", {
+      diagnosticId: id, kind, trigger,
+      reason: `evidence=${evidence.length}`,
+    });
     const body = {
       kind, goal: task.goal, partial_goal: task.partial,
       requirements: task.requirements, plan: task.plan,
-      evidence: kind === "triage" || kind === "plan_review" ? [] :
-        kind === "course_check" ? task.trace : selectEvidence(task, items, kind),
+      evidence: experimental ? wireEvidence(evidence) : evidence,
       context: diagnosticText(context, 4000), items,
+      diagnostic_id: id,
+      metadata: sessionMetadata(),
     };
+    if (experimental) {
+      body.experimental_review = true;
+      const specs = normalizeRequirements(items.length ? items :
+        task.requirementSpecs?.length ? task.requirementSpecs : task.requirements);
+      if (specs.length) body.requirement_specs = specs;
+    }
+    const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, evidence.length) : null;
+    function reportFunnel(verdict) {
+      if (!snapshot) return;
+      const selected = new Set(evidence.map(e => e.id));
+      const cited = new Set(verdict.items.flatMap(item => item.evidence || []).filter(id => selected.has(id)));
+      trace(task, "evidence_funnel", {
+        diagnosticId: id, kind, trigger,
+        detail: JSON.stringify({ ...snapshot, cited: cited.size }),
+      });
+    }
+    if (experimental && ["acceptance", "review", "fact_check"].includes(kind)) {
+      const local = precheckDiagnostic(task, kind, body);
+      if (local) {
+        const verdict = normalizeResponse({ ...local, diagnostic_id: id }, kind);
+        reportFunnel(verdict);
+        verdict.diagnostic_id = id;
+        task.lastDiagnosticId = id;
+        trace(task, "precheck", {
+          diagnosticId: id, kind, trigger,
+          reason: verdict.cache_hit ? "cache_hit" : (verdict.reason || "local_deterministic"),
+        });
+        trace(task, "verdict", {
+          diagnosticId: id, kind, trigger, reason: verdict.status,
+          detail: verdict.summary || "",
+        });
+        return verdict;
+      }
+    }
     const response = await postJson(registration.base, "/jev/diagnose", body, MODEL_TIMEOUT_MS, task.headers);
-    return response?.status ? response : unavailable;
+    const raw = response?.status ? response : { ...unavailable, diagnostic_id: id };
+    const verdict = normalizeResponse(raw, kind);
+    reportFunnel(verdict);
+    if (!verdict.diagnostic_id) verdict.diagnostic_id = id;
+    task.lastDiagnosticId = verdict.diagnostic_id;
+    if (experimental && ["acceptance", "review", "fact_check"].includes(kind) &&
+        verdict.status !== "unavailable") {
+      rememberVerdict(task, kind, body, verdict);
+    }
+    trace(task, "verdict", {
+      diagnosticId: verdict.diagnostic_id, kind, trigger, reason: verdict.status,
+      detail: verdict.summary || "",
+    });
+    return verdict;
   }
 
   async function reviewPlan(task, plan) {
+    const experimental = experimentalMode(registration.config);
+    if (experimental && planSignature(task.reviewedPlanRaw || "") === planSignature(plan) && task.planStatus) return;
     task.plan = plan;
     task.phase = "plan_review";
     checkpoint(task);
-    const verdict = await ask(task, "plan_review");
+    const verdict = await ask(task, "plan_review", "", [], "plan");
     if (task.plan !== plan || task.cancelled) return;
+    // A newer worker plan observed while this review was in flight makes the
+    // verdict stale; the chained review for the newest plan owns the notice.
+    if (task.workerPlan && planSignature(task.workerPlan) !== planSignature(plan)) return;
     task.phase = "monitor";
     task.planStatus = verdict.status;
+    task.reviewedPlanRaw = plan;
+    task.reviewedPlanSignature = planSignature(plan);
     checkpoint(task);
-    if (verdict.status === "incomplete" && !task.partial) {
-      task.notice = "Plan review: " + diagnosticText(verdict.summary, 1000);
+    if (["unverified", "failed"].includes(verdict.status) && !task.partial && !task.cancelled) {
+      setNotice(task, "Plan review: " + diagnosticText(verdict.summary, 1000), {
+        diagnosticId: verdict.diagnostic_id, kind: "plan_review", reason: verdict.status,
+      });
     }
   }
 
   async function prepare(task) {
-    const triage = await ask(task, "triage");
+    const experimental = experimentalMode(registration.config);
+    const triage = await ask(task, "triage", "", [], task.phase === "unavailable" ? "resume" : "goal");
     task.classification = triage.classification || triage.status;
-    if (task.cancelled || triage.status !== "ready" || !Array.isArray(triage.requirements) || !triage.plan) {
+    if (task.cancelled || triage.status !== "ready" || !Array.isArray(triage.requirements) ||
+        (!experimental && !triage.plan)) {
       task.phase = triage.status;
       checkpoint(task);
       return;
     }
     task.requirements = triage.requirements;
+    if (experimental) {
+      // Experimental review treats extraction as the obligation source and
+      // never sends the extractor's synthesized plan for plan review. A real
+      // worker plan (exit_plan_mode/todo_write) is reviewed when it appears.
+      task.requirementSpecs = normalizeRequirements(triage.requirement_specs || triage.requirements);
+      task.extractedPlan = triage.plan || "";
+      task.plan = triage.plan || "";
+      task.phase = "monitor";
+      task.planStatus = null;
+      checkpoint(task);
+      if (task.workerPlan) await reviewPlan(task, task.workerPlan);
+      return;
+    }
     await reviewPlan(task, task.workerPlan || triage.plan);
   }
 
@@ -4460,7 +4730,10 @@ function taskDiagnostics(registration) {
       // the old request. A new turn starts a fresh task.
       text = previous.goal + "\nUser update:\n" + text;
     }
-    if (previous) previous.cancelled = true;
+    if (previous) {
+      if (previous.notice) clearNotice(previous, "goal_changed");
+      previous.cancelled = true;
+    }
     if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
     const redactedGoal = redactDiagnostic(text);
     const goal = clipUtf8(redactedGoal.text, 8000);
@@ -4468,13 +4741,17 @@ function taskDiagnostics(registration) {
     const task = {
       headers, goal, turn, partial: Buffer.byteLength(redactedGoal.text) > 8000 || redactedGoal.redacted ||
         (step > 1 && !!previous?.partial),
-      requirements: [], plan: "", evidence: [], revision: 0, seq: 0,
+      requirements: [], requirementSpecs: [], plan: "", workerPlan: previous?.workerPlan,
+      evidence: [], evidenceArchive: [], revision: 0, seq: 0,
       // A new goal does not stop older background writes. A completion
       // releases the writer but its output belongs to the previous goal.
       unknownWriter: previous?.unknownWriter,
       jobs: new Map([...(previous?.jobs || [])].filter(([, job]) => job.mayWrite)
         .map(([id, job]) => [id, { ...job, inherited: true }])),
       trace: [], sourceRevision: 0, detect: createProgressDetector(), phase: "triage",
+      diagnosticSeq: 0, lastDiagnosticId: null, noticeMeta: null,
+      continuations: 0, verdictCache: new Map(), limitation: null,
+      reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
     };
     tasks.set(key(agent), task);
     checkpoint(task);
@@ -4487,12 +4764,14 @@ function taskDiagnostics(registration) {
     task.checking = true;
     task.ready.then(async () => {
       if (revision !== task.sourceRevision || task.finished || task.cancelled) return;
-      const answer = await ask(task, "course_check", signal);
+      const answer = await ask(task, "course_check", signal, [], "progress_signal");
       if (revision !== task.sourceRevision || task.finished || task.cancelled) return;
       task.course = answer.status;
       checkpoint(task);
       if (answer.status === "advise") {
-        task.notice = `Course check (${signal}). ${diagnosticText(answer.summary, 1000)}`;
+        setNotice(task, `Course check (${signal}). ${diagnosticText(answer.summary, 1000)}`, {
+          diagnosticId: answer.diagnostic_id, kind: "course_check", reason: signal,
+        });
       }
     }).finally(() => { task.checking = false; });
   }
@@ -4500,6 +4779,15 @@ function taskDiagnostics(registration) {
   function observe(exec, result) {
     const task = tasks.get(key(exec.agent));
     if (!task || task.cancelled || exec.name.startsWith("jev_")) return;
+    const counters = funnelCounters(task);
+    counters.tool_results++;
+    // A call skipped before dispatch never ran; it is not a failure,
+    // observation or mutation even if a host synthesizes a result for it.
+    if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") {
+      counters.dropped_aborted++;
+      return;
+    }
+    const experimental = experimentalMode(registration.config);
     const name = String(exec.name).toLowerCase();
     const args = argsOf(exec);
     const start = starts.get(exec);
@@ -4525,9 +4813,27 @@ function taskDiagnostics(registration) {
       const plan = diagnosticText(args.plan || JSON.stringify(args.todos), 8000);
       if (plan && !result?.isError && task.workerPlan !== plan) {
         task.workerPlan = plan;
-        // A todo status flip is not a new plan. Only an explicit plan exit
-        // starts another review; prepare() uses the latest worker plan.
-        if (name === "exit_plan_mode" && task.requirements.length && task.plan !== plan) {
+        if (experimental) {
+          // Review a real worker plan when it materially changes, including
+          // significant todo_write edits after a plan remark. Status-only
+          // todo flips and repeated ticks never call the judge.
+          if (task.requirements.length) {
+            const reviewed = task.reviewedPlanRaw || "";
+            const baseline = reviewed || task.extractedPlan || "";
+            const significant = reviewed
+              ? planChangedSignificantly(reviewed, plan)
+              : planChangedSignificantly(baseline, plan) || planSignature(baseline) !== planSignature(plan);
+            if (significant && planSignature(reviewed) !== planSignature(plan)) {
+              task.ready = task.ready.then(() => {
+                if (task.cancelled || !task.requirements.length || task.workerPlan !== plan ||
+                    planSignature(task.reviewedPlanRaw || "") === planSignature(plan)) return;
+                return reviewPlan(task, plan);
+              });
+            }
+          }
+        } else if (name === "exit_plan_mode" && task.requirements.length && task.plan !== plan) {
+          // A todo status flip is not a new plan. Only an explicit plan exit
+          // starts another review; prepare() uses the latest worker plan.
           task.ready = task.ready.then(() => {
             if (task.requirements.length && task.plan !== plan && task.workerPlan === plan) {
               return reviewPlan(task, plan);
@@ -4538,19 +4844,53 @@ function taskDiagnostics(registration) {
       return;
     }
     const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
-    const write = workspaceWrite(name, body);
-    if (isShell(body.tool) && failureInvalidates(body.command, failed)) {
-      task.evidence = [];
-      task.outcome = null;
-      task.finished = false;
-    }
-    // Only a concrete workspace write invalidates evidence. Builds,
-    // staging, commits and verifier pipelines leave the source intact.
-    if (write) {
-      task.revision++;
-      task.evidence = [];
-      task.outcome = null;
-      task.finished = false;
+    let write = workspaceWrite(name, body);
+    const changedPath = (() => {
+      try {
+        const operands = fsOperands(exec);
+        return operands[0] || args.file_path || args.path || args.filePath || "";
+      } catch {
+        return "";
+      }
+    })();
+    if (experimental) {
+      const mutationEvent = {
+        tool: isShell(body.tool) ? "bash" : name,
+        name,
+        command: isShell(body.tool) ? body.command : "",
+        path: changedPath,
+        paths: fsOperands(exec),
+      };
+      const invalidatingFailure = dispatched && isShell(body.tool) && failureInvalidates(body.command, failed);
+      if (write || invalidatingFailure) {
+        // Targeted invalidation: read-only Python and shell reads never clear
+        // a remote API/catalog confirmation; docs edits leave code checks;
+        // code edits stale related checks and source observations.
+        const impact = applyAddressableMutation(task, mutationEvent);
+        counters.invalidated_stale += impact.invalidated.length;
+        if (impact.kind === "read_only") write = false;
+        if (invalidatingFailure || write) {
+          task.outcome = null;
+          task.finished = false;
+        }
+        if (write) task.revision++;
+      }
+    } else {
+      if (dispatched && isShell(body.tool) && failureInvalidates(body.command, failed)) {
+        counters.invalidated_stale += task.evidence.length;
+        task.evidence = [];
+        task.outcome = null;
+        task.finished = false;
+      }
+      // Only a concrete workspace write invalidates evidence. Builds,
+      // staging, commits and verifier pipelines leave the source intact.
+      if (write) {
+        task.revision++;
+        counters.invalidated_stale += task.evidence.length;
+        task.evidence = [];
+        task.outcome = null;
+        task.finished = false;
+      }
     }
     if (late || origin?.inherited) {
       if (origin?.inherited) {
@@ -4567,7 +4907,7 @@ function taskDiagnostics(registration) {
     if (changed) {
       task.sourceRevision++;
       task.trace = [];
-      task.notice = null;
+      clearNotice(task, "source_changed");
       task.course = null;
     }
     const signal = task.detect({ name, arguments: args, result, failed, revision: task.sourceRevision });
@@ -4621,13 +4961,24 @@ function taskDiagnostics(registration) {
     }
     if (!observation && signal) observation = signal;
     if (observation) {
+      if (dispatched) counters.eligible++;
       if (proof && (task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite))) proof = false;
-      const entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool, text: observation, ok: proof };
+      let entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool, text: observation, ok: proof };
+      if (experimental) {
+        entry = normalizeEvidence({
+          ...entry,
+          command: isShell(body.tool) ? body.command : undefined,
+          path: changedPath || undefined,
+          status: proof ? "verified" : failed ? "failed" : "unverified",
+          reason: proof ? "observed_success" : failed ? "observation_failed" : "observation",
+        });
+      }
       task.trace.push(entry);
       if (task.trace.length > 12) task.trace.shift();
       if (proof || (dispatched && failed && (body.mutation === "unchanged" || containsVerifier(body.command)))) {
         task.outcome = null;
         task.finished = false;
+        counters.recorded++;
         recordEvidence(task, entry, (verifier || containsVerifier(body.command)) ? body.command : "");
       }
     }
@@ -4640,9 +4991,13 @@ function taskDiagnostics(registration) {
     if (!task || task.finished || task.restored) return;
     await task.ready;
     if (task.cancelled || !task.requirements.length) return;
-    if (task.resumed && task.evidence.length === 0) {
+    const experimental = experimentalMode(registration.config);
+    const activeEvidence = (task.evidence || []).filter(entry => entry?.status !== "stale");
+    if (task.resumed && activeEvidence.length === 0) {
       task.phase = "monitor";
-      task.notice = "Resume needs a fresh observation or check before acceptance.";
+      setNotice(task, "Resume needs a fresh observation or check before acceptance.", {
+        diagnosticId: task.lastDiagnosticId, kind: "resume", reason: "resume_without_evidence",
+      });
       checkpoint(task);
       return;
     }
@@ -4650,12 +5005,80 @@ function taskDiagnostics(registration) {
     task.phase = "acceptance";
     const revision = task.revision;
     const evidence = task.evidence;
-    const response = await ask(task, "acceptance", task.claim);
-    if (revision === task.revision && task.evidence === evidence && !task.cancelled) {
+    const response = await ask(task, "acceptance", task.claim, [], "turn_stopping");
+    if (revision !== task.revision || task.evidence !== evidence || task.cancelled) return;
+    if (!experimental) {
       task.phase = "settled";
       task.outcome = response;
       checkpoint(task);
+      return;
     }
+    if (response.status === "unavailable") {
+      // A timeout or unavailable judge never blocks completion. Record the
+      // limitation explicitly and finish without another step.
+      task.phase = "settled";
+      task.outcome = response;
+      task.limitation = diagnosticText(`review_unavailable: ${response.summary || "diagnostic unavailable"}`, 512);
+      trace(task, "completion_unavailable", {
+        diagnosticId: response.diagnostic_id, kind: "acceptance",
+        reason: "unavailable", detail: task.limitation,
+      });
+      checkpoint(task);
+      return;
+    }
+    const fixable = ["failed", "unverified"].includes(response.status);
+    if (fixable && (task.continuations || 0) < 1 && !task.partial && typeof agent.steer === "function") {
+      const items = (response.items || [])
+        .filter(item => ["failed", "unverified"].includes(item.status)).slice(0, 6);
+      const issueText = [response.summary, ...items.map(formatItem)].filter(Boolean).join("\n");
+      const message = clipUtf8(
+        `Review attempt 1 of 1. Address these unresolved completion items, run the missing local verification, or report the concrete limitation honestly.\n${issueText}`,
+        2000,
+      );
+      try {
+        setNotice(task, message, {
+          diagnosticId: response.diagnostic_id, kind: "acceptance", reason: "bounded_continuation",
+        });
+        const notice = task.notice;
+        task.notice = null;
+        task.noticeMeta = null;
+        agent.steer(userNotice(notice));
+        task.continuations = (task.continuations || 0) + 1;
+        task.finished = false;
+        task.phase = "monitor";
+        task.outcome = response;
+        task.lastNoticeDelivered = { diagnosticId: response.diagnostic_id, kind: "acceptance" };
+        trace(task, "notice_delivered", {
+          diagnosticId: response.diagnostic_id, kind: "acceptance", reason: "continuation_steer",
+        });
+        trace(task, "continuation_requested", {
+          diagnosticId: response.diagnostic_id, kind: "acceptance",
+          reason: response.status, detail: issueText.slice(0, 1024),
+        });
+        checkpoint(task);
+        return;
+      } catch {
+        // A host without a working steer falls through to an honest stop.
+      }
+    }
+    if (fixable) {
+      task.limitation = diagnosticText(
+        `unresolved_after_${task.continuations || 0}_continuations: ${response.summary || response.status}`,
+        512,
+      );
+      trace(task, "completion_limited", {
+        diagnosticId: response.diagnostic_id, kind: "acceptance",
+        reason: task.partial ? "partial_goal" : (task.continuations || 0) >= 1
+          ? "continuation_exhausted" : "steer_unavailable",
+        detail: task.limitation,
+      });
+    } else {
+      task.limitation = null;
+    }
+    task.phase = "settled";
+    task.outcome = response;
+    task.finished = true;
+    checkpoint(task);
   }
 
   const descriptions = {
@@ -4679,7 +5102,7 @@ function taskDiagnostics(registration) {
       const items = kind === "acceptance" ? [] : (args?.items || []).map((item) => diagnosticText(item, 1600));
       const revision = task.revision;
       const evidence = task.evidence;
-      const response = await ask(task, kind, kind === "acceptance" ? task.claim : args?.context, items);
+      const response = await ask(task, kind, kind === "acceptance" ? task.claim : args?.context, items, "tool_call");
       if (task.cancelled || task.revision !== revision || task.evidence !== evidence) {
         return { verdict: "unavailable", summary: "Workspace or goal changed.", findings: [] };
       }
@@ -4692,23 +5115,56 @@ function taskDiagnostics(registration) {
     }, ["verdict", "summary", "findings"]));
 
   function acceptanceCounts(result) {
-    if (result?.status !== "incomplete") return "";
-    const count = status => (result.items || []).filter(item => item.status === status).length;
-    const defects = count("defect");
-    return `defect=${defects}  missing=${count("missing")}  uncertain=${count("uncertain")}` +
-      (defects ? "" : "  Incomplete evidence or coverage does not establish a defect.");
+    if (!result || !["unverified", "failed"].includes(result.status)) return "";
+    const items = result.items || [];
+    const count = (...statuses) => items.filter(item => statuses.includes(item.status)).length;
+    const failed = count("failed", "defect");
+    const unverified = count("unverified", "missing", "uncertain");
+    const notApplicable = count("not_applicable");
+    const stale = count("stale");
+    const parts = [`failed=${failed}`, `unverified=${unverified}`, `not_applicable=${notApplicable}`];
+    if (stale) parts.push(`stale=${stale}`);
+    return parts.join("  ") +
+      (failed ? "" : "  Incomplete evidence or coverage does not establish a defect.");
   }
 
   function formatItem({ item, status, feedback, evidence }) {
     return [status, item, evidence?.length && `[${evidence.join(", ")}]`, feedback].filter(Boolean).join(" ");
   }
-  function clear(agent) {
+  function clear(agent, reason = "task_cleared") {
     const task = tasks.get(key(agent));
-    if (task) task.cancelled = true;
+    if (task) {
+      if (task.notice) clearNotice(task, reason);
+      if (task.lastNoticeDelivered) {
+        trace(task, "next_step", {
+          diagnosticId: task.lastNoticeDelivered.diagnosticId,
+          kind: task.lastNoticeDelivered.kind,
+          reason: `abandoned:${reason}`,
+        });
+        task.lastNoticeDelivered = null;
+      }
+      trace(task, "task_cleared", { kind: "task", reason });
+      task.cancelled = true;
+    }
     tasks.delete(key(agent));
   }
+  function compaction(session) {
+    const task = tasks.get(session) || tasks.get(key(session));
+    if (!task || task.cancelled || !experimentalMode(registration.config) || !task.requirements.length) return;
+    const obligations = compactObligations(
+      task.requirementSpecs?.length ? task.requirementSpecs : task.requirements,
+      task.outcome,
+    );
+    if (!obligations.summary) return;
+    trace(task, "compaction_restore", {
+      diagnosticId: task.lastDiagnosticId, kind: "compaction",
+      reason: `constraints=${obligations.constraints.length} open=${obligations.open.length}`,
+      detail: obligations.summary,
+    });
+  }
   return {
-    enabled, tools, begin, observe, finish, clear,
+    enabled, tools, begin, observe, finish, clear, compaction,
+    experimental: () => experimentalMode(registration.config),
     dispatch(exec) {
       const task = tasks.get(key(exec.agent));
       if (task) starts.set(exec, { task, revision: task.revision });
@@ -4774,7 +5230,7 @@ function taskDiagnostics(registration) {
       const persistent = !!process.env.DSH_JEV_DIAGNOSTIC_DIR;
       unreadable.delete(scope);
       if (command === "off" || command === "reset") {
-        clear(agent);
+        clear(agent, command === "off" ? "command_off" : "command_reset");
         skipRestore.add(scope);
       }
       if (command === "off") {
@@ -4803,10 +5259,35 @@ function taskDiagnostics(registration) {
             !task.cancelled && isContinuation(userText)) {
           resume(task, turn);
         }
-        if (step?.kind !== "enter" || !task.notice || task.cancelled || task.finished) return step;
-        const note = userNotice(task.notice);
-        task.notice = null;
-        return { ...step, messages: [...step.messages, note] };
+        if (step?.kind === "enter" && task.lastNoticeDelivered) {
+          trace(task, "next_step", {
+            diagnosticId: task.lastNoticeDelivered.diagnosticId,
+            kind: task.lastNoticeDelivered.kind,
+            reason: "after_notice",
+            detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
+          });
+          task.lastNoticeDelivered = null;
+        }
+        if (step?.kind !== "enter" || task.cancelled) return step;
+        const extra = [];
+        if (task.notice && !task.finished) {
+          const note = userNotice(task.notice);
+          const meta = task.noticeMeta || {};
+          const delivered = {
+            diagnosticId: meta.diagnosticId || task.lastDiagnosticId,
+            kind: meta.kind || "notice",
+          };
+          trace(task, "notice_delivered", {
+            diagnosticId: delivered.diagnosticId, kind: delivered.kind,
+            reason: "pre_step", detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
+          });
+          task.lastNoticeDelivered = delivered;
+          task.notice = null;
+          task.noticeMeta = null;
+          extra.push(note);
+        }
+        if (extra.length === 0) return step;
+        return { ...step, messages: [...step.messages, ...extra] };
       });
     },
     status(agent) {
@@ -4818,12 +5299,14 @@ function taskDiagnostics(registration) {
       const outcome = task.outcome?.status || (task.phase === "unavailable" ? "unavailable" : "pending");
       return [
         `automatic=${task.phase}  triage=${task.classification || "pending"}  requirements=${task.requirements.length}`,
-        `plan=${task.planStatus || "pending"}  course=${task.course || "idle"}  evidence=${task.evidence.length}`,
-        `acceptance=${outcome}`,
+        `plan=${task.planStatus || "pending"}  course=${task.course || "idle"}  evidence=${(task.evidence || []).filter(entry => entry?.status !== "stale").length}`,
+        `acceptance=${outcome}  diagnostic=${task.lastDiagnosticId || "-"}`,
         acceptanceCounts(task.outcome),
         task.saveFailed && "checkpoint unavailable",
         (task.unknownWriter || Array.from(task.jobs.values()).some((job) => job.mayWrite)) &&
           "Unresolved background writer. Current observations cannot certify completion.",
+        task.limitation && `limitation=${task.limitation}`,
+        task.continuations > 0 && `continuations=${task.continuations}/1`,
         task.historicalCount && `historical evidence=${task.historicalCount} (requires recheck)`,
         task.historicalOutcome && `historical acceptance=${task.historicalOutcome.status}`,
         acceptanceCounts(task.historicalOutcome),

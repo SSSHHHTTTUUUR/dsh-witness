@@ -13,13 +13,48 @@ struct Evidence {
     id: String,
     tool: String,
     text: String,
+    #[serde(default)]
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requirement_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub(crate) struct RequirementSpec {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    condition: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     kind: String,
+    #[serde(default)]
+    diagnostic_id: String,
     goal: String,
     #[serde(default)]
     partial_goal: bool,
@@ -33,11 +68,17 @@ pub(crate) struct Input {
     items: Vec<String>,
     #[serde(default)]
     evidence: Vec<Evidence>,
+    #[serde(default)]
+    metadata: Value,
+    #[serde(default)]
+    experimental_review: bool,
+    #[serde(default)]
+    requirement_specs: Vec<RequirementSpec>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Task {
+pub(crate) struct Task {
     requirements: Vec<String>,
     plan: String,
 }
@@ -76,7 +117,7 @@ fn valid_list(items: &[String]) -> bool {
             .all(|s| !s.trim().is_empty() && s.len() <= 1600 && seen.insert(s.trim()))
 }
 
-fn extraction(text: &str) -> Result<Task, String> {
+pub(crate) fn extraction(text: &str) -> Result<Task, String> {
     let mut task: Task = serde_json::from_str(text).map_err(|_| "invalid task extraction")?;
     task.plan = scrub(&task.plan);
     task.requirements.iter_mut().for_each(|s| *s = scrub(s));
@@ -95,6 +136,14 @@ impl Input {
         &self.kind
     }
 
+    pub(crate) fn diagnostic_id(&self) -> &str {
+        &self.diagnostic_id
+    }
+
+    pub(crate) fn metadata(&self) -> &Value {
+        &self.metadata
+    }
+
     pub(crate) fn observations(&self) -> usize {
         self.evidence.len()
     }
@@ -104,6 +153,11 @@ impl Input {
             serde_json::from_value(value).map_err(|_| "invalid diagnostic schema")?;
         if input.goal.trim().is_empty()
             || input.goal.len() > 8000
+            || input.diagnostic_id.len() > 128
+            || !input
+                .diagnostic_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             || input.plan.len() > 8000
             || input.context.len() > 4000
             || !valid_list(&input.requirements)
@@ -112,6 +166,11 @@ impl Input {
             || (input.evidence.len() > 12
                 && !matches!(input.kind.as_str(), "acceptance" | "review" | "fact_check"))
             || input.evidence.iter().map(|e| e.text.len()).sum::<usize>() > 24_000
+            || (!input.metadata.is_null()
+                && (!input.metadata.is_object()
+                    || serde_json::to_string(&input.metadata)
+                        .map(|text| text.len() > 8192)
+                        .unwrap_or(true)))
         {
             return Err("empty, duplicate, or oversized diagnostic field".into());
         }
@@ -127,10 +186,64 @@ impl Input {
                 || e.tool.starts_with("jev_")
                 || scrub(&e.id) != e.id
                 || scrub(&e.tool) != e.tool
+                || e.requirement_id
+                    .as_deref()
+                    .is_some_and(|v| v.trim().is_empty() || v.len() > 128)
+                || e.source.as_deref().is_some_and(|v| v.len() > 512)
+                || e.revision.as_deref().is_some_and(|v| v.len() > 256)
+                || e.fingerprint.as_deref().is_some_and(|v| v.len() > 256)
+                || e.artifact.as_deref().is_some_and(|v| v.len() > 1024)
+                || e.reason.as_deref().is_some_and(|v| v.len() > 1024)
+                || e.scope.as_ref().is_some_and(|v| {
+                    !v.is_object()
+                        || serde_json::to_string(v)
+                            .map(|s| s.len() > 2048)
+                            .unwrap_or(true)
+                })
+                || e.timestamp.as_ref().is_some_and(|v| {
+                    !(v.is_string() || v.is_number())
+                        || serde_json::to_string(v)
+                            .map(|s| s.len() > 128)
+                            .unwrap_or(true)
+                })
+                || e.status.as_deref().is_some_and(|v| {
+                    !matches!(
+                        v,
+                        "verified"
+                            | "failed"
+                            | "unverified"
+                            | "not_applicable"
+                            | "unavailable"
+                            | "stale"
+                    )
+                })
             {
                 return Err("invalid or duplicate observation".into());
             }
             e.text = scrub(&e.text);
+            if matches!(e.status.as_deref(), Some("verified")) {
+                e.ok = true;
+            }
+            if matches!(
+                e.status.as_deref(),
+                Some("stale" | "failed" | "unverified" | "not_applicable" | "unavailable")
+            ) {
+                e.ok = false;
+            }
+            for field in [
+                &mut e.source,
+                &mut e.reason,
+                &mut e.artifact,
+                &mut e.revision,
+                &mut e.fingerprint,
+            ] {
+                if let Some(value) = field.as_mut() {
+                    *value = scrub(value);
+                }
+            }
+            if let Some(Value::String(value)) = e.timestamp.as_mut() {
+                *value = scrub(value);
+            }
         }
         let goal = scrub(&input.goal);
         input.partial_goal |= goal != input.goal;
@@ -139,6 +252,47 @@ impl Input {
         input.context = scrub(&input.context);
         for s in input.requirements.iter_mut().chain(&mut input.items) {
             *s = scrub(s);
+        }
+        if input.requirement_specs.len() > 24 {
+            return Err("too many structured requirements".into());
+        }
+        let mut spec_ids = HashSet::new();
+        for (index, spec) in input.requirement_specs.iter_mut().enumerate() {
+            spec.id = scrub(spec.id.trim());
+            if spec.id.is_empty() {
+                spec.id = format!("r{}", index + 1);
+            }
+            if spec.id.len() > 128 || !spec_ids.insert(spec.id.clone()) {
+                return Err("invalid structured requirement id".into());
+            }
+            if spec.kind.is_empty() {
+                spec.kind = "required".into();
+            }
+            if !matches!(
+                spec.kind.as_str(),
+                "required"
+                    | "alternative"
+                    | "sequence"
+                    | "conditional"
+                    | "prohibition"
+                    | "verifiable_outcome"
+            ) {
+                return Err("unknown structured requirement kind".into());
+            }
+            spec.text = scrub(spec.text.trim());
+            if spec.text.is_empty() || spec.text.len() > 1600 {
+                return Err("invalid structured requirement text".into());
+            }
+            spec.condition = scrub(spec.condition.trim());
+            if spec.condition.len() > 1600 || spec.members.len() > 24 {
+                return Err("structured requirement is too large".into());
+            }
+            for member in &mut spec.members {
+                *member = scrub(member.trim());
+                if member.is_empty() || member.len() > 1600 {
+                    return Err("invalid structured requirement member".into());
+                }
+            }
         }
         if !valid_list(&input.requirements) || !valid_list(&input.items) {
             return Err("diagnostic targets ambiguous after redaction".into());
@@ -192,7 +346,7 @@ impl Input {
             }));
         }
         let (rubric, mut criteria) = match self.kind.as_str() {
-            "plan_review" => ("Does this obligation follow from the goal and have a concrete, feasible plan step and effective verification? Do not require execution yet.",json!({"pass":"Fully addressed.","missing":"Missing step or verification.","defect":"Contradiction or invented requirement.","uncertain":"Cannot tell."})),
+            "plan_review" => ("Does this obligation follow from the goal and have a concrete, feasible plan step and effective verification? Do not require execution yet.",json!({"pass":"Fully addressed.","missing":"Missing step or verification.","defect":"Contradiction or invented requirement.","uncertain":"Cannot tell.","not_applicable":"Condition did not occur; obligation does not apply."})),
             "context" => ("Does this archived result still apply to this goal and revision?",json!({"relevant":"Applicable.","irrelevant":"Stale or unrelated.","uncertain":"Cannot tell."})),
             "search_relevance" => ("Is this candidate directly relevant to the specific question in the goal?",json!({"relevant":"Directly relevant.","irrelevant":"Unrelated.","uncertain":"Cannot tell."})),
             _ => {
@@ -201,12 +355,32 @@ impl Input {
                     "fact_check" => "Does observed source material directly support the entire factual claim?",
                     _ => "Is this entire obligation established on the current revision by observed evidence?",
                 };
-                (rubric,json!({"missing":"No sufficient observation.","defect":"Observed contradiction or failed verification.","uncertain":"Conflicting or ambiguous observations."}))
+                let mut criteria = json!({"missing":"No sufficient observation.","defect":"Observed contradiction or failed verification.","uncertain":"Conflicting or ambiguous observations."});
+                if matches!(self.kind.as_str(), "acceptance" | "review") {
+                    criteria["not_applicable"] = json!("Condition did not occur; obligation does not apply.");
+                }
+                (rubric, criteria)
             }
         };
         if matches!(self.kind.as_str(), "acceptance" | "review" | "fact_check") {
+            if self
+                .evidence
+                .iter()
+                .any(|e| e.status.as_deref() == Some("stale"))
+            {
+                criteria["stale"] = json!(
+                    "Only invalidated/stale evidence is available; a fresh check is required."
+                );
+            }
             for (i, e) in self.evidence.iter().enumerate() {
-                if e.ok && e.text.trim() != "[redacted]" {
+                let evidence_status = e.status.as_deref();
+                if e.ok
+                    && !matches!(
+                        evidence_status,
+                        Some("stale" | "not_applicable" | "unavailable" | "failed" | "unverified")
+                    )
+                    && e.text.trim() != "[redacted]"
+                {
                     criteria[format!("e{i}")] =
                         json!(format!("evidence[{i}] directly demonstrates this item."));
                 }
@@ -219,9 +393,36 @@ impl Input {
             } else {
                 ""
             };
+            let mut item_criteria = criteria.clone();
+            let mut item_rubric = rubric.to_string();
+            if let Some(spec) = self.requirement_specs.get(i) {
+                item_rubric = match spec.kind.as_str() {
+                    "alternative" => "Is at least one listed alternative established by current evidence? Do not report missing when one alternative is proven.".into(),
+                    "sequence" => "Are the ordered milestones complete in the required order? A later completed milestone while an earlier step is pending, failed or out of order is a defect.".into(),
+                    "conditional" => "If the condition did not occur choose not_applicable; if it occurred, establish the obligation with current evidence.".into(),
+                    "prohibition" => "Did an observed action violate this prohibition? Choose defect for a violation; pass only when observations establish compliance.".into(),
+                    "verifiable_outcome" => "Is a concrete verifiable outcome (artifact, value, file, rendered state or passing check) observed on the current revision? A command or assertion alone is not proof.".into(),
+                    _ => item_rubric,
+                };
+                if spec.kind == "conditional"
+                    || matches!(self.kind.as_str(), "acceptance" | "review")
+                {
+                    item_criteria["not_applicable"] =
+                        json!("Condition did not occur; obligation does not apply.");
+                }
+                if spec.kind == "alternative" && spec.members.len() > 1 {
+                    item_rubric.push_str(&format!(" Alternatives: {}.", spec.members.join(" | ")));
+                }
+                if spec.kind == "sequence" && spec.members.len() > 1 {
+                    item_rubric.push_str(&format!(
+                        " Ordered milestones: {}.",
+                        spec.members.join(" -> ")
+                    ));
+                }
+            }
             questions[format!("item_{i}")] = choice(
-                &format!("Evaluate targets[{i}] only. {rubric}{proof_rule}"),
-                criteria.clone(),
+                &format!("Evaluate targets[{i}] only. {item_rubric}{proof_rule}"),
+                item_criteria,
             );
         }
         questions
@@ -264,6 +465,10 @@ impl Input {
             summary = "Obligations do not demonstrably cover the full request.".into();
         }
         let mut items = Vec::new();
+        let evidence_kind = matches!(
+            self.kind.as_str(),
+            "acceptance" | "plan_review" | "review" | "fact_check"
+        );
         for (i, target) in self.targets().iter().enumerate() {
             let (label, feedback) = answer(&format!("item_{i}"))?;
             // Only successful observations have a corresponding choice. Never
@@ -273,20 +478,68 @@ impl Input {
                 .and_then(|n| n.parse::<usize>().ok())
                 .and_then(|n| self.evidence.get(n))
                 .map(|e| &e.id);
-            let status = if evidence.is_some() { "pass" } else { label };
-            if !matches!(status, "pass" | "relevant" | "irrelevant") && summary.is_empty() {
+            let raw_status = if evidence.is_some() { "pass" } else { label };
+            let status = if evidence_kind {
+                match raw_status {
+                    "pass" => "verified",
+                    "defect" => "failed",
+                    "missing" | "uncertain" => "unverified",
+                    "not_applicable" => "not_applicable",
+                    other => other,
+                }
+            } else {
+                raw_status
+            };
+            if !matches!(
+                status,
+                "verified" | "relevant" | "irrelevant" | "not_applicable"
+            ) && summary.is_empty()
+            {
                 summary = format!(
                     "Item {} {status}. {} {feedback}",
                     i + 1,
                     target.chars().take(240).collect::<String>()
                 );
             }
-            items.push(json!({"item":target,"status":status,"evidence":evidence.into_iter().collect::<Vec<_>>(),"feedback":feedback}));
+            let mut item = json!({"item":target,"status":status,"evidence":evidence.into_iter().collect::<Vec<_>>(),"feedback":feedback});
+            if let Some(spec) = self.requirement_specs.get(i) {
+                item["requirement_id"] = json!(spec.id);
+                item["kind"] = json!(spec.kind);
+            }
+            items.push(item);
         }
-        let status = if summary.is_empty() {
-            "pass"
+        let status = if evidence_kind {
+            let has = |wanted: &str| {
+                items
+                    .iter()
+                    .any(|item| item["status"].as_str() == Some(wanted))
+            };
+            let all = |wanted: &str| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item["status"].as_str() == Some(wanted))
+            };
+            if has("failed") {
+                "failed"
+            } else if has("stale") {
+                "stale"
+            } else if all("not_applicable") {
+                "not_applicable"
+            } else if summary.is_empty()
+                && !items.is_empty()
+                && items.iter().all(|item| {
+                    matches!(item["status"].as_str(), Some("verified" | "not_applicable"))
+                })
+            {
+                "verified"
+            } else {
+                "unverified"
+            }
+        } else if summary.is_empty() {
+            "verified"
         } else {
-            "incomplete"
+            "unverified"
         };
         Ok(json!({"status":status,"summary":summary,"items":items}))
     }
@@ -302,6 +555,25 @@ pub(crate) async fn judge(
     input: Input,
 ) -> Result<Value, String> {
     if input.kind == "triage" {
+        if input.experimental_review {
+            // Experimental review treats extraction as the obligation source
+            // and does not use triage classification at all. Skip the
+            // Decisions call entirely so it cannot delay or discard extraction.
+            let task = tokio::time::timeout(
+                settings.judge_timeout,
+                workflow::extract_task(egress, settings, &input.goal, extraction),
+            )
+            .await
+            .map_err(|_| "timeout")??;
+            return Ok(json!({
+                "status":"ready",
+                "classification":"unclassified",
+                "summary":"unclassified",
+                "requirements":task.requirements,
+                "plan":task.plan,
+                "items":[]
+            }));
+        }
         let payload = workflow::triage_payload(&settings.model, &input.goal, "", "");
         let questions = payload["questions"].clone();
         let (response, task) = tokio::time::timeout(settings.judge_timeout, async {
@@ -356,7 +628,7 @@ mod tests {
     fn only_observed_successes_can_support_a_requirement() {
         let mut answers = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"e0"},"item_1":{"choice":"defect"}});
         let result = evaluate(acceptance(), answers.clone()).unwrap();
-        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["status"], "failed");
         assert_eq!(result["items"][0]["evidence"], json!(["tool-a"]));
         assert_eq!(result["items"][1]["evidence"], json!([]));
         for invalid in ["pass", "e1", "e2", "e00", "tool-a", "yes"] {
@@ -372,22 +644,116 @@ mod tests {
         answers["item_1"]["choice"] = json!("e1");
         assert_eq!(
             evaluate(request.clone(), answers.clone()).unwrap()["status"],
-            "pass"
+            "verified"
         );
         request["goal"] = json!("export CSV password=hidden");
         assert_eq!(
             evaluate(request.clone(), answers.clone()).unwrap()["status"],
-            "incomplete"
+            "unverified"
         );
         request["goal"] = acceptance()["goal"].clone();
         request["partial_goal"] = json!(true);
         assert_eq!(
             evaluate(request.clone(), answers.clone()).unwrap()["status"],
-            "incomplete"
+            "unverified"
         );
         request["partial_goal"] = json!(false);
         answers["coverage"]["choice"] = json!("missing");
-        assert_eq!(evaluate(request, answers).unwrap()["status"], "incomplete");
+        assert_eq!(evaluate(request, answers).unwrap()["status"], "unverified");
+    }
+
+    #[test]
+    fn structured_requirement_specs_shape_rubrics_and_output_items() {
+        let request = json!({
+            "kind":"acceptance", "goal":"Ship the change",
+            "requirements":["login via web", "release order", "cleanup if enabled", "no secret writes", "artifact saved"],
+            "requirement_specs":[
+                {"id":"r-web","kind":"alternative","text":"login works","members":["web","token"]},
+                {"id":"r-seq","kind":"sequence","text":"release order","members":["CI green","tag pushed"]},
+                {"id":"r-cond","kind":"conditional","text":"cleanup temp files","condition":"if temp files exist"},
+                {"id":"r-no","kind":"prohibition","text":"no secret logs"},
+                {"id":"r-out","kind":"verifiable_outcome","text":"saved artifact exists"}
+            ],
+            "evidence":[{"id":"e1","tool":"read","text":"artifact saved at /tmp/out.txt","ok":true,"requirement_id":"r-out"}]
+        });
+        let input = Input::parse(request).unwrap();
+        let questions = input.questions();
+        assert!(questions["item_0"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Alternatives: web | token"));
+        assert!(questions["item_1"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Ordered milestones: CI green -> tag pushed"));
+        assert!(questions["item_2"]["criteria"]["not_applicable"].is_string());
+        let result = input
+            .interpret(
+                &questions,
+                &json!({"answers":{
+                    "coverage":{"choice":"complete"},
+                    "item_0":{"choice":"uncertain"},
+                    "item_1":{"choice":"uncertain"},
+                    "item_2":{"choice":"not_applicable"},
+                    "item_3":{"choice":"missing"},
+                    "item_4":{"choice":"e0"}
+                }}),
+            )
+            .unwrap();
+        assert_eq!(result["status"], "unverified");
+        assert_eq!(result["items"][0]["requirement_id"], "r-web");
+        assert_eq!(result["items"][0]["kind"], "alternative");
+        assert_eq!(result["items"][4]["requirement_id"], "r-out");
+        assert_eq!(result["items"][4]["kind"], "verifiable_outcome");
+    }
+
+    #[test]
+    fn not_applicable_and_unavailable_evidence_cannot_serve_as_proof() {
+        let request = json!({
+            "kind":"fact_check", "goal":"Check the rendered claim",
+            "items":["the value is 12"],
+            "evidence":[
+                {"id":"na","tool":"gui","text":"the value is 12","ok":true,"status":"not_applicable"},
+                {"id":"un","tool":"gui","text":"the value is 12","ok":true,"status":"unavailable"}
+            ]
+        });
+        let input = Input::parse(request).unwrap();
+        let questions = input.questions();
+        assert!(questions["item_0"]["criteria"].get("e0").is_none());
+        assert!(questions["item_0"]["criteria"].get("e1").is_none());
+        let result = input
+            .interpret(
+                &questions,
+                &json!({"answers":{"item_0":{"choice":"missing"}}}),
+            )
+            .unwrap();
+        assert_eq!(result["status"], "unverified");
+        assert!(result["items"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn stale_evidence_is_exposed_as_a_distinct_stale_status() {
+        let mut request = json!({
+            "kind":"fact_check", "goal":"Check release state",
+            "items":["tag exists"],
+            "evidence":[{"id":"old","tool":"bash","text":"tag state before edit","ok":false,"status":"stale"}]
+        });
+        request["evidence"][0]["status"] = json!("stale");
+        let input = Input::parse(request).unwrap();
+        let questions = input.questions();
+        assert!(questions["item_0"]["criteria"]["stale"].is_string());
+        let result = input
+            .interpret(
+                &questions,
+                &json!({"answers":{"item_0":{"choice":"stale"}}}),
+            )
+            .unwrap();
+        assert_eq!(result["status"], "stale");
+        assert_eq!(result["items"][0]["status"], "stale");
+        assert_eq!(result["items"][0]["evidence"], json!([]));
     }
 
     #[test]
@@ -470,6 +836,60 @@ mod tests {
     }
 
     #[test]
+    fn evidence_outcomes_use_six_semantic_statuses() {
+        let verified = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"e0"},"item_1":{"choice":"e1"}});
+        let mut request = acceptance();
+        request["evidence"][1]["ok"] = json!(true);
+        assert_eq!(
+            evaluate(request.clone(), verified.clone()).unwrap()["status"],
+            "verified"
+        );
+        assert_eq!(
+            evaluate(request.clone(), verified).unwrap()["items"][0]["status"],
+            "verified"
+        );
+
+        let failed = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"e0"},"item_1":{"choice":"defect"}});
+        assert_eq!(
+            evaluate(request.clone(), failed.clone()).unwrap()["status"],
+            "failed"
+        );
+        assert_eq!(
+            evaluate(request.clone(), failed).unwrap()["items"][1]["status"],
+            "failed"
+        );
+
+        let missing = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"e0"},"item_1":{"choice":"missing"}});
+        assert_eq!(
+            evaluate(request.clone(), missing.clone()).unwrap()["status"],
+            "unverified"
+        );
+        assert_eq!(
+            evaluate(request.clone(), missing).unwrap()["items"][1]["status"],
+            "unverified"
+        );
+
+        let not_applicable = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"not_applicable"},"item_1":{"choice":"not_applicable"}});
+        let result = evaluate(request, not_applicable).unwrap();
+        assert_eq!(result["status"], "not_applicable");
+        assert_eq!(result["items"][0]["status"], "not_applicable");
+    }
+
+    #[test]
+    fn diagnostic_id_is_optional_bounded_and_echoed() {
+        let mut request = acceptance();
+        request["diagnostic_id"] = json!("diag-1");
+        assert_eq!(
+            Input::parse(request.clone()).unwrap().diagnostic_id(),
+            "diag-1"
+        );
+        request["diagnostic_id"] = json!("bad id/with spaces");
+        assert!(Input::parse(request.clone()).is_err());
+        request["diagnostic_id"] = json!("x".repeat(129));
+        assert!(Input::parse(request).is_err());
+    }
+
+    #[test]
     fn plan_course_and_specialized_questions_are_separate() {
         let mut request = acceptance();
         request["kind"] = json!("plan_review");
@@ -477,7 +897,7 @@ mod tests {
         let plans = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"pass"},"item_1":{"choice":"missing"}});
         assert_eq!(
             evaluate(request.clone(), plans).unwrap()["status"],
-            "incomplete"
+            "unverified"
         );
         request["kind"] = json!("course_check");
         assert_eq!(

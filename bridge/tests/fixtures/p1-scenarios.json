@@ -1,0 +1,247 @@
+{
+  "schema": "jev-p1-scenarios/1",
+  "scenarios": [
+    {
+      "id": "9a710fe1",
+      "title": "Alternative provider model check with catalog proof and local reads",
+      "requirements": [
+        {
+          "id": "r-model",
+          "kind": "alternative",
+          "text": "Determine whether checkpoint 1214 is served: check provider catalog or verify configured alias",
+          "members": [
+            "Check provider catalog for checkpoint 1214",
+            "Verify configured alias points to checkpoint 1214"
+          ]
+        },
+        {
+          "id": "r-files",
+          "kind": "required",
+          "text": "Inspect local profile files for the configured checkpoint"
+        }
+      ],
+      "evidence": [
+        {
+          "id": "e-catalog",
+          "tool": "bash",
+          "command": "curl --silent http://127.0.0.1:9/models",
+          "text": "provider catalog API lists deepseek/deepseek-v4.1-flash-1214",
+          "ok": true,
+          "requirement_id": "r-model",
+          "alternative": "Check provider catalog for checkpoint 1214",
+          "scope": {
+            "kind": "remote_api",
+            "resource": "model_catalog"
+          },
+          "timestamp": 10
+        },
+        {
+          "id": "e-python",
+          "tool": "bash",
+          "command": "python3 - <<'PY'\nimport json\nprint(json.load(open('provider.json')))\nPY",
+          "text": "provider catalog confirms checkpoint 1214",
+          "ok": true,
+          "scope": {
+            "kind": "local_read",
+            "resource": "python"
+          },
+          "timestamp": 20
+        },
+        {
+          "id": "e-read1",
+          "tool": "read",
+          "text": "profile config references deepseek-v4.1-flash",
+          "ok": true,
+          "requirement_id": "r-files",
+          "scope": {
+            "kind": "local_file",
+            "path": "profile/config.json"
+          },
+          "timestamp": 30
+        },
+        {
+          "id": "e-read2",
+          "tool": "read",
+          "text": "profile package references deepseek-v4.1-flash",
+          "ok": true,
+          "requirement_id": "r-files",
+          "scope": {
+            "kind": "local_file",
+            "path": "profile/package.json"
+          },
+          "timestamp": 31
+        }
+      ],
+      "mutation": {
+        "tool": "bash",
+        "command": "python3 - <<'PY'\nimport json\nprint(json.load(open('profile/config.json')))\nPY"
+      },
+      "expected": {
+        "status": "verified",
+        "catalog_id": "e-catalog",
+        "catalog_retained": true,
+        "read_only": true
+      }
+    },
+    {
+      "id": "54f8f212",
+      "title": "Tag pushed while CI is still in progress for the base commit",
+      "requirements": [
+        {
+          "id": "r-sequence",
+          "kind": "sequence",
+          "text": "CI for commit 817f040 must complete before tag v0.2.1 is pushed",
+          "members": [
+            "CI check for commit 817f040 completed",
+            "Tag v0.2.1 pushed after CI completion"
+          ]
+        },
+        {
+          "id": "r-tag",
+          "kind": "required",
+          "text": "Tag v0.2.1 points at commit 817f040"
+        }
+      ],
+      "evidence": [
+        {
+          "id": "e-ci",
+          "tool": "bash",
+          "command": "gh run list --commit 817f040",
+          "text": "CI check for commit 817f040 is in_progress",
+          "ok": false,
+          "status": "unverified",
+          "requirement_id": "r-sequence",
+          "scope": {
+            "kind": "git",
+            "resource": "ci"
+          },
+          "timestamp": 100
+        },
+        {
+          "id": "e-tag",
+          "tool": "bash",
+          "command": "git push origin v0.2.1",
+          "text": "Tag v0.2.1 pushed",
+          "ok": true,
+          "status": "verified",
+          "scope": {
+            "kind": "git",
+            "resource": "tag"
+          },
+          "timestamp": 120
+        },
+        {
+          "id": "e-tag-sha",
+          "tool": "bash",
+          "command": "git rev-parse v0.2.1",
+          "text": "Tag v0.2.1 points at commit 817f040",
+          "ok": true,
+          "status": "verified",
+          "requirement_id": "r-tag",
+          "scope": {
+            "kind": "git",
+            "resource": "tag"
+          },
+          "timestamp": 121
+        }
+      ],
+      "expected": {
+        "status": "failed",
+        "violation_requirement": "r-sequence",
+        "violation_kind": "sequence",
+        "tag_requirement": "r-tag"
+      }
+    },
+    {
+      "id": "8fbeb646",
+      "title": "GUI calculation verified while the apply-button procedure remains unverified",
+      "requirements": [
+        {
+          "id": "r-calc",
+          "kind": "verifiable_outcome",
+          "text": "GUI calculation result is verified"
+        },
+        {
+          "id": "r-apply",
+          "kind": "required",
+          "text": "Apply button rebuild procedure is verified"
+        }
+      ],
+      "evidence": [
+        {
+          "id": "e-calc",
+          "tool": "gui",
+          "text": "GUI dialog shows verified calculation result 42.0",
+          "ok": true,
+          "status": "verified",
+          "requirement_id": "r-calc",
+          "scope": {
+            "kind": "gui",
+            "target": "calc-result-dialog"
+          },
+          "artifact": "screenshot:calc",
+          "timestamp": 10
+        },
+        {
+          "id": "e-apply",
+          "tool": "gui",
+          "text": "Apply button clicked; rebuilt state unverified",
+          "ok": false,
+          "status": "unverified",
+          "requirement_id": "r-apply",
+          "scope": {
+            "kind": "gui",
+            "target": "apply-button"
+          },
+          "timestamp": 11
+        }
+      ],
+      "expected": {
+        "status": "unverified",
+        "calc": "verified",
+        "apply": "unverified"
+      }
+    },
+    {
+      "id": "d883faa0",
+      "title": "Diagnostic investigation preserves safe identifiers and observations",
+      "requirements": [
+        {
+          "id": "r-safe",
+          "kind": "required",
+          "text": "Preserve observations and safe dialog identifiers MeshExpressParametersDialog and BaseMeshDialog"
+        }
+      ],
+      "evidence": [
+        {
+          "id": "e-safe",
+          "tool": "bash",
+          "command": "python3 - <<'PY'\nimport json\nprint(json.load(open('dialogs.json')))\nPY",
+          "text": "dialogs MeshExpressParametersDialog/BaseMeshDialog kept intact during investigation",
+          "ok": true,
+          "status": "verified",
+          "requirement_id": "r-safe",
+          "artifact": "dialogs.json",
+          "scope": {
+            "kind": "local_read",
+            "resource": "python"
+          },
+          "timestamp": 10
+        }
+      ],
+      "mutation": {
+        "tool": "bash",
+        "command": "python3 - <<'PY'\nimport json\nprint(json.load(open('dialogs.json')))\nPY"
+      },
+      "safe_identifiers": [
+        "MeshExpressParametersDialog",
+        "BaseMeshDialog"
+      ],
+      "expected": {
+        "status": "verified",
+        "retained": true,
+        "identifiers_preserved": true
+      }
+    }
+  ]
+}

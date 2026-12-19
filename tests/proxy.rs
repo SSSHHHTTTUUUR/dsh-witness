@@ -3077,6 +3077,10 @@ async fn jev_config_reports_the_tool_flags() {
     assert_eq!(config["approval_assist"], "off", "{config}");
     assert_eq!(config["approval_assist_scope_roots"], serde_json::json!([]));
     assert_eq!(config["approval_assist_max_grants"], 8);
+    assert_eq!(config["proxy_version"], env!("CARGO_PKG_VERSION"));
+    assert!(config["proxy_revision"].is_string());
+    assert!(config["judge_model"].is_string());
+    assert_eq!(config["worker_model"], "");
 }
 
 #[tokio::test]
@@ -3791,7 +3795,7 @@ async fn concurrent_plan_review_result_is_superseded() {
     let proxy = spawn_forward_proxy().await;
     let gate_a = DecisionGate::new();
     let gate_b = DecisionGate::new();
-    let decisions = spawn_gated_decisions(
+    let (decisions, _) = spawn_gated_decisions(
         vec![
             approved_choice(true, "covers the prompt"),
             approved_choice(true, "plan covers it"),
@@ -3875,7 +3879,7 @@ async fn concurrent_plan_review_result_is_superseded() {
 async fn background_verdict_after_reset_is_not_applied() {
     let origin = spawn_chat_origin().await;
     let gate = DecisionGate::new();
-    let decisions = spawn_gated_decisions(
+    let (decisions, _) = spawn_gated_decisions(
         vec![
             verdict("stop", 0.10, 0.20, 0.88),
             verdict("continue", 0.10, 0.10, 0.10),
@@ -4246,20 +4250,25 @@ impl DecisionGate {
 
 /// Decisions server with per-call Notify gates. Call `index` waits for
 /// `gates[index].release` before answering; unlisted calls answer at once.
+/// Also returns the number of requests that reached the endpoint.
 async fn spawn_gated_decisions(
     verdicts: Vec<serde_json::Value>,
     gates: Vec<Option<DecisionGate>>,
-) -> String {
+) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let verdicts = Arc::new(verdicts);
     let gates = Arc::new(gates);
     let next = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hit_count = Arc::clone(&hits);
     let app = Router::new().fallback(any(move |_req: Request| {
         let verdicts = Arc::clone(&verdicts);
         let gates = Arc::clone(&gates);
         let next = Arc::clone(&next);
+        let hit_count = Arc::clone(&hit_count);
         async move {
+            hit_count.fetch_add(1, Ordering::SeqCst);
             let index = next.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = gates.get(index).and_then(|gate| gate.clone()) {
                 gate.entered.notify_one();
@@ -4283,7 +4292,7 @@ async fn spawn_gated_decisions(
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), hits)
 }
 
 async fn spawn_decisions(verdicts: Vec<serde_json::Value>) -> String {
@@ -4895,7 +4904,7 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     settings.verdicts_path = log.clone();
     settings.control_token = Some("fixture".into());
     let client = direct_client();
-    let task = serde_json::json!({"kind":"triage","goal":"private observation"});
+    let task = serde_json::json!({"kind":"triage","goal":"private observation","diagnostic_id":"diag-test-1"});
     let scoped = |base: &str, path: &str| {
         client
             .post(format!("{base}/jev/{path}"))
@@ -4918,6 +4927,10 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     let app = serve(settings).await;
     let config: serde_json::Value = client
         .get(format!("{app}/jev/config"))
+        .header(
+            "x-jev-bridge-meta",
+            r#"{"bridge_version":"0.2.1","bridge_revision":"817f040","model":"deepseek-v4.1-flash","reasoning_effort":"high","compaction":{"thresholdRatio":0.25},"pruner":{"thresholdChars":1000000000,"headChars":4096,"tailChars":1024},"profile":"headless"}"#,
+        )
         .send()
         .await
         .unwrap()
@@ -4926,6 +4939,8 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
         .unwrap();
     assert_eq!(config["automatic_diagnostics"], true);
     assert_eq!(config["per_turn_judge"], false);
+    assert_eq!(config["experimental_review"], false);
+    assert_eq!(config["workflow_mode"], "advisory");
     let url = format!("{app}/jev/diagnose");
     assert_eq!(
         client.post(&url).json(&task).send().await.unwrap().status(),
@@ -4977,16 +4992,154 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
                 "unavailable"
             }
         );
+        assert_eq!(result["diagnostic_id"], "diag-test-1");
         assert!(result.get("approved").is_none());
     }
-    let rows = wait_for_verdicts(&log, 2).await;
+    let trace = serde_json::json!({
+        "diagnostic_id": "diag-test-1",
+        "event": "notice_delivered",
+        "kind": "plan_review",
+        "trigger": "plan",
+        "reason": "pre_step",
+        "detail": "step=2",
+    });
+    assert_eq!(
+        scoped(&app, "diagnostic-event")
+            .json(&trace)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let rows = wait_for_verdicts(&log, 3).await;
     assert_eq!(rows[0]["action"], "disabled");
     assert_eq!(rows[1]["action"], "unavailable");
     assert_eq!(rows[1]["checkpoint"], "triage");
+    assert_eq!(rows[1]["diagnostic_id"], "diag-test-1");
+    assert_eq!(rows[1]["bridge_version"], "0.2.1");
+    assert_eq!(rows[1]["bridge_revision"], "817f040");
+    assert_eq!(rows[1]["model"], "deepseek-v4.1-flash");
+    assert_eq!(rows[1]["reasoning_effort"], "high");
+    assert_eq!(rows[1]["compaction"]["thresholdRatio"], 0.25);
+    assert_eq!(rows[1]["pruner"]["thresholdChars"], 1_000_000_000);
+    assert_eq!(rows[1]["workflow_mode"], "advisory");
+    assert_eq!(rows[1]["proxy_version"], env!("CARGO_PKG_VERSION"));
+    assert!(rows[1]["proxy_revision"].is_string());
+    assert_eq!(rows[2]["hook"], "diagnostic-trace");
+    assert_eq!(rows[2]["checkpoint"], "notice_delivered");
+    assert_eq!(rows[2]["diagnostic_id"], "diag-test-1");
+    assert_eq!(rows[2]["bridge_version"], "0.2.1");
     assert!(!std::fs::read_to_string(&log)
         .unwrap()
         .contains("private observation"));
     std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn experimental_triage_keeps_extraction_when_classification_fails() {
+    let extraction = r#"{"requirements":["Add the feature","Run the test suite"],"plan":"Implement and run cargo test."}"#;
+    let (worker, _hits, _) = spawn_review_origin(vec![chat_text_body(extraction)]).await;
+    let (decisions, decision_bodies) = spawn_decisions_recording(vec![triage_choice(
+        "staged",
+        "classification must not be requested",
+    )])
+    .await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &worker, Mode::Enforce);
+    settings.workflow_mode = WorkflowMode::Advisory;
+    settings.experimental_review = true;
+    settings.automatic_diagnostics = true;
+    settings.control_token = Some("fixture".into());
+    settings.decisions_url = format!("{decisions}/decisions");
+    settings.verdicts_path = verdict_path("experimental-triage");
+    let app = serve(settings).await;
+    let result: serde_json::Value = direct_client()
+        .post(format!("{app}/jev/diagnose"))
+        .header("x-jev-session", "session")
+        .header("x-jev-agent", "main")
+        .header("x-jev-control-token", "fixture")
+        .json(&serde_json::json!({
+            "kind":"triage","goal":"Add the feature and run tests",
+            "diagnostic_id":"exp-triage-1","experimental_review":true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "ready", "{result}");
+    assert_eq!(result["classification"], "unclassified", "{result}");
+    assert_eq!(
+        result["requirements"],
+        serde_json::json!(["Add the feature", "Run the test suite"]),
+        "{result}"
+    );
+    assert_eq!(result["plan"], "Implement and run cargo test.", "{result}");
+    assert_eq!(result["diagnostic_id"], "exp-triage-1");
+    assert!(
+        decision_bodies.lock().await.is_empty(),
+        "experimental triage must not call /decisions"
+    );
+    std::fs::remove_dir_all(verdict_path("experimental-triage").parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn experimental_triage_keeps_extraction_when_classification_times_out() {
+    let extraction =
+        r#"{"requirements":["Add the feature"],"plan":"Implement and run cargo test."}"#;
+    let (worker, _hits, _) = spawn_review_origin(vec![chat_text_body(extraction)]).await;
+    let gate = DecisionGate::new();
+    let (decisions, decision_hits) = spawn_gated_decisions(
+        vec![triage_choice("staged", "too late")],
+        vec![Some(gate.clone())],
+    )
+    .await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &worker, Mode::Enforce);
+    settings.workflow_mode = WorkflowMode::Advisory;
+    settings.experimental_review = true;
+    settings.automatic_diagnostics = true;
+    settings.control_token = Some("fixture".into());
+    settings.decisions_url = format!("{decisions}/decisions");
+    settings.judge_timeout = Duration::from_secs(3);
+    settings.verdicts_path = verdict_path("experimental-timeout");
+    let app = serve(settings).await;
+    let started = std::time::Instant::now();
+    let result: serde_json::Value = direct_client()
+        .post(format!("{app}/jev/diagnose"))
+        .header("x-jev-session", "session")
+        .header("x-jev-agent", "main")
+        .header("x-jev-control-token", "fixture")
+        .json(&serde_json::json!({
+            "kind":"triage","goal":"Add the feature",
+            "diagnostic_id":"exp-timeout-1","experimental_review":true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(result["status"], "ready", "{result}");
+    assert_eq!(result["classification"], "unclassified", "{result}");
+    assert_eq!(
+        result["requirements"],
+        serde_json::json!(["Add the feature"])
+    );
+    assert_eq!(
+        decision_hits.load(Ordering::SeqCst),
+        0,
+        "experimental triage must not call /decisions"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "experimental triage waited for judge_timeout: {elapsed:?}"
+    );
+    gate.release.notify_waiters();
+    std::fs::remove_dir_all(verdict_path("experimental-timeout").parent().unwrap()).ok();
 }
 
 #[tokio::test]

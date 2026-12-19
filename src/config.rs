@@ -86,6 +86,8 @@ pub enum WorkflowMode {
     Staged,
     Advisory,
     Shadow,
+    #[serde(rename = "experimental-review")]
+    ExperimentalReview,
     #[default]
     Off,
 }
@@ -96,6 +98,7 @@ impl std::fmt::Display for WorkflowMode {
             Self::Staged => "staged",
             Self::Advisory => "advisory",
             Self::Shadow => "shadow",
+            Self::ExperimentalReview => "experimental-review",
             Self::Off => "off",
         })
     }
@@ -233,6 +236,11 @@ pub struct FileConfig {
     /// Opt in to bridge-driven diagnostics in advisory workflows.
     #[serde(default)]
     pub automatic_diagnostics: bool,
+    /// Opt in to the experimental review loop (deterministic prechecks,
+    /// bounded one-step continuation, addressable evidence). Advisory stays
+    /// available for A/B comparison.
+    #[serde(default)]
+    pub experimental_review: bool,
     /// In `staged`, block edit/write/mutating bash until `jev_plan_review` is approved.
     #[serde(default = "default_require_plan")]
     pub require_plan_before_write: bool,
@@ -391,6 +399,7 @@ impl Default for FileConfig {
             verdicts_path: None,
             workflow_mode: WorkflowMode::default(),
             automatic_diagnostics: false,
+            experimental_review: false,
             require_plan_before_write: default_require_plan(),
             consecutive_stop_escalate: default_stop_escalate(),
             per_turn_judge: default_per_turn_judge(),
@@ -510,6 +519,7 @@ pub struct Settings {
     pub port_file: Option<PathBuf>,
     pub workflow_mode: WorkflowMode,
     pub automatic_diagnostics: bool,
+    pub experimental_review: bool,
     pub require_plan_before_write: bool,
     pub consecutive_stop_escalate: u32,
     pub per_turn_judge: bool,
@@ -529,6 +539,19 @@ impl Settings {
         worker_key: String,
         router_key: String,
     ) -> anyhow::Result<Self> {
+        let mut experimental_review = file.experimental_review;
+        let workflow_mode = if file.workflow_mode == WorkflowMode::ExperimentalReview {
+            experimental_review = true;
+            WorkflowMode::Advisory
+        } else {
+            if experimental_review && file.workflow_mode != WorkflowMode::Advisory {
+                anyhow::bail!(
+                    "experimental_review requires workflow_mode = \"advisory\" or \"experimental-review\""
+                );
+            }
+            file.workflow_mode
+        };
+        let automatic_diagnostics = file.automatic_diagnostics || experimental_review;
         let listen = cli.listen.clone().unwrap_or(file.listen);
         let upstream_proxy = cli.upstream_proxy.clone().unwrap_or(file.upstream_proxy);
         let listen_addr = parse_loopback(&listen)?;
@@ -683,8 +706,9 @@ impl Settings {
             router_key,
             control_token,
             port_file: cli.port_file.clone(),
-            workflow_mode: file.workflow_mode,
-            automatic_diagnostics: file.automatic_diagnostics,
+            workflow_mode,
+            automatic_diagnostics,
+            experimental_review,
             require_plan_before_write: file.require_plan_before_write,
             consecutive_stop_escalate: file.consecutive_stop_escalate,
             per_turn_judge: file.per_turn_judge,
@@ -696,6 +720,24 @@ impl Settings {
             approval_assist_scopes: file.approval_assist_scope,
             approval_assist_max_grants: file.approval_assist_max_grants,
         })
+    }
+
+    /// Effective public workflow mode. The experimental review loop is an
+    /// advisory sub-mode so safety/policy behavior stays identical.
+    pub fn effective_workflow_mode(&self) -> &'static str {
+        if (self.experimental_review && self.workflow_mode == WorkflowMode::Advisory)
+            || self.workflow_mode == WorkflowMode::ExperimentalReview
+        {
+            "experimental-review"
+        } else {
+            match self.workflow_mode {
+                WorkflowMode::Off => "off",
+                WorkflowMode::Staged => "staged",
+                WorkflowMode::Advisory => "advisory",
+                WorkflowMode::Shadow => "shadow",
+                WorkflowMode::ExperimentalReview => "experimental-review",
+            }
+        }
     }
 
     /// In-process settings for tests. Does not read the environment.
@@ -730,6 +772,7 @@ impl Settings {
             port_file: None,
             workflow_mode: WorkflowMode::Off,
             automatic_diagnostics: false,
+            experimental_review: false,
             require_plan_before_write: true,
             consecutive_stop_escalate: 3,
             // Production default: no Jev call on ordinary worker turns.
@@ -1055,6 +1098,43 @@ enable_jev_tool = true
         )
         .unwrap_err();
         assert!(err.to_string().contains("pinned checkpoints"));
+    }
+
+    #[test]
+    fn experimental_review_reports_effective_mode_without_changing_advisory_safety() {
+        let mut settings =
+            Settings::for_test("http://127.0.0.1:1", "http://127.0.0.1:1", Mode::Advisory);
+        settings.workflow_mode = WorkflowMode::Advisory;
+        assert_eq!(settings.effective_workflow_mode(), "advisory");
+        settings.experimental_review = true;
+        assert_eq!(settings.effective_workflow_mode(), "experimental-review");
+        settings.workflow_mode = WorkflowMode::Staged;
+        assert_eq!(settings.effective_workflow_mode(), "staged");
+        settings.workflow_mode = WorkflowMode::Off;
+        assert_eq!(settings.effective_workflow_mode(), "off");
+    }
+
+    #[test]
+    fn experimental_review_workflow_mode_deserializes_and_normalizes_to_advisory() {
+        let file: FileConfig = toml::from_str(
+            "workflow_mode = \"experimental-review\"\nautomatic_diagnostics = true\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::from_file(file, &test_cli(), "worker".into(), "router".into()).unwrap();
+        assert_eq!(settings.workflow_mode, WorkflowMode::Advisory);
+        assert!(settings.experimental_review);
+        assert_eq!(settings.effective_workflow_mode(), "experimental-review");
+
+        let file: FileConfig =
+            toml::from_str("workflow_mode = \"advisory\"\nexperimental_review = true\n").unwrap();
+        let settings =
+            Settings::from_file(file, &test_cli(), "worker".into(), "router".into()).unwrap();
+        assert_eq!(settings.effective_workflow_mode(), "experimental-review");
+
+        let file: FileConfig =
+            toml::from_str("workflow_mode = \"off\"\nexperimental_review = true\n").unwrap();
+        assert!(Settings::from_file(file, &test_cli(), "worker".into(), "router".into()).is_err());
     }
 
     #[test]

@@ -114,6 +114,7 @@ impl FromRequestParts<Sessions> for ProxyApp {
             format!("{}-{}", base.fallback_session, scoped.len() + 1),
             session.to_owned(),
             agent.unwrap_or("").to_owned(),
+            base.diagnostic_meta.clone(),
         );
         scoped.insert(key, app.clone());
         Ok(app)
@@ -131,6 +132,11 @@ struct Inner {
     log: Arc<Mutex<Option<std::fs::File>>>,
     last_verdict: Mutex<Option<Verdict>>,
     request_meta: Mutex<RequestMeta>,
+    /// Sanitized bridge/session metadata for the verdict log (version,
+    /// model, compaction, active mode). Shared across scopes created from the
+    /// same proxy so `/jev/config` metadata reaches every session. Never used
+    /// for authorization.
+    diagnostic_meta: Arc<Mutex<Option<Value>>>,
     /// Set once this request's upstream body has been inspected for `model`.
     model_ready: AtomicBool,
     model_notify: Notify,
@@ -190,6 +196,7 @@ impl ProxyApp {
             fallback_session,
             String::new(),
             String::new(),
+            Arc::new(Mutex::new(None)),
         ))
     }
 
@@ -200,6 +207,7 @@ impl ProxyApp {
         fallback_session: String,
         session_id: String,
         agent_id: String,
+        diagnostic_meta: Arc<Mutex<Option<Value>>>,
     ) -> Self {
         let mut state = RollingState::default();
         state.set_read_only_streak_turns(settings.read_only_streak_turns);
@@ -215,6 +223,7 @@ impl ProxyApp {
                 log,
                 last_verdict: Mutex::new(None),
                 request_meta: Mutex::new(RequestMeta::default()),
+                diagnostic_meta,
                 model_ready: AtomicBool::new(false),
                 model_notify: Notify::new(),
                 pin_warned: Mutex::new(std::collections::HashSet::new()),
@@ -250,6 +259,7 @@ impl ProxyApp {
                 "/jev/diagnose",
                 post(jev_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
             )
+            .route("/jev/diagnostic-event", post(jev_diagnostic_event))
             .route("/jev/text-review", post(jev_text_review))
             .route("/jev/anti-slop", post(jev_anti_slop))
             .route("/jev/post-execute", post(jev_post_execute))
@@ -392,6 +402,7 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
                 policy: hit.rule,
                 authorization_source: hit.rule.map(|_| "local"),
                 fallback: None,
+                diagnostic_id: None,
             });
             let text_reason = format!("{}: {}", hit.kind, detail);
             let notice = Notice {
@@ -616,6 +627,7 @@ fn spawn_judge(
             policy: None,
             authorization_source: None,
             fallback: None,
+            diagnostic_id: None,
         });
         if let Some(tx) = badge_tx {
             let notice = applied.and_then(|action| notice_for(&inner.settings, &verdict, action));
@@ -1019,6 +1031,31 @@ impl Inner {
                 meta.reasoning_effort.clone(),
             )
         };
+        let diagnostic_meta = lock(&self.diagnostic_meta).clone();
+        let meta_text = |key: &str| -> Option<String> {
+            diagnostic_meta
+                .as_ref()
+                .and_then(|meta| meta.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| redact(value).chars().take(256).collect())
+        };
+        let meta_compaction = diagnostic_meta
+            .as_ref()
+            .and_then(|meta| meta.get("compaction"))
+            .filter(|value| !value.is_null())
+            .cloned();
+        let meta_pruner = diagnostic_meta
+            .as_ref()
+            .and_then(|meta| meta.get("pruner"))
+            .filter(|value| !value.is_null())
+            .cloned();
+        let reasoning_effort = if reasoning_effort.is_empty() {
+            meta_text("reasoning_effort").unwrap_or_default()
+        } else {
+            reasoning_effort
+        };
         let line = LogLine {
             session_id: &self.session_id,
             agent_id: &self.agent_id,
@@ -1051,9 +1088,19 @@ impl Inner {
             requested_model,
             upstream_model,
             reasoning_effort,
+            workflow_mode: self.settings.effective_workflow_mode().to_string(),
+            proxy_version: env!("CARGO_PKG_VERSION"),
+            proxy_revision: proxy_revision(),
+            bridge_version: meta_text("bridge_version"),
+            bridge_revision: meta_text("bridge_revision"),
+            model: meta_text("model"),
+            compaction: meta_compaction,
+            pruner: meta_pruner,
+            profile: meta_text("profile"),
             policy: record.policy,
             authorization_source: record.authorization_source,
             fallback: record.fallback,
+            diagnostic_id: record.diagnostic_id,
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -1087,6 +1134,7 @@ struct VerdictLog<'a> {
     policy: Option<&'a str>,
     authorization_source: Option<&'a str>,
     fallback: Option<&'a str>,
+    diagnostic_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1123,6 +1171,21 @@ struct LogLine<'a> {
     requested_model: String,
     upstream_model: String,
     reasoning_effort: String,
+    workflow_mode: String,
+    proxy_version: &'static str,
+    proxy_revision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bridge_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bridge_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pruner: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     /// Rule id of the deny (design E): fetch-to-shell, secret-path,
     /// forced-removal, env-print, history-rewrite, nixos-rebuild,
     /// staged-lock, scope-match, jev-assess. Serialized only when present.
@@ -1134,10 +1197,87 @@ struct LogLine<'a> {
     /// What happened on unavailability (e.g. next-on-unavailable).
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback: Option<&'a str>,
+    /// End-to-end id linking trigger, request, verdict and delivery trace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic_id: Option<&'a str>,
+}
+
+/// Exact runtime revision when available: explicit environment, then the
+/// repository HEAD (with a dirty marker). Never fabricates a commit hash when
+/// the build or runtime has no git metadata.
+fn proxy_revision() -> &'static str {
+    static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REVISION
+        .get_or_init(|| {
+            if let Ok(value) = std::env::var("JEV_PROXY_REVISION") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            if let Some(value) = option_env!("JEV_PROXY_REVISION") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            let manifest = env!("CARGO_MANIFEST_DIR");
+            let git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(manifest)
+                    .args(args)
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                    .filter(|value| !value.is_empty())
+            };
+            if let Some(revision) = git(&["rev-parse", "--short", "HEAD"]) {
+                let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+                return if dirty {
+                    format!("{revision}-dirty")
+                } else {
+                    revision
+                };
+            }
+            "unknown".to_string()
+        })
+        .as_str()
 }
 
 fn diagnostics_enabled(settings: &Settings) -> bool {
-    settings.automatic_diagnostics && settings.workflow_mode == crate::WorkflowMode::Advisory
+    settings.automatic_diagnostics
+        && (settings.workflow_mode == crate::WorkflowMode::Advisory || settings.experimental_review)
+}
+
+fn store_diagnostic_meta(inner: &Inner, value: &Value) {
+    if value.is_null() {
+        return;
+    }
+    if !value.is_object()
+        || serde_json::to_string(value)
+            .map(|text| text.len() > 8192)
+            .unwrap_or(true)
+    {
+        return;
+    }
+    *lock(&inner.diagnostic_meta) = Some(value.clone());
+}
+
+fn store_meta_header(inner: &Inner, headers: &HeaderMap) {
+    let Some(value) = headers.get("x-jev-bridge-meta") else {
+        return;
+    };
+    let Ok(text) = value.to_str() else {
+        return;
+    };
+    if text.len() > 8192 {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        store_diagnostic_meta(inner, &parsed);
+    }
 }
 
 // Diagnostic decisions never enter the authorization path or overwrite workflow approvals.
@@ -1167,7 +1307,9 @@ async fn jev_diagnose(
         Ok(input) => input,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
+    store_diagnostic_meta(inner, input.metadata());
     let kind = input.kind().to_owned();
+    let diagnostic_id = input.diagnostic_id().to_owned();
     let count = input.observations();
     let start = std::time::Instant::now();
     let (bypass, epoch) = {
@@ -1195,6 +1337,11 @@ async fn jev_diagnose(
         let state = lock(&inner.state);
         if state.workflow.bypass || state.workflow.epoch != epoch {
             result = disabled();
+        }
+    }
+    if !diagnostic_id.is_empty() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("diagnostic_id".to_string(), json!(diagnostic_id));
         }
     }
     let status = result["status"].as_str().unwrap_or("unavailable");
@@ -1229,16 +1376,21 @@ async fn jev_diagnose(
         0.0,
         0.0,
         0.0,
-        VerdictFields::default(),
+        VerdictFields {
+            diagnostic_id: (!diagnostic_id.is_empty()).then_some(diagnostic_id.as_str()),
+            ..VerdictFields::default()
+        },
     );
     Json(result).into_response()
 }
 
-async fn jev_config(app: ProxyApp) -> impl IntoResponse {
+async fn jev_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse {
+    store_meta_header(&app.inner, &headers);
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
-        "workflow_mode": app.inner.settings.workflow_mode.to_string(),
+        "workflow_mode": app.inner.settings.effective_workflow_mode(),
         "automatic_diagnostics": diagnostics_enabled(&app.inner.settings),
+        "experimental_review": app.inner.settings.experimental_review,
         "per_turn_judge": app.inner.settings.per_turn_judge,
         "enable_consult_tool": app.inner.settings.enable_consult_tool,
         "enable_doc_tools": app.inner.settings.enable_doc_tools,
@@ -1251,7 +1403,93 @@ async fn jev_config(app: ProxyApp) -> impl IntoResponse {
             .map(|scope| scope.root.clone())
             .collect::<Vec<_>>(),
         "approval_assist_max_grants": app.inner.settings.approval_assist_max_grants,
+        "proxy_version": env!("CARGO_PKG_VERSION"),
+        "proxy_revision": proxy_revision(),
+        "judge_model": app.inner.settings.model,
+        "worker_model": app.inner.settings.expected_worker_model,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticEventBody {
+    diagnostic_id: String,
+    event: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    trigger: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+fn valid_event_token(value: &str, max: usize, colon: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (colon && c == ':')
+        })
+}
+
+async fn jev_diagnostic_event(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(req): Json<DiagnosticEventBody>,
+) -> axum::response::Response {
+    if let Some(expected) = &app.inner.settings.control_token {
+        if !control_authorized(&headers, expected) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if app.inner.session_id.is_empty() || app.inner.agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "diagnostics require a scoped agent",
+        )
+            .into_response();
+    }
+    if !valid_event_token(&req.diagnostic_id, 128, false)
+        || !valid_event_token(&req.event, 64, true)
+        || req.kind.len() > 64
+        || req.trigger.len() > 128
+        || req.reason.len() > 512
+        || req.detail.len() > 512
+    {
+        return (StatusCode::BAD_REQUEST, "invalid diagnostic event").into_response();
+    }
+    store_diagnostic_meta(&app.inner, &req.metadata);
+    let detail = format!(
+        "event={} kind={} trigger={} reason={} detail={}",
+        req.event, req.kind, req.trigger, req.reason, req.detail
+    );
+    log_hook(
+        &app,
+        "diagnostic-trace",
+        &req.event,
+        if req.kind.is_empty() {
+            "event"
+        } else {
+            &req.kind
+        },
+        "diagnostic",
+        &req.event,
+        "bridge",
+        &detail,
+        &req.trigger,
+        "",
+        0.0,
+        0.0,
+        0.0,
+        VerdictFields {
+            diagnostic_id: Some(&req.diagnostic_id),
+            ..VerdictFields::default()
+        },
+    );
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
@@ -1315,6 +1553,7 @@ async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoRe
                 None => "local",
             }),
             fallback: None,
+            diagnostic_id: None,
         },
     );
     Json(json!({
@@ -1973,6 +2212,8 @@ struct PostExecBody {
     raw: String,
     #[serde(default)]
     workspace: String,
+    #[serde(default)]
+    stale: bool,
 }
 
 async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl IntoResponse {
@@ -1995,6 +2236,7 @@ async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl 
             },
             req.mutation,
             req.call_id.as_deref(),
+            req.stale,
         )
     };
     if let Some(steer) = &update.steer {
@@ -2278,6 +2520,7 @@ async fn jev_deny_log(
                 policy: Some(&req.rule),
                 authorization_source: Some("local"),
                 fallback: None,
+                diagnostic_id: None,
             },
         );
     }
@@ -2384,6 +2627,7 @@ async fn jev_approval_assess(
                 policy: Some("scope-match"),
                 authorization_source: Some("approval-assist"),
                 fallback: None,
+                diagnostic_id: None,
             },
         );
         return Json(json!({"match": true})).into_response();
@@ -2433,6 +2677,7 @@ async fn jev_approval_assess(
                     policy: Some("jev-assess"),
                     authorization_source: Some("jev"),
                     fallback: None,
+                    diagnostic_id: None,
                 },
             );
             Json(json!({"match": matched})).into_response()
@@ -2457,6 +2702,7 @@ async fn jev_approval_assess(
                     policy: Some("jev-assess"),
                     authorization_source: Some("jev"),
                     fallback: Some("next-on-unavailable"),
+                    diagnostic_id: None,
                 },
             );
             (
@@ -2509,6 +2755,7 @@ struct VerdictFields<'a> {
     policy: Option<&'a str>,
     authorization_source: Option<&'a str>,
     fallback: Option<&'a str>,
+    diagnostic_id: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2555,6 +2802,7 @@ fn log_hook(
         policy: fields.policy,
         authorization_source: fields.authorization_source,
         fallback: fields.fallback,
+        diagnostic_id: fields.diagnostic_id,
     });
 }
 

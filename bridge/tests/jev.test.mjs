@@ -7,10 +7,13 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  BRIDGE_REVISION,
+  BRIDGE_VERSION,
   apply,
   checkIntent,
   didMutate,
   localDeny,
+  markReminded,
   mutationOutcome,
   noteToolOutcome,
   noteUserInstruction,
@@ -1440,7 +1443,8 @@ test("verification reminders distinguish missing, failed, and tasks without a ch
   assert.equal(verificationKind("cargo test | tee out", 1), null);
   assert.equal(verificationKind("cargo test 2>&1", 0), "passed");
   assert.equal(verificationKind("cargo test 2>&1 | tail", 0), null);
-  assert.equal(verificationKind("cargo test > log", 0), null);
+  assert.equal(verificationKind("cargo test > log", 0), "passed");
+  assert.equal(verificationKind("cargo test > log 2>&1", 1), "failed");
   assert.equal(verificationKind("go test -list ./...", 0), null);
   assert.equal(verificationKind("npm test -- --listTests", 0), null);
   assert.equal(verificationKind("echo 'cargo test'", 0), null);
@@ -1666,11 +1670,11 @@ test("automatic diagnostics bind observations to the current revision, exclude c
     assert.equal(call.headers["x-jev-control-token"], "fixture");
     assert.equal(call.redirect, "error");
   }
-  assert.match(await command("status"), /acceptance=incomplete.*Missing example/s);
+  assert.match(await command("status"), /acceptance=unverified.*Missing example/s);
   const response = await ctx.toolsMap.get("jev_acceptance").execute({ evidence: ["fabricated"] }, { agent: worker });
-  assert.equal(response.verdict, "incomplete");
+  assert.equal(response.verdict, "unverified");
   assert.match(response.summary, /inspect file/);
-  const counts = /defect=0  missing=1  uncertain=0  Incomplete evidence or coverage does not establish a defect/;
+  const counts = /failed=0  unverified=1  not_applicable=0  Incomplete evidence or coverage does not establish a defect/;
   assert.match(response.summary, counts);
   assert.match(await command("status"), counts);
   assert.deepEqual(calls.at(-1).evidence, accepted.evidence);
@@ -1886,7 +1890,7 @@ test("checkpoint resumes the same task across compaction and disposal without ce
   assert.deepEqual(calls.at(-1).evidence.map(e => e.text), ["example\nfresh after resume"]);
   assert.equal(calls.filter(c => c.kind === "triage").length, 1);
   dispose();
-  assert.match(await command("status"), /historical acceptance=pass/);
+  assert.match(await command("status"), /historical acceptance=verified/);
   dispose();
   await step("Continue with a different change", 1, worker, 3);
   await stop();
@@ -2035,10 +2039,13 @@ test("acceptance distinguishes observed defects from uncertainty without changin
   await step("Run checks");
   await stop();
   const response = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
-  assert.equal(response.verdict, "incomplete");
-  assert.deepEqual(response.findings, items);
+  assert.equal(response.verdict, "unverified");
+  assert.deepEqual(response.findings.map(({ status, item }) => ({ status, item })), [
+    { status: "failed", item: "Add example" },
+    { status: "unverified", item: "Run tests" },
+  ]);
   for (const text of [await command("status"), response.summary]) {
-    assert.match(text, /defect=1  missing=0  uncertain=1/);
+    assert.match(text, /failed=1  unverified=1  not_applicable=0/);
     assert.doesNotMatch(text, /does not establish a defect/);
   }
 });
@@ -2220,4 +2227,144 @@ test("a plain 2>&1 verifier proves, a piped one does not", async (t) => {
   await run("bash", { command: "cargo test 2>&1 | tail" }, "all green", { exitCode: 0 });
   await stop();
   assert.equal(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.length, 0);
+});
+
+
+test("reminders skip read-only sessions and fresh checks and stay bounded", () => {
+  const readOnly = noteToolOutcome(noteUserInstruction("Run node verify.mjs"), {
+    name: "read", isError: false,
+  });
+  assert.equal(reminderForStop(readOnly), null);
+
+  const edited = noteToolOutcome(noteUserInstruction("Run node verify.mjs"), {
+    name: "edit", isError: false,
+  });
+  const passed = noteToolOutcome(edited, {
+    name: "bash", command: "node verify.mjs", exitCode: 0, isError: false,
+  });
+  assert.equal(passed.verification, "passed");
+  assert.equal(reminderForStop(passed), null);
+
+  // A passing check after an edit satisfies the request; a later mutation
+  // makes it stale again and can still remind once.
+  const staleAfterPass = noteToolOutcome(noteUserInstruction("Run node verify.mjs"), {});
+  assert.equal(reminderForStop(staleAfterPass), null);
+  const changed = noteToolOutcome(passed, { name: "bash", command: "touch out.txt", exitCode: 0 });
+  const missing = reminderForStop(changed);
+  assert.equal(missing.kind, "missing");
+  assert.equal(reminderForStop(markReminded(changed, missing.kind)), null);
+
+  let state = noteToolOutcome(noteUserInstruction("fix the build"), {
+    name: "bash", command: "cargo test", exitCode: 2, isError: true,
+  });
+  let count = 0;
+  for (let i = 0; i < 5; i++) {
+    const reminder = reminderForStop(state);
+    if (!reminder) break;
+    count += 1;
+    state = { ...markReminded(state, reminder.kind), remindedFailure: "", failedCommand: `cargo test ${i}` };
+  }
+  assert.equal(count, 2);
+  assert.equal(reminderForStop(state), null);
+});
+
+test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, cancellation and next step", async (t) => {
+  isolatedDiagnostics(t);
+  const worker = agent("observe");
+  const ctx = makeCtx();
+  const diagnoses = [];
+  const traces = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/jev/config") {
+      return Response.json({
+        workflow_mode: "advisory", automatic_diagnostics: true,
+        proxy_version: "0.2.1", proxy_revision: "817f040",
+      });
+    }
+    const body = JSON.parse(init.body);
+    if (path === "/jev/diagnose") {
+      diagnoses.push(body);
+      if (body.kind === "triage") return Response.json(extracted);
+      if (body.kind === "plan_review") {
+        return Response.json({
+          status: "incomplete", summary: body.plan === "Edit and verify" ? "first gap" : "second gap",
+        });
+      }
+      return Response.json({ status: "pass", items: [] });
+    }
+    if (path === "/jev/diagnostic-event") {
+      traces.push(body);
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({});
+  });
+  apply(ctx, {
+    baseURL: "http://127.0.0.1:9999", controlToken: "fixture", verificationReminders: false,
+    metadata: {
+      model: "deepseek-v4.1-flash", reasoning_effort: "high",
+      compaction: { thresholdRatio: 0.25, retainTokens: 64000, maxTokens: 16384 },
+      pruner: { thresholdChars: 1_000_000_000, headChars: 4096, tailChars: 1024 },
+      profile: "headless",
+    },
+  });
+  const hook = (name, ...args) => ctx.hooks.get(name)(...args);
+  const step = (text, number = 1, turn = 1) => hook("agent/pre-step", {
+    agent: worker,
+    messages: text ? [{ source: { kind: "user" }, content: text }] : [],
+    step: number, turn,
+  }, () => ({ kind: "enter", messages: text ? [{ source: { kind: "user" }, content: text }] : [] }));
+  await step("Add example and run tests", 1, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  const planCall = diagnoses.find((call) => call.kind === "plan_review");
+  assert.ok(planCall?.diagnostic_id);
+  assert.equal(BRIDGE_VERSION, "0.2.1");
+  assert.equal(planCall.metadata.bridge_version, "0.2.1");
+  assert.equal(planCall.metadata.bridge_revision, BRIDGE_REVISION);
+  assert.match(BRIDGE_REVISION, /^[0-9a-f]+(?:-dirty)?$|^unknown$/);
+  assert.equal(planCall.metadata.model, "deepseek-v4.1-flash");
+  assert.equal(planCall.metadata.reasoning_effort, "high");
+  assert.equal(planCall.metadata.compaction.retainTokens, 64000);
+  assert.equal(planCall.metadata.pruner.thresholdChars, 1_000_000_000);
+  assert.equal(planCall.metadata.workflow_mode, "advisory");
+  assert.ok(diagnoses.every((call) => call.diagnostic_id === planCall.diagnostic_id || /^diag-/.test(call.diagnostic_id)));
+
+  // A second real plan review overwrites the first undelivered notice.
+  const tool = { name: "exit_plan_mode", agent: worker, arguments: { plan: "Second plan" }, callId: "plan-2" };
+  await hook("tools/execute", tool, () => undefined);
+  await hook("tools/post-execute", tool, { isError: false, content: [] }, async () => ({}));
+  hook("tools/result", tool, { isError: false, content: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const delivered = await step("", 2, 1);
+  assert.equal(delivered.messages.length, 1);
+  assert.match(delivered.messages[0].content[0].text, /Plan review: second gap/);
+  await step("", 3, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  const events = traces.map((entry) => entry.event);
+  for (const event of ["trigger", "request", "verdict", "notice_set", "notice_overwritten",
+    "notice_delivered", "next_step"]) {
+    assert.ok(events.includes(event), `missing ${event} in ${events.join(",")}`);
+  }
+  const overwritten = traces.find((entry) => entry.event === "notice_overwritten");
+  assert.match(overwritten.reason, /replaced_by:plan_review/);
+  const secondPlan = diagnoses.filter((call) => call.kind === "plan_review").at(-1);
+  const nextStep = traces.find((entry) => entry.event === "next_step");
+  assert.equal(nextStep.diagnostic_id, secondPlan.diagnostic_id);
+  assert.ok(traces.every((entry) => entry.metadata?.model === "deepseek-v4.1-flash"));
+
+  // Cancellation records its reason and the diagnostic id that owned the notice.
+  const third = { name: "exit_plan_mode", agent: worker, arguments: { plan: "Third plan" }, callId: "plan-3" };
+  await hook("tools/execute", third, () => undefined);
+  await hook("tools/post-execute", third, { isError: false, content: [] }, async () => ({}));
+  hook("tools/result", third, { isError: false, content: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "off" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cancelled = traces.find((entry) => entry.event === "notice_cancelled");
+  assert.ok(cancelled);
+  assert.equal(cancelled.reason, "command_off");
+  assert.match(cancelled.diagnostic_id, /^diag-/);
 });

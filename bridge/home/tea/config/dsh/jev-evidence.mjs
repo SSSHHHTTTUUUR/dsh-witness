@@ -10,40 +10,113 @@ const verifiers = new WeakMap();
 const terms = text => new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
 
 // Rank independently for each obligation, so repeated inspections of one
-// feature cannot evict the only result for another. Common terms carry less
-// weight. Break ties in favor of checks, then newer results.
+// feature cannot evict the only result for another. Coverage of unique
+// targets comes first, then recency (the newest observations), with
+// informativeness (a passing verifier or a richer result) breaking ties.
 function ranked(entries, targets) {
-  const recent = [...entries].reverse();
-  const checksFirst = recent.sort((a, b) => Number(verifiers.has(b)) - Number(verifiers.has(a)));
-  const words = checksFirst.map(e => terms(e.text));
+  const indexed = entries.map((entry, index) => ({
+    entry,
+    index,
+    check: verifiers.has(entry),
+    words: terms(entry.text),
+    size: Buffer.byteLength(String(entry.text || "")),
+  }));
   const counts = new Map();
-  for (const set of words) {
-    for (const word of set) counts.set(word, (counts.get(word) || 0) + 1);
+  for (const item of indexed) {
+    for (const word of item.words) counts.set(word, (counts.get(word) || 0) + 1);
   }
-  const picked = new Set();
   const anchors = [];
-  // Preserve every failed observation, including a piped verifier whose
-  // exit status is not proof, even when it has no lexical overlap.
-  for (const e of checksFirst) if (!e.ok) picked.add(e);
+  const picked = new Set();
   for (const target of targets) {
     const wanted = terms(target);
-    let best, highest = 0;
-    for (const [i, set] of words.entries()) {
+    let best;
+    let bestScore = 0;
+    let bestKey = null;
+    const successes = [];
+    for (const item of indexed) {
       let score = 0;
-      for (const word of wanted) if (set.has(word)) score += 1 / counts.get(word);
-      if (score > highest) {
-        best = checksFirst[i];
-        highest = score;
+      for (const word of wanted) if (item.words.has(word)) score += 1 / counts.get(word);
+      if (score <= 0) continue;
+      // Ties prefer a successful confirmation over a failure, then a check,
+      // then the newer observation, then the richer one. A failed observation
+      // may rank strongly for a requirement, but it must never evict a
+      // successful confirmation that matches the same requirement.
+      const key = [score, item.check ? 1 : 0, item.index, item.size];
+      if (!best || compareKeys(key, bestKey) > 0) {
+        best = item.entry;
+        bestScore = score;
+        bestKey = key;
+      }
+      if (item.entry.ok) successes.push({ entry: item.entry, key });
+    }
+    successes.sort((left, right) => compareKeys(right.key, left.key));
+    // Keep every successful confirmation matching the requirement, not just
+    // the newest one: repeated passing checks must not be pushed out by newer
+    // failures when the item cap is tight.
+    let addedSuccess = false;
+    for (const success of successes) {
+      if (!picked.has(success.entry)) {
+        picked.add(success.entry);
+        anchors.push(success.entry);
+        addedSuccess = true;
       }
     }
-    if (best && !picked.has(best)) {
+    if (!addedSuccess && best && bestScore > 0 && !picked.has(best)) {
       picked.add(best);
       anchors.push(best);
     }
   }
-  for (const e of checksFirst) if (!e.ok) picked.add(e);
-  for (const e of checksFirst) picked.add(e);
-  return { anchors, order: [...picked] };
+  const anchorSet = new Set(anchors);
+  const byRecency = (a, b) => b.index - a.index;
+  const failures = indexed.filter(item => !item.entry.ok && !anchorSet.has(item.entry))
+    .sort(byRecency).map(item => item.entry);
+  const failureSet = new Set(failures);
+  const checks = indexed.filter(item => item.check && !anchorSet.has(item.entry) &&
+      !failureSet.has(item.entry)).sort(byRecency).map(item => item.entry);
+  const rest = indexed.filter(item => !anchorSet.has(item.entry) &&
+      !failureSet.has(item.entry) && !verifiers.has(item.entry))
+    .sort((a, b) => byRecency(a, b) || b.size - a.size).map(item => item.entry);
+  const order = [];
+  const seen = new Set();
+  for (const entry of [...anchors, ...failures, ...checks, ...rest]) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    order.push(entry);
+  }
+  return { anchors, order };
+}
+
+function compareKeys(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+// Fairly distribute a byte budget across entries in priority order. Every
+// active entry gets an equal share, shorter entries release their unused
+// bytes to the next round, and each record keeps at most 2,000 bytes.
+function allocateBytes(entries, budget) {
+  const alloc = new Map(entries.map(entry => [entry, 0]));
+  const desired = entry => Math.min(2000, Buffer.byteLength(String(entry.text || "")));
+  const room = entry => Math.max(0, desired(entry) - alloc.get(entry));
+  let remaining = Math.max(0, budget);
+  let active = entries.filter(entry => desired(entry) > 0);
+  while (remaining > 0 && active.length > 0) {
+    const share = Math.floor(remaining / active.length);
+    if (share <= 0) break;
+    let used = 0;
+    for (const entry of active) {
+      const add = Math.min(room(entry), share);
+      if (add <= 0) continue;
+      alloc.set(entry, alloc.get(entry) + add);
+      used += add;
+    }
+    remaining -= used;
+    if (used === 0) break;
+    active = active.filter(entry => room(entry) > 0);
+  }
+  return alloc;
 }
 
 // A per-record cap keeps every obligation visible when a task has many wide
@@ -90,55 +163,79 @@ export function clipExcerpt(value, max) {
   return head + marker + tail;
 }
 
+function checkScope(entry) {
+  const scope = { ...entry.scope };
+  delete scope.command;
+  return JSON.stringify([stableValue(scope), entry.revision ?? null]);
+}
+
 export function recordEvidence(task, entry, command = "") {
-  const check = command && digest(command);
+  const check = command && digest(command.trim());
   // A failed or empty rerun supersedes the old success too.
-  if (check) task.evidence = task.evidence.filter(e => verifiers.get(e) !== check);
+  if (check) task.evidence = task.evidence.filter(e => verifiers.get(e) !== check ||
+    (entry && (checkScope(e) !== checkScope(entry) || e.requirement_id !== entry.requirement_id)));
   if (!entry) return;
   if (check) verifiers.set(entry, check);
   task.evidence = task.evidence.filter(e =>
-    e.tool !== entry.tool || e.text !== entry.text || e.ok !== entry.ok || verifiers.get(e) !== (check || undefined));
+    e.tool !== entry.tool || e.text !== entry.text || e.ok !== entry.ok ||
+    e.requirement_id !== entry.requirement_id || checkScope(e) !== checkScope(entry) ||
+    verifiers.get(e) !== (check || undefined));
   task.evidence.push(entry);
   // Compact in batches for long sessions. Preserve obligation matches and
   // verification results ahead of unrelated reads, even at the memory cap.
   if (task.evidence.length > 256) {
     const keep = new Set(ranked(task.evidence, task.requirements).order.slice(0, 192));
+    if (task.funnel) task.funnel.evicted_budget += task.evidence.length - keep.size;
     task.evidence = task.evidence.filter(e => keep.has(e));
   }
 }
 
 export function selectEvidence(task, items = [], kind = "acceptance") {
   const targets = items.length ? items : task.requirements;
-  if (task.evidence.length <= 12) return task.evidence;
+  const wide = ["acceptance", "review", "fact_check"].includes(kind);
+  const hardLimit = wide ? 24 : 12;
+  if (!task.evidence || task.evidence.length === 0) return [];
   const { anchors, order } = ranked(task.evidence, targets.length ? targets : [task.goal]);
-  const failed = order.filter((entry) => !entry.ok);
-  const limit = ["acceptance", "review", "fact_check"].includes(kind)
-    ? Math.min(24, Math.max(12, targets.length + Math.min(failed.length, 12))) : 12;
-  // Reserve one bounded excerpt for every obligation before optional records,
-  // so 24 wide observations cannot consume the budget in input order.
-  const slots = Math.max(1, Math.min(limit, targets.length || 1));
-  const reserve = Math.min(2000, Math.max(320, Math.floor(24_000 / slots)));
-  let bytes = 24_000;
-  const selected = new Map();
-  const add = (entry, cap) => {
-    if (selected.has(entry) || bytes <= 0) return;
-    const text = clipExcerpt(entry.text, Math.min(2000, cap, bytes));
-    if (!text) return;
-    selected.set(entry, text);
-    bytes -= Buffer.byteLength(text);
+  const failed = order.filter(entry => !entry.ok);
+  // Keep the historical dynamic acceptance cap, but never above the proxy
+  // contract: 24 for evidence-backed decisions, 12 for context/course check.
+  const limit = wide
+    ? Math.min(hardLimit, Math.max(12, targets.length + Math.min(failed.length, 12)))
+    : hardLimit;
+  const chosen = [];
+  const seen = new Set();
+  const add = entry => {
+    if (chosen.length >= limit || seen.has(entry)) return;
+    seen.add(entry);
+    chosen.push(entry);
   };
-  // A passing anchor must not evict the only failed check. Failed checks
-  // come first; if there are many, each still gets a bounded head+tail.
-  const failedCap = Math.min(2000, Math.max(320, Math.floor(24_000 / Math.max(1, failed.length))));
-  for (const entry of failed.slice(0, limit)) add(entry, failedCap);
-  for (const entry of anchors.slice(0, limit)) add(entry, reserve);
-  for (const entry of order) {
-    if (selected.size >= limit) break;
-    add(entry, 2000);
+  // Coverage of unique requirements first; failed checks next so a passing
+  // anchor cannot hide a contradiction; then recency/informativeness order.
+  for (const entry of anchors) add(entry);
+  for (const entry of order) add(entry);
+  if (chosen.length === 0) return [];
+
+  // Anchors get the first claim on the 24KB budget, distributed fairly among
+  // them so 24 wide observations each retain a bounded citation. Remaining
+  // bytes go to failures and other recent observations, again fairly.
+  const anchorSet = new Set(anchors.filter(entry => chosen.includes(entry)));
+  const priorityAnchors = chosen.filter(entry => anchorSet.has(entry));
+  const priorityOthers = chosen.filter(entry => !anchorSet.has(entry));
+  const anchorAlloc = allocateBytes(priorityAnchors, 24_000);
+  const anchorUsed = [...anchorAlloc.values()].reduce((sum, n) => sum + n, 0);
+  const otherAlloc = allocateBytes(priorityOthers, 24_000 - anchorUsed);
+  const selected = new Map();
+  for (const entry of priorityAnchors) {
+    const bytes = anchorAlloc.get(entry) || 0;
+    if (bytes > 0) selected.set(entry, clipExcerpt(entry.text, bytes));
   }
-  return task.evidence.filter(e => selected.has(e)).map(e => {
-    const text = selected.get(e);
-    return text === e.text ? e : { ...e, text };
+  for (const entry of priorityOthers) {
+    const bytes = otherAlloc.get(entry) || 0;
+    if (bytes > 0) selected.set(entry, clipExcerpt(entry.text, bytes));
+  }
+  return task.evidence.filter(entry => selected.has(entry)).map(entry => {
+    const text = selected.get(entry);
+    return text === entry.text ? entry : { ...entry, text };
   });
 }
 
@@ -158,6 +255,11 @@ function snapshot(task) {
   if (task.off === true) return { off: true };
   const { goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
     phase, classification, planStatus, course, finished, progress, turn, pendingWriter } = task;
+  const continuations = Number.isSafeInteger(task.continuations) ? Math.max(0, Math.min(task.continuations, 8)) : 0;
+  const limitation = typeof task.limitation === "string" && task.limitation.trim()
+    ? clipBytes(task.limitation, 512) : null;
+  const requirementSpecs = Array.isArray(task.requirementSpecs)
+    ? task.requirementSpecs.slice(0, 24) : [];
   const pendingWriters = task.jobs
     ? Array.from(task.jobs).filter(([, job]) => job?.mayWrite).map(([id]) => id)
       .filter((id) => typeof id === "string" && id.length <= 128).slice(0, 64)
@@ -170,7 +272,7 @@ function snapshot(task) {
   };
   return { goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
     phase, classification, planStatus, course, finished, progress, turn, pendingWriter,
-    pendingWriters, historicalCount, outcome };
+    pendingWriters, historicalCount, continuations, limitation, requirementSpecs, outcome };
 }
 
 const counter = n => Number.isSafeInteger(n) && n >= 0;
@@ -183,6 +285,14 @@ function valid(task) {
     (task.workerPlan == null || bounded(task.workerPlan, 8000)) &&
     [task.revision, task.seq, task.sourceRevision, task.historicalCount].every(counter) &&
     (task.turn == null || counter(task.turn)) &&
+    (task.continuations == null || (counter(task.continuations) && task.continuations <= 8)) &&
+    (task.limitation == null || bounded(task.limitation, 512)) &&
+    (task.requirementSpecs == null || (Array.isArray(task.requirementSpecs) && task.requirementSpecs.length <= 24 &&
+      task.requirementSpecs.every(spec => spec && typeof spec === "object" &&
+        bounded(String(spec.id || ""), 128) && bounded(String(spec.kind || ""), 64) &&
+        bounded(String(spec.text || ""), 1600) && bounded(String(spec.condition || ""), 1600) &&
+        (spec.members == null || (Array.isArray(spec.members) && spec.members.length <= 24 &&
+          spec.members.every(member => typeof member === "string" && bounded(member, 1600))))))) &&
     (task.pendingWriter == null || typeof task.pendingWriter === "boolean") &&
     (task.pendingWriters == null || (Array.isArray(task.pendingWriters) &&
       task.pendingWriters.length <= 64 && task.pendingWriters.every(id => typeof id === "string" && id.length <= 128))) &&
@@ -258,6 +368,213 @@ export function removeDiagnostic(headers) {
   } catch (error) {
     return error.code === "ENOENT";
   }
+}
+
+// ---------------------------------------------------------------------------
+// P1: structured requirements, addressable evidence, targeted invalidation
+// and deterministic prechecks. These exports are additive; advisory mode keeps
+// its historical behavior until experimental-review opts in.
+
+const REQUIREMENT_KINDS = new Set([
+  "required", "alternative", "sequence", "conditional", "prohibition", "verifiable_outcome",
+]);
+const EVIDENCE_STATUSES = new Set([
+  "verified", "failed", "unverified", "not_applicable", "unavailable", "stale",
+]);
+const CODE_FILE = /\.(?:rs|js|mjs|cjs|ts|tsx|jsx|py|go|java|kt|kts|swift|c|cc|cpp|h|hpp|sh|bash|zsh|nix)$/i;
+const DOC_FILE = /(?:^|\/)(?:docs?\/|readme|changelog|notes?|.*\.(?:md|mdx|rst|txt|adoc)$)/i;
+const CONFIG_FILE = /(?:^|\/)(?:cargo\.(?:toml|lock)|package(?:-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|requirements[^/]*\.txt|go\.(?:mod|sum)|flake\.lock)$/i;
+const TEST_FILE = /(?:^|\/)(?:tests?\/|__tests__\/|.*\.(?:test|spec)\.[a-z0-9]+$)/i;
+
+function kindAlias(value) {
+  const key = String(value || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
+  const map = {
+    required: "required", must: "required", obligation: "required", mandatory: "required",
+    alternative: "alternative", or: "alternative", any: "alternative", any_of: "alternative", one_of: "alternative", choice: "alternative",
+    sequence: "sequence", ordered: "sequence", order: "sequence", before: "sequence", sequence_requirement: "sequence",
+    conditional: "conditional", condition: "conditional", if: "conditional", when: "conditional", unless: "conditional",
+    prohibition: "prohibition", prohibited: "prohibition", forbidden: "prohibition", must_not: "prohibition", negative: "prohibition",
+    verifiable_outcome: "verifiable_outcome", verifiable: "verifiable_outcome", outcome: "verifiable_outcome", result: "verifiable_outcome", observable_outcome: "verifiable_outcome",
+  };
+  return map[key] || null;
+}
+
+function splitAlternatives(text) {
+  const parts = String(text || "").split(/\s+(?:or|либо)\s+/i).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 2) return [];
+  parts[0] = parts[0].replace(/^(?:either|one of)\s+/i, "").trim();
+  return parts;
+}
+
+function splitSequence(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const normalized = raw.replace(/\b(?:first|then|next|finally)\b/gi, "\n");
+  let parts = normalized.split(/\n+|;\s*|\s*->\s*|\s+then\s+/i).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 2) {
+    const before = raw.match(/^(.+?)\s+(?:must\s+)?before\s+(.+)$/i);
+    if (before) parts = [before[1].trim(), before[2].trim()];
+    const after = raw.match(/^(.+?)\s+(?:must\s+)?after\s+(.+)$/i);
+    if (after) parts = [after[2].trim(), after[1].trim()];
+  }
+  return parts;
+}
+
+function inferRequirementKind(text) {
+  const raw = String(text || "").trim();
+  if (/^(?:if|when|unless)\b/i.test(raw)) return "conditional";
+  if (/^(?:do not|don't|dont|never|avoid|prohibit|forbid|must not|should not)\b/i.test(raw)) return "prohibition";
+  if (/\b(?:either|one of)\b/i.test(raw) || /\s(?:or|либо)\s/i.test(raw)) return "alternative";
+  if (/\b(?:before|after|only after|then|sequence|order|first)\b/i.test(raw) &&
+      /\b(?:then|before|after|only after|first|sequence|order)\b/i.test(raw)) return "sequence";
+  if (/\b(?:verify|verified|confirm|ensure|ensure that|outcome|calculated|calculation|apply|visible|rendered|artifact|output matches)\b/i.test(raw)) {
+    return "verifiable_outcome";
+  }
+  return "required";
+}
+
+export function normalizeRequirements(raw) {
+  const list = Array.isArray(raw) ? raw
+    : raw && typeof raw === "object"
+      ? (Array.isArray(raw.requirements) ? raw.requirements : Array.isArray(raw.items) ? raw.items : [])
+      : typeof raw === "string" ? [raw] : [];
+  const out = [];
+  const used = new Set();
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index];
+    const obj = typeof item === "string" ? { text: item }
+      : item && typeof item === "object" && !Array.isArray(item) ? item : null;
+    if (!obj) continue;
+    const text = String(obj.text ?? obj.requirement ?? obj.description ?? obj.title ?? "").trim();
+    if (!text) continue;
+    let id = String(obj.id ?? obj.requirement_id ?? `r${index + 1}`).trim().replace(/[^A-Za-z0-9._-]+/g, "_") || `r${index + 1}`;
+    if (used.has(id)) {
+      let suffix = 2;
+      while (used.has(`${id}_${suffix}`)) suffix += 1;
+      id = `${id}_${suffix}`;
+    }
+    used.add(id);
+    const kind = kindAlias(obj.kind ?? obj.type ?? obj.relation) || inferRequirementKind(text);
+    let members = [];
+    for (const key of ["members", "options", "alternatives", "steps", "order", "sequence"]) {
+      if (Array.isArray(obj[key])) {
+        members = obj[key].map(value => String(typeof value === "string" ? value : value?.text ?? value?.description ?? "").trim()).filter(Boolean);
+        if (members.length) break;
+      } else if (typeof obj[key] === "string" && obj[key].trim()) {
+        members = obj[key].split(/\s*;\s*|\s*->\s*/).map(part => part.trim()).filter(Boolean);
+        if (members.length) break;
+      }
+    }
+    if (!members.length && kind === "alternative") members = splitAlternatives(text);
+    if (!members.length && kind === "sequence") members = splitSequence(text);
+    let condition = String(obj.condition ?? obj.if ?? obj.when ?? "").trim();
+    if (!condition && kind === "conditional") {
+      const match = text.match(/^(?:if|when|unless)\s+([^,]+?)(?:,|\s+then\b)/i);
+      condition = match ? match[1].trim() : text;
+    }
+    out.push({
+      id, kind, text, members, condition,
+      verifiable: kind === "verifiable_outcome" || obj.verifiable === true,
+      required: obj.required !== false,
+      sourceIndex: index,
+    });
+  }
+  return out;
+}
+
+function pathFromValue(value) {
+  const text = String(value || "");
+  const match = text.match(/(?:^|[\s"'`(=])((?:~|\.{0,2}\/)?[A-Za-z0-9_@.+/-]+\.(?:rs|js|mjs|cjs|ts|tsx|jsx|py|go|java|kt|swift|c|cc|cpp|h|hpp|sh|bash|zsh|nix|md|mdx|rst|txt|toml|json|lock|yaml|yml|html|css|vue))(?=$|[\s"'`),;:])/);
+  return match ? match[1] : "";
+}
+
+export function classifyEvidenceScope(entry) {
+  const tool = String(entry?.tool || "").toLowerCase();
+  const text = String(entry?.text || "");
+  const command = String(entry?.command || entry?.scope?.command || "");
+  const hint = entry?.scope && typeof entry.scope === "object" ? entry.scope : null;
+  const explicitPath = String(entry?.path || entry?.scope?.path || "");
+  if (hint?.kind) return { ...hint };
+  if (["gui", "screenshot", "computer", "browser", "desktop", "window", "click", "screen"].some(name => tool.includes(name)) ||
+      /\b(?:gui|screenshot|dialog|button|window|applied|rendered)\b/i.test(text) && !/\b(?:cargo|pytest|go test|node --test)\b/.test(command)) {
+    return { kind: "gui", target: text.slice(0, 120) || tool || "gui" };
+  }
+  if (tool === "bash" || tool === "shell" || tool === "exec" || tool === "terminal") {
+    if (/\b(?:curl|wget)\b|https?:\/\//i.test(command) ||
+        (/\b(?:api|catalog|models?)\b/i.test(command) && /\b(?:api|catalog|models?|opencode-go)\b/i.test(text))) {
+      return { kind: "remote_api", resource: /catalog|opencode-go/i.test(command + " " + text) ? "model_catalog" : "remote_api" };
+    }
+    if (/\bgit\b/.test(command) || /\bgit\b/.test(text)) return { kind: "git", resource: "git" };
+    if (/\b(?:cargo\s+(?:test|check|clippy|build|nextest)|pytest|npm\s+test|pnpm\s+test|yarn\s+test|go\s+test|make\s+(?:test|check)|node\s+--test|node\s+verify\.mjs|check-local\.sh)\b/i.test(command) ||
+        /\[exit\s+[01]\]/.test(text) && /\b(?:test|check|passed|failed)\b/i.test(text)) {
+      return { kind: "local_check", resource: "code", command: command.slice(0, 240), path: explicitPath || pathFromValue(command) };
+    }
+    if (/\bpython[0-9.]*\s+(?:-c|-|<<)/.test(command) || /^python[0-9.]*\b/.test(command)) {
+      return { kind: "local_read", resource: "python", command: command.slice(0, 240), path: explicitPath || pathFromValue(command) };
+    }
+    const path = explicitPath || pathFromValue(command) || pathFromValue(text);
+    if (path) return { kind: "local_file", path };
+    if (/\b(?:black|ruff|rustfmt|gofmt|prettier)\b/.test(command) || /\bcargo\s+update\b/.test(command)) {
+      return { kind: "local_file", path: explicitPath || pathFromValue(command) || "" };
+    }
+    return { kind: "observation", tool };
+  }
+  if (["edit", "write", "apply_patch", "applypatch", "notebookedit", "str_replace_editor"].includes(tool) ||
+      /(?:^|[_-])(?:write|edit|create|delete|remove|move|rename|patch)(?:$|[_-])/.test(tool)) {
+    const path = explicitPath || pathFromValue(text) || String(entry?.tool_input?.path || entry?.tool_input?.file_path || "");
+    return { kind: "local_file", path, mutation: true };
+  }
+  if (["read", "readfile", "read_file", "readmultiplefiles", "read_multiple_files", "grep", "glob", "find", "ls", "view", "list_files", "list_directory", "search_files"].includes(tool)) {
+    const path = explicitPath || pathFromValue(text) || pathFromValue(command);
+    return { kind: "local_file", path };
+  }
+  if (["web_fetch", "web_search", "fetch_url", "read_url"].includes(tool)) return { kind: "remote_api", resource: "web" };
+  if (["read_image", "screenshot"].includes(tool)) return { kind: "gui", target: "image" };
+  if (tool === "job_output") {
+    const path = explicitPath || pathFromValue(text);
+    if (path) return { kind: "local_file", path };
+  }
+  const path = explicitPath || pathFromValue(text) || pathFromValue(command);
+  if (path) return { kind: "local_file", path };
+  return { kind: "observation", tool };
+}
+
+function evidenceFingerprint(entry) {
+  return digest([entry.tool || "", entry.text || "", entry.command || "", entry.path || ""].join("\0")).slice(0, 16);
+}
+
+export function normalizeEvidence(entry, index = 0, now = Date.now()) {
+  if (!entry || typeof entry !== "object") return null;
+  const scope = classifyEvidenceScope(entry);
+  const status = entry.status && EVIDENCE_STATUSES.has(entry.status)
+    ? entry.status
+    : entry.ok ? "verified" : "unverified";
+  // Only verified observations may support a requirement. Conditional
+  // not_applicable results and unavailable checks are outcomes, not proof.
+  const ok = status === "verified";
+  const id = String(entry.id || `e${index + 1}`);
+  const requirementId = entry.requirement_id ?? entry.requirementId ?? null;
+  return {
+    ...entry,
+    id,
+    tool: String(entry.tool || scope.kind || "observation"),
+    text: String(entry.text || ""),
+    ok,
+    status,
+    requirement_id: requirementId == null || requirementId === "" ? null : String(requirementId),
+    requirement_ids: Array.isArray(entry.requirement_ids)
+      ? entry.requirement_ids.map(String)
+      : requirementId ? [String(requirementId)] : [],
+    source: String(entry.source || scope.kind || entry.tool || "observation"),
+    scope,
+    timestamp: entry.timestamp ?? entry.ts ?? now,
+    revision: entry.revision ?? null,
+    fingerprint: String(entry.fingerprint || evidenceFingerprint(entry)),
+    artifact: entry.artifact ?? entry.artifactPath ?? null,
+    reason: String(entry.reason || (ok ? "observed_success" : "observation_failed")),
+    selected_reason: entry.selected_reason || "",
+    discarded_reason: entry.discarded_reason || "",
+  };
 }
 
 export function isPythonInvocation(command) {
@@ -378,100 +695,442 @@ function isReadOnlyPython(command) {
   return isReadOnlyPythonCommand(command);
 }
 
-function kindAlias(value) {
-  const key = String(value || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
-  const map = {
-    required: "required", must: "required", obligation: "required", mandatory: "required",
-    alternative: "alternative", or: "alternative", any: "alternative", any_of: "alternative", one_of: "alternative", choice: "alternative",
-    sequence: "sequence", ordered: "sequence", order: "sequence", before: "sequence", sequence_requirement: "sequence",
-    conditional: "conditional", condition: "conditional", if: "conditional", when: "conditional", unless: "conditional",
-    prohibition: "prohibition", prohibited: "prohibition", forbidden: "prohibition", must_not: "prohibition", negative: "prohibition",
-    verifiable_outcome: "verifiable_outcome", verifiable: "verifiable_outcome", outcome: "verifiable_outcome", result: "verifiable_outcome", observable_outcome: "verifiable_outcome",
-  };
-  return map[key] || null;
-}
-
-function splitAlternatives(text) {
-  const parts = String(text || "").split(/\s+(?:or|либо)\s+/i).map(part => part.trim()).filter(Boolean);
-  if (parts.length < 2) return [];
-  parts[0] = parts[0].replace(/^(?:either|one of)\s+/i, "").trim();
-  return parts;
-}
-
-function splitSequence(text) {
-  const raw = String(text || "").trim();
-  if (!raw) return [];
-  const normalized = raw.replace(/\b(?:first|then|next|finally)\b/gi, "\n");
-  let parts = normalized.split(/\n+|;\s*|\s*->\s*|\s+then\s+/i).map(part => part.trim()).filter(Boolean);
-  if (parts.length < 2) {
-    const before = raw.match(/^(.+?)\s+(?:must\s+)?before\s+(.+)$/i);
-    if (before) parts = [before[1].trim(), before[2].trim()];
-    const after = raw.match(/^(.+?)\s+(?:must\s+)?after\s+(.+)$/i);
-    if (after) parts = [after[2].trim(), after[1].trim()];
-  }
-  return parts;
-}
-
-function inferRequirementKind(text) {
-  const raw = String(text || "").trim();
-  if (/^(?:if|when|unless)\b/i.test(raw)) return "conditional";
-  if (/^(?:do not|don't|dont|never|avoid|prohibit|forbid|must not|should not)\b/i.test(raw)) return "prohibition";
-  if (/\b(?:either|one of)\b/i.test(raw) || /\s(?:or|либо)\s/i.test(raw)) return "alternative";
-  if (/\b(?:before|after|only after|then|sequence|order|first)\b/i.test(raw) &&
-      /\b(?:then|before|after|only after|first|sequence|order)\b/i.test(raw)) return "sequence";
-  if (/\b(?:verify|verified|confirm|ensure|ensure that|outcome|calculated|calculation|apply|visible|rendered|artifact|output matches)\b/i.test(raw)) {
-    return "verifiable_outcome";
-  }
-  return "required";
-}
-
-export function normalizeRequirements(raw) {
-  const list = Array.isArray(raw) ? raw
-    : raw && typeof raw === "object"
-      ? (Array.isArray(raw.requirements) ? raw.requirements : Array.isArray(raw.items) ? raw.items : [])
-      : typeof raw === "string" ? [raw] : [];
-  const out = [];
-  const used = new Set();
-  for (let index = 0; index < list.length; index += 1) {
-    const item = list[index];
-    const obj = typeof item === "string" ? { text: item }
-      : item && typeof item === "object" && !Array.isArray(item) ? item : null;
-    if (!obj) continue;
-    const text = String(obj.text ?? obj.requirement ?? obj.description ?? obj.title ?? "").trim();
-    if (!text) continue;
-    let id = String(obj.id ?? obj.requirement_id ?? `r${index + 1}`).trim().replace(/[^A-Za-z0-9._-]+/g, "_") || `r${index + 1}`;
-    if (used.has(id)) {
-      let suffix = 2;
-      while (used.has(`${id}_${suffix}`)) suffix += 1;
-      id = `${id}_${suffix}`;
+export function mutationImpact(event = {}) {
+  const tool = String(event.tool || event.name || "").toLowerCase();
+  const command = String(event.command || "");
+  const paths = [event.path, ...(Array.isArray(event.paths) ? event.paths : [])].filter(Boolean).map(String);
+  const detectedPath = paths[0] || pathFromValue(command);
+  if (tool === "bash" || tool === "shell" || tool === "exec" || tool === "terminal") {
+    const redirectTargets = [];
+    for (const match of command.matchAll(/(?:^|[^\d&>])>{1,2}\s*(?!&)([^\s;|&)]+)/g)) {
+      redirectTargets.push(String(match[1]).replace(/^['"]|['"]$/g, ""));
     }
-    used.add(id);
-    const kind = kindAlias(obj.kind ?? obj.type ?? obj.relation) || inferRequirementKind(text);
-    let members = [];
-    for (const key of ["members", "options", "alternatives", "steps", "order", "sequence"]) {
-      if (Array.isArray(obj[key])) {
-        members = obj[key].map(value => String(typeof value === "string" ? value : value?.text ?? value?.description ?? "").trim()).filter(Boolean);
-        if (members.length) break;
-      } else if (typeof obj[key] === "string" && obj[key].trim()) {
-        members = obj[key].split(/\s*;\s*|\s*->\s*/).map(part => part.trim()).filter(Boolean);
-        if (members.length) break;
+    const unsafeRedirects = redirectTargets.filter(target =>
+      !(target === "/dev/null" || target.startsWith("/tmp/") || target === "log" ||
+        /(?:^|\/)[^/]*\.(?:log|out|txt)$/i.test(target)));
+    if (unsafeRedirects.length) {
+      return { kind: "code_edit", reason: "redirect_target_changed", paths: unsafeRedirects };
+    }
+    if (isReadOnlyPython(command) || /^\s*(?:ls|cat|grep|head|tail|rg|pwd|stat|file|readlink|which|git\s+(?:status|diff|log|show)|python[0-9.]*\s+-\s*<<)/.test(command) && !/[>]\s*[^&\s]/.test(command)) {
+      // A read-only shell observation (including Python JSON reads) never
+      // invalidates a remote API/catalog confirmation.
+      if (!/\b(?:black|ruff)\b.*(?:--fix|-w\b)/i.test(command) && !/\bcargo\s+update\b/i.test(command) &&
+          !/(?:^|[;&]\s*)(?:rm|mv|cp|touch|mkdir|tee|sed\s+-i)\b/.test(command)) {
+        return { kind: "read_only", reason: "read_only_shell", paths: [detectedPath].filter(Boolean) };
       }
     }
-    if (!members.length && kind === "alternative") members = splitAlternatives(text);
-    if (!members.length && kind === "sequence") members = splitSequence(text);
-    let condition = String(obj.condition ?? obj.if ?? obj.when ?? "").trim();
-    if (!condition && kind === "conditional") {
-      const match = text.match(/^(?:if|when|unless)\s+([^,]+?)(?:,|\s+then\b)/i);
-      condition = match ? match[1].trim() : text;
+    if (/\b(?:cargo\s+update|python[0-9.]*\s+-m\s+(?:black|ruff\s+.*--fix))\b/i.test(command)) {
+      return { kind: "code_edit", reason: "formatter_or_dependency_update", paths: [detectedPath || "Cargo.lock"] };
     }
-    out.push({
-      id, kind, text, members, condition,
-      verifiable: kind === "verifiable_outcome" || obj.verifiable === true,
-      required: obj.required !== false,
-      sourceIndex: index,
+    if (/\bgit\s+(?:tag|push|commit|merge|rebase)\b/.test(command)) {
+      return { kind: "git_mutation", reason: "git_mutation", paths: [detectedPath].filter(Boolean) };
+    }
+    if (/\b(?:cargo|pytest|npm|pnpm|yarn|go\s+test|make|node\s+--test|node\s+verify)\b/.test(command)) {
+      return { kind: "check", reason: "verification_command", paths: [detectedPath].filter(Boolean) };
+    }
+    if (isPythonInvocation(command)) {
+      return { kind: "code_edit", reason: "python_workspace_changed", paths: [detectedPath].filter(Boolean) };
+    }
+  }
+  if (["edit", "write", "apply_patch", "applypatch", "notebookedit", "str_replace_editor"].includes(tool) ||
+      paths.length || /\.(?:rs|js|mjs|ts|py|go|md|json|toml|lock)$/i.test(detectedPath)) {
+    const path = detectedPath || "unknown";
+    if (DOC_FILE.test(path) && !CODE_FILE.test(path)) {
+      return { kind: "docs_edit", reason: "documentation_changed", paths: [path] };
+    }
+    if (CONFIG_FILE.test(path) || CODE_FILE.test(path) || TEST_FILE.test(path)) {
+      return { kind: "code_edit", reason: "source_changed", paths: [path] };
+    }
+    return { kind: "code_edit", reason: "workspace_changed", paths: [path] };
+  }
+  if (["gui", "screenshot", "computer", "browser", "desktop", "window", "click", "screen"].some(name => tool.includes(name))) {
+    return { kind: "gui_action", reason: "gui_state_changed", paths: [] };
+  }
+  return { kind: "unknown_mutation", reason: "unclassified_mutation", paths: [detectedPath].filter(Boolean) };
+}
+
+function normalizePath(path) {
+  return String(path || "").replace(/^\.\//, "").replace(/^~\//, "").trim();
+}
+
+function sameOrRelatedPath(a, b) {
+  const left = normalizePath(a), right = normalizePath(b);
+  if (!left || !right) return false;
+  if (left === right || left.endsWith(`/${right}`) || right.endsWith(`/${left}`)) return true;
+  const leftDir = left.includes("/") ? left.slice(0, left.lastIndexOf("/")) : "";
+  const rightDir = right.includes("/") ? right.slice(0, right.lastIndexOf("/")) : "";
+  return leftDir && leftDir === rightDir && (TEST_FILE.test(left) || TEST_FILE.test(right) || CODE_FILE.test(left) && CODE_FILE.test(right));
+}
+
+function invalidatesEntry(entry, impact) {
+  const scope = entry.scope || classifyEvidenceScope(entry);
+  if (impact.kind === "read_only" || impact.kind === "check") return false;
+  if (impact.kind === "docs_edit") {
+    return scope.kind === "local_file" && DOC_FILE.test(scope.path || "") &&
+      (impact.paths.length === 0 || impact.paths.some(path => sameOrRelatedPath(scope.path, path)));
+  }
+  if (impact.kind === "code_edit") {
+    if (scope.kind === "remote_api" || scope.kind === "gui") return false;
+    if (scope.kind === "local_check") return true;
+    if (scope.kind === "local_file") {
+      const path = scope.path || "";
+      if (DOC_FILE.test(path) && !CODE_FILE.test(path)) return false;
+      return impact.paths.length === 0 || impact.paths.some(target => sameOrRelatedPath(path, target));
+    }
+    return false;
+  }
+  if (impact.kind === "gui_action") return scope.kind === "gui";
+  if (impact.kind === "git_mutation") return scope.kind === "git" || scope.kind === "local_check";
+  if (impact.kind === "unknown_mutation") {
+    return scope.kind === "local_check" || scope.kind === "local_file" && !DOC_FILE.test(scope.path || "");
+  }
+  return false;
+}
+
+export function applyAddressableMutation(task, event) {
+  if (!task) return { kind: "none", invalidated: [], kept: [] };
+  task.evidence = Array.isArray(task.evidence) ? task.evidence : [];
+  task.evidenceArchive = Array.isArray(task.evidenceArchive) ? task.evidenceArchive : [];
+  for (let index = 0; index < task.evidence.length; index += 1) {
+    const normalized = normalizeEvidence(task.evidence[index], index, task.evidence[index]?.timestamp);
+    if (normalized) {
+      const verifier = verifiers.get(task.evidence[index]);
+      if (verifier) verifiers.set(normalized, verifier);
+      task.evidence[index] = normalized;
+    }
+  }
+  const impact = mutationImpact(event);
+  const invalidated = [];
+  const kept = [];
+  if (impact.kind === "read_only" || impact.kind === "check") {
+    return { ...impact, invalidated, kept: task.evidence.map(entry => entry.id) };
+  }
+  for (const entry of task.evidence) {
+    if (entry.status === "stale") continue;
+    if (invalidatesEntry(entry, impact)) {
+      entry.status = "stale";
+      entry.ok = false;
+      entry.reason = `stale:${impact.kind}`;
+      entry.discarded_reason = `invalidated_by:${impact.reason}`;
+      invalidated.push(entry.id);
+      task.evidenceArchive.push({ id: entry.id, reason: entry.discarded_reason, requirement_id: entry.requirement_id, timestamp: Date.now() });
+    } else {
+      kept.push(entry.id);
+    }
+  }
+  if (task.evidenceArchive.length > 128) task.evidenceArchive = task.evidenceArchive.slice(-128);
+  return { ...impact, invalidated, kept };
+}
+
+const NEGATIVE_STEP = /\b(?:not (?:completed|done|passed)|did not pass|in_progress|in progress|pending|running|queued|failed|failure|aborted|cancelled)\b/i;
+const POSITIVE_STEP = /\b(?:completed|success|passed|green|done|pushed|published|merged|applied|verified)\b/i;
+
+function stepComplete(entry) {
+  if (NEGATIVE_STEP.test(entry.text) || !entry.ok) return false;
+  return POSITIVE_STEP.test(entry.text) || Number.isInteger(entry.scope.step);
+}
+
+function stepMatches(entry, req, step, index) {
+  if (entry.requirement_id && entry.requirement_id !== req.id) return false;
+  const number = entry.scope.step ?? entry.step;
+  if (number != null) return number === index && entry.requirement_id === req.id;
+  if (entry.sequence_step) return entry.sequence_step === step && entry.requirement_id === req.id;
+  // Accept a complete status line, not arbitrary words in a transcript.
+  const text = entry.text.replace(/^[^\n]+ \[exit 0\]\n/, "").trim().toLowerCase();
+  const name = step.trim().toLowerCase();
+  if (text.startsWith(name + " ")) {
+    const suffix = text.slice(name.length).trim();
+    return [NEGATIVE_STEP, POSITIVE_STEP].some(pattern => suffix.match(pattern)?.[0] === suffix);
+  }
+  // An observed Git ref or CI commit must match the exact target identifier.
+  if (entry.scope.kind !== "git") return false;
+  const ref = step.match(/\b(?:commit [a-f0-9]{7,40}|tag v?\d+(?:\.\d+)+)\b/i)?.[0];
+  return !!ref && text.split(/\s+(?:is|pushed|completed)\b/)[0].endsWith(ref.toLowerCase()) &&
+    (NEGATIVE_STEP.test(text) || POSITIVE_STEP.test(text));
+}
+
+function chronological(entries) {
+  const times = entries.map(e => new Date(e.timestamp).getTime());
+  return times.every(Number.isFinite)
+    ? entries.slice().sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))
+    : entries;
+}
+
+function checkCommand(entry) {
+  return String(entry.command || entry.scope.command ||
+    entry.text.match(/^([^\n]+?) \[exit \d+\]/)?.[1] || "").trim();
+}
+
+function checkTarget(req, entry) {
+  const command = checkCommand(entry);
+  return entry.scope.kind === "local_check" && command &&
+    req.text.replace(/^run\s+/i, "").trim() === command;
+}
+
+function typedProof(req, entry) {
+  if (entry.requirement_id !== req.id || !entry.ok || NEGATIVE_STEP.test(entry.text)) return false;
+  if (entry.scope.kind === "local_check") return checkTarget(req, entry);
+  if (entry.scope.kind === "local_file") {
+    const requested = pathFromValue(req.text);
+    return !entry.scope.mutation && !!entry.scope.path && /^(?:read|inspect)\b/i.test(req.text) &&
+      (!requested || requested === entry.scope.path);
+  }
+  if (entry.scope.kind === "local_read") return !!entry.artifact && !/^run\b/i.test(req.text);
+  if (entry.scope.kind === "git") return entry.text === req.text;
+  return !!entry.artifact && req.kind === "verifiable_outcome";
+}
+
+export function evaluateStructuredRequirements(rawRequirements, rawEvidence = [], now = Date.now()) {
+  const requirements = normalizeRequirements(rawRequirements);
+  const evidence = rawEvidence.map((entry, index) => normalizeEvidence(entry, index, now)).filter(Boolean);
+  const currentEvidence = evidence.filter(entry => entry.status !== "stale");
+  const active = rawEvidence.every(e => e?.timestamp != null || e?.ts != null)
+    ? chronological(currentEvidence) : currentEvidence;
+  const items = [];
+  const violations = [];
+  for (const req of requirements) {
+    const related = active.filter(e => e.requirement_id === req.id || (!e.requirement_id && checkTarget(req, e)));
+    let status = "unverified";
+    let reason = "no_current_evidence";
+    let chosen = [];
+    let extra = {};
+    if (req.kind === "sequence") {
+      const steps = req.members.map((step, index) => ({
+        step, matches: active.filter(e => stepMatches(e, req, step, index)),
+      }));
+      reason = "sequence_incomplete";
+      let violation;
+      for (let i = 1; i < steps.length && !violation; i++) {
+        const later = steps[i].matches.find(stepComplete);
+        if (!later) continue;
+        for (const prior of steps.slice(0, i)) {
+          const earlier = prior.matches.filter(e => active.indexOf(e) < active.indexOf(later)).at(-1);
+          if (earlier && stepComplete(earlier)) continue;
+          const reversed = !earlier && prior.matches.find(stepComplete);
+          if (!reversed && !(earlier && (NEGATIVE_STEP.test(earlier.text) || earlier.status === "failed"))) continue;
+          chosen = [later.id, (earlier || reversed).id];
+          reason = `${steps[i].step} occurred before completion of ${prior.step}`;
+          violation = { kind: "sequence", requirement_id: req.id, earlier: prior.step,
+            later: steps[i].step, reason, evidence: chosen };
+          break;
+        }
+      }
+      if (violation) {
+        status = "failed";
+        extra = { violation };
+        violations.push(violation);
+      } else if (steps.length >= 2 && steps.every(({ matches }) =>
+        matches.length === 1 && matches[0].requirement_id === req.id &&
+        Number.isInteger(matches[0].scope.step) && stepComplete(matches[0]))) {
+        status = "verified";
+        reason = "sequence_satisfied";
+        chosen = steps.map(({ matches }) => matches[0].id);
+      }
+    } else if (req.kind === "prohibition") {
+      const violation = related.find(e => e.status === "failed");
+      if (violation) {
+        status = "failed";
+        reason = "prohibition_violated";
+        chosen = [violation.id];
+      } else reason = "prohibition_unverified";
+    } else if (req.kind === "conditional") {
+      const absent = active.filter(e => (e.requirement_id === req.id ||
+        (!e.requirement_id && requirements.length === 1)) && e.status === "not_applicable");
+      if (absent.length && related.every(e => absent.includes(e))) {
+        status = "not_applicable";
+        reason = "condition_did_not_occur";
+        chosen = absent.map(e => e.id);
+      }
+    } else {
+      // Only a rerun in the same scope supersedes a previous check.
+      const latest = new Map();
+      for (const entry of related) {
+        const command = checkCommand(entry);
+        const key = command && entry.scope.kind === "local_check"
+          ? JSON.stringify([command, checkScope(entry)]) : entry;
+        latest.set(key, entry);
+      }
+      const current = [...latest.values()];
+      const failures = current.filter(e => e.status === "failed");
+      if (failures.length && current.length === failures.length && req.kind !== "alternative") {
+        status = "failed";
+        reason = "observed_failure";
+        chosen = failures.map(e => e.id);
+      } else if (failures.length) {
+        reason = "contradictory_evidence";
+      } else if (req.kind === "alternative") {
+        const proof = current.find(e => e.ok && e.requirement_id === req.id &&
+          e.scope.kind === "remote_api" && e.scope.resource && req.members.includes(e.alternative) &&
+          !NEGATIVE_STEP.test(e.text));
+        if (proof && current.every(e => e.ok)) {
+          status = "verified";
+          reason = "alternative_satisfied";
+          chosen = [proof.id];
+          extra = { satisfied_alternative: proof.alternative };
+        }
+      } else if (current.length && current.every(e => typedProof(req, e))) {
+        status = "verified";
+        reason = "requirement_verified";
+        chosen = current.map(e => e.id);
+      }
+    }
+    items.push({
+      item: req.text,
+      requirement_id: req.id,
+      kind: req.kind,
+      status,
+      evidence: [...new Set(chosen)],
+      feedback: reason,
+      reason,
+      ...extra,
     });
   }
-  return out;
+  const has = wanted => items.some(item => item.status === wanted);
+  let status = "verified";
+  if (items.length === 0) status = "unverified";
+  else if (has("failed")) status = "failed";
+  else if (items.every(item => item.status === "not_applicable")) status = "not_applicable";
+  else if (has("unverified")) status = "unverified";
+  return {
+    status,
+    items,
+    violations,
+    requirements,
+    evidence: active,
+    stale: evidence.filter(entry => entry.status === "stale"),
+    evaluated: true,
+  };
+}
+
+export function selectAddressableEvidence(task, items = [], kind = "acceptance") {
+  const entries = (task.evidence || []).map((entry, index) => normalizeEvidence(entry, index, entry?.timestamp));
+  const active = entries.filter(entry => entry && entry.status !== "stale");
+  const selected = selectEvidence({ ...task, evidence: active }, items, kind);
+  const selectedIds = new Set(selected.map(entry => entry.id));
+  const report = [];
+  for (const entry of entries) {
+    if (!entry) continue;
+    if (entry.status === "stale") {
+      report.push({ id: entry.id, selected: false, reason: entry.discarded_reason || entry.reason || "stale" });
+    } else if (selectedIds.has(entry.id)) {
+      entry.selected_reason = entry.selected_reason || "selected_for_" + kind;
+      report.push({ id: entry.id, selected: true, reason: entry.selected_reason });
+    } else {
+      entry.discarded_reason = entry.discarded_reason || "budget_or_relevance";
+      report.push({ id: entry.id, selected: false, reason: entry.discarded_reason });
+    }
+  }
+  task.evidenceReport = report;
+  return selected;
+}
+
+function stableValue(value) {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, stableValue(value[key])]));
+  }
+  return value;
+}
+
+export function verdictCacheKey(kind, payload = {}) {
+  const evidence = Array.isArray(payload.evidence) ? payload.evidence.map(entry => ({
+    id: entry.id, tool: entry.tool, ok: entry.ok, status: entry.status,
+    requirement_id: entry.requirement_id || null,
+    fingerprint: entry.fingerprint || evidenceFingerprint(entry),
+    scope: entry.scope, timestamp: entry.timestamp, revision: entry.revision, artifact: entry.artifact,
+    text: digest(String(entry.text || "")).slice(0, 16),
+  })) : [];
+  const requirements = normalizeRequirements(payload.requirements || []).map(req => ({
+    id: req.id, kind: req.kind, text: req.text, members: req.members, condition: req.condition,
+  }));
+  return digest(JSON.stringify(stableValue({
+    kind,
+    goal: payload.goal || "",
+    partial_goal: payload.partial_goal === true,
+    requirements,
+    requirement_specs: normalizeRequirements(payload.requirement_specs || payload.requirementSpecs || []).map(req => ({
+      id: req.id, kind: req.kind, text: req.text, members: req.members, condition: req.condition,
+    })),
+    plan: payload.plan || "",
+    items: Array.isArray(payload.items) ? payload.items : [],
+    context: payload.context || "",
+    evidence,
+  })));
+}
+
+export function rememberVerdict(task, kind, payload, verdict) {
+  if (!task || !verdict || typeof verdict.status !== "string") return verdict;
+  task.verdictCache = task.verdictCache instanceof Map ? task.verdictCache : new Map();
+  const key = verdictCacheKey(kind, payload);
+  task.verdictCache.set(key, { ...verdict, cached_at: Date.now() });
+  if (task.verdictCache.size > 32) task.verdictCache.delete(task.verdictCache.keys().next().value);
+  return verdict;
+}
+
+export function cachedVerdict(task, kind, payload) {
+  if (!(task?.verdictCache instanceof Map)) return null;
+  const hit = task.verdictCache.get(verdictCacheKey(kind, payload));
+  return hit ? { ...hit, cache_hit: true } : null;
+}
+
+function deterministicItems(status, requirements, reason) {
+  return requirements.map(req => ({
+    item: req.text,
+    requirement_id: req.id,
+    kind: req.kind,
+    status,
+    evidence: [],
+    feedback: reason,
+    reason,
+  }));
+}
+
+// Precheck returns a local verdict only when the answer is already determined:
+// no current evidence (never ask the judge to guess), a concrete structured
+// violation/all-verified evaluation, or an unchanged cached request. Anything
+// left with residual uncertainty returns null and goes to the judge.
+export function precheckDiagnostic(task, kind, payload = {}) {
+  if (!task) return null;
+  const cached = cachedVerdict(task, kind, payload);
+  if (cached) return cached;
+  if (!["acceptance", "review", "fact_check"].includes(kind)) return null;
+  const explicitItems = kind === "fact_check" || kind === "review" || (Array.isArray(payload.items) && payload.items.length > 0);
+  const targets = explicitItems ? payload.items :
+    [payload.requirement_specs, payload.requirementSpecs, payload.requirements,
+      task.requirementSpecs, task.requirements].find(list => list?.length);
+  const requirements = normalizeRequirements(targets);
+  const active = (payload.evidence || task.evidence || []).filter(e => e && typeof e === "object" && e.status !== "stale");
+  if (active.length === 0) {
+    return {
+      status: "unverified",
+      summary: "No current observations support acceptance; judge was not called.",
+      items: deterministicItems("unverified", requirements, "insufficient_evidence:no_current_observations"),
+      local: true,
+      reason: "insufficient_evidence",
+      diagnostic_kind: kind,
+    };
+  }
+  if (requirements.length) {
+    // IDs assigned to task obligations have no meaning in an ad hoc item list.
+    const evaluated = evaluateStructuredRequirements(requirements, explicitItems
+      ? active.map(e => ({ ...e, requirement_id: null, requirementId: null })) : active);
+    const resolved = evaluated.items.every(item => item.status !== "unverified");
+    const concreteViolation = evaluated.status === "failed";
+    if (resolved || concreteViolation) {
+      return {
+        status: evaluated.status,
+        summary: concreteViolation
+          ? evaluated.violations.map(violation => violation.reason).join("; ") || "A required check failed."
+          : "Structured requirements evaluated deterministically.",
+        items: evaluated.items,
+        violations: evaluated.violations,
+        local: true,
+        reason: concreteViolation ? "deterministic_violation" : "deterministic_verified",
+        diagnostic_kind: kind,
+      };
+    }
+  }
+  return null;
 }
 
 export function compactObligations(rawRequirements, verdict = null) {
@@ -487,4 +1146,37 @@ export function compactObligations(rawRequirements, verdict = null) {
     open: critical.filter(req => req.kind === "required" || req.kind === "sequence").map(req => ({ id: req.id, kind: req.kind, text: req.text, members: req.members })),
     summary: critical.slice(0, 8).map(req => `${req.kind}: ${req.text}`).join("; ").slice(0, 1200),
   };
+}
+
+export function planSignature(plan) {
+  let parsed = null;
+  try {
+    parsed = typeof plan === "string" ? JSON.parse(plan) : plan;
+  } catch {
+    parsed = null;
+  }
+  if (Array.isArray(parsed)) {
+    return parsed.map(item => {
+      if (!item || typeof item !== "object") return String(item || "").trim();
+      const content = item.content ?? item.title ?? item.text ?? item.task ?? "";
+      return String(content).replace(/\s+/g, " ").trim();
+    }).filter(Boolean).join("\n");
+  }
+  return String(plan || "").replace(/\s+/g, " ").trim();
+}
+
+export function planChangedSignificantly(previous, next) {
+  const before = planSignature(previous);
+  const after = planSignature(next);
+  if (!before && after) return true;
+  if (before === after) return false;
+  const beforeLines = new Set(before.split("\n").filter(Boolean));
+  const afterLines = new Set(after.split("\n").filter(Boolean));
+  let added = 0, removed = 0;
+  for (const line of afterLines) if (!beforeLines.has(line)) added += 1;
+  for (const line of beforeLines) if (!afterLines.has(line)) removed += 1;
+  // Status-only todo flips preserve the content lines; a genuinely different
+  // plan adds/removes/rewords at least one obligation or changes materially.
+  if (beforeLines.size === 0 || afterLines.size === 0) return true;
+  return added > 0 || removed > 0;
 }
