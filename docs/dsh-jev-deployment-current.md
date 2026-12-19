@@ -40,9 +40,13 @@ Both `dsh-tui` and `headless` isolate `HOME` and `DSH_HOME` under
 (there is no longer a home-isolation asymmetry between the two profiles);
 `headless --inherit-home` opts out when a workflow genuinely needs the real
 home. Both the global `dsh-tui` launcher and the shared profile under
-`~/.dsh/profiles/dsh-tui` are aligned at `0.21.3`. See
-[dsh-0.3.0-audit.md](dsh-0.3.0-audit.md) for the pending Node 24+ and
-`dsh 0.3.0-rc.x` upgrade audit.
+`~/.dsh/profiles/dsh-tui` are aligned at `0.21.3`. The host runtime is now
+Node `v24.22.3` (`npm 11.19.1`) and `@deepseek-ai/dsh@0.3.0-rc.2` (within
+`dsh-tui@0.21.3`'s peer range; `0.3.0-rc.4` disables `dsh-tui@0.21.3` unless
+an explicit `allow-version` exemption is granted). `runtime_assess_probe.mjs`,
+`runtime_policy_probe.mjs`, `runtime_probe.mjs --offline`/`--baseline`, and
+`tui_probe.py` (`fullscreen exit 0`) all passed on `0.3.0-rc.2`. See
+[dsh-0.3.0-audit.md](dsh-0.3.0-audit.md) for the full `0.3.0` audit.
 
 The bridge ranks current observations per requirement, invalidates
 superseded checks and carries pending background writes across steering.

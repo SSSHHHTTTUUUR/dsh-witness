@@ -1,20 +1,21 @@
 # DSH 0.3.0 Upgrade & Audit Checklist
 
-Prepared on 2026-12-20; static source audit executed against staged
-`@deepseek-ai/dsh@0.3.0-rc.4` (`@earendil-works/pi-ai@1.10.0`) after upgrading
-the host runtime to Node `v24.22.3` (`nodejs24-bin` / `nodejs24-npm-bin`).
+Prepared on 2026-12-20; static source audit checked against
+`@deepseek-ai/dsh@0.3.0-rc.4` and verified at runtime against installed
+`@deepseek-ai/dsh@0.3.0-rc.2` (`@earendil-works/pi-ai@1.10.0`) on Node
+`v24.22.3` (`nodejs24-bin` / `nodejs24-npm-bin`).
 
 ## Current Environment & Compatibility (Verified 2026-12-20)
 
 | Component | Installed | Required / Available |
 | --- | --- | --- |
-| Node.js | `v24.22.3` (`/usr/bin/node`) | Satisfies both `0.2.2-rc.5` (`>=24.9.0`) and `0.3.0-rc.4` (`^24.22.3 \|\| >=26.13.1`) |
+| Node.js | `v24.22.3` (`/usr/bin/node`) | Satisfies both `0.2.2-rc.5` (`>=24.9.0`) and `0.3.0-rc.x` (`^24.22.3 \|\| >=26.13.1`) |
 | npm | `11.19.1` (`/usr/bin/npm`) | Bundled via `nodejs24-npm-bin` |
-| `@deepseek-ai/dsh` | `0.2.2-rc.5` (live) | `0.3.0-rc.4` audited in scratch (not yet installed globally) |
-| `@deepseek-harness-tui/dsh-tui` | `0.21.3` (global launcher & profile) | Peer ranges list through `@deepseek-ai/dsh-*` `0.3.0-rc.2` |
+| `@deepseek-ai/dsh` | `0.3.0-rc.2` (live) | Within `dsh-tui@0.21.3` peer range (`0.3.0-rc.4` blocked without `allow-version`) |
+| `@deepseek-harness-tui/dsh-tui` | `0.21.3` (global launcher & profile) | Compatible with `0.3.0-rc.2`; no exemption needed |
 
-> [!WARNING]
-> Check `@deepseek-harness-tui/dsh-tui` peer ranges before upgrading global `dsh` to `0.3.0-rc.4`: `dsh-tui@0.21.3` currently lists peer compatibility up to `0.3.0-rc.2`.
+> [!NOTE]
+> `eval/tui_probe.py` failed on `0.3.0-rc.4` because `dsh-tui@0.21.3` declares peer compatibility up to `0.3.0-rc.2`. Downgrading global `dsh` to `0.3.0-rc.2` passed `runtime_assess_probe.mjs`, `runtime_policy_probe.mjs`, `runtime_probe.mjs --offline`/`--baseline`, and `tui_probe.py` (`fullscreen exit 0`).
 
 ## Static Audit Findings on `dsh 0.3.0-rc.4`
 
@@ -49,24 +50,35 @@ the host runtime to Node `v24.22.3` (`nodejs24-bin` / `nodejs24-npm-bin`).
     `cua_reset`, and `session_send_message` are conservatively treated as
     non-read-only; `cua_get_api_reference` and `list_host` match read-only
     prefixes/infixes.
-- Remaining runtime step after upgrading `dsh`: run
-  `eval/runtime_policy_probe.mjs` and `eval/runtime_probe.mjs` against the
-  upgraded binary and inspect live tool lists for headless and TUI profiles.
+- Runtime checks verified on `0.3.0-rc.2`: `eval/runtime_assess_probe.mjs`,
+  `eval/runtime_policy_probe.mjs`, `eval/runtime_probe.mjs --offline`/`--baseline`,
+  and `eval/tui_probe.py` (`fullscreen exit 0`) all passed; none of `cua_*`,
+  `document_*`, `change_host`, or `session_send_message` appeared in the default
+  headless tool catalog.
+- Known outdated probe assertions (not `dsh 0.3.0` regressions):
+  `eval/runtime_probe.mjs:342` checks legacy `acceptance=incomplete`/`pass`
+  instead of `unverified`/`verified`, and
+  `research/capture_dsh_image_context.mjs:63` pins `0.2.2-rc.5`.
+- Note: `npm 11.19.1` skipped install scripts (outside `allowScripts`) for
+  `@deepseek-ai/dsh-subprocess-local`, `koffi`, `node-pty`, and `protobufjs`;
+  headless and PTY probes passed, though embedded terminal/subprocess behavior
+  should be watched during interactive use.
 
 ### 2. `compactPressure` and `tool-result-pruner` — **NOT fixed yet**
 
 - In `dsh-compaction-basic/lib/index.js` (`compactPressure`, lines 999–1004),
-  `0.3.0-rc.4` still calls `prune.pruneSession(agent.session)`, re-measures,
-  and returns `null` early if `measurement.totalTokens < spec.thresholdTokens`.
+  both `0.3.0-rc.2` and `0.3.0-rc.4` still call `prune.pruneSession(agent.session)`,
+  re-measure, and return `null` early if
+  `measurement.totalTokens < spec.thresholdTokens`.
 - **Action:** keep `pruner.thresholdChars = 1_000_000_000` in
   [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py) until upstream
   removes the prune-only early exit.
 
-### 3. `retainTokens` and `pi-ai` image token counting — **Fixed in `0.3.0-rc.4`**
+### 3. `retainTokens` and `pi-ai` image token counting — **Fixed in `0.3.0-rc.2` / `0.3.0-rc.4`**
 
 - `@earendil-works/pi-ai` moved from `1.8.0` to `1.10.0`.
-- `dsh-llm-pi-ai` now implements `imageRequestPricing()` / `priceImages()`
-  (absent in `0.2.2-rc.5`) using
+- `dsh-llm-pi-ai` implements `imageRequestPricing()` / `priceImages()` in both
+  `0.3.0-rc.2` and `0.3.0-rc.4` (absent in `0.2.2-rc.5`), using
   `estimateTextAndImageContentTokens([{ type: "image", mimeType: "image/png", data: "" }])`
   (`Math.ceil(4800 / 3.5) = 1372` visual tokens per retained image, `0` when
   offloaded or text-only).
