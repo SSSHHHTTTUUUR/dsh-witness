@@ -2240,9 +2240,29 @@ test("a failed non-writer and a short read-only flag keep earlier proof", async 
   await run("bash", { command: "curl -s https://example.com" }, "network error", { exitCode: 1 });
   await run("bash", { command: "prettier -c ." }, "formatting clean", { exitCode: 0 });
   await run("bash", { command: "gofmt -d ." }, "", { exitCode: 0 });
-  await run("bash", { command: "rustfmt --emit stdout src/lib.rs" }, "fn main() {}", { exitCode: 0 });
+  await run("bash", { command: "rustfmt --check src/lib.rs" }, "fn main() {}", { exitCode: 0 });
   await stop();
   assert.ok(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.some((e) => /all green/.test(e.text)));
+});
+
+test("mixed checks update reminders and cite only the verified suffix", async t => {
+  const command = "cargo fmt && cargo fmt -- --check && git --no-pager diff --check";
+  const passed = noteToolOutcome(noteUserInstruction("Run cargo test"), { name: "bash", command, exitCode: 0 });
+  assert.equal(passed.verification, "passed");
+  for (const cmd of ["cargo test && cargo fmt", "rustfmt --emit stdout src/lib.rs",
+    "cargo fmt && cargo fmt -- --check; true", "cargo fmt || cargo test"]) {
+    assert.equal(noteToolOutcome(passed, { name: "bash", command: cmd, exitCode: 0 }).verification, "none", cmd);
+  }
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass", items: [] });
+  await step("Check formatting");
+  await run("bash", { command: "cargo test" }, "old", { exitCode: 0 });
+  await run("bash", { command }, "combined", { exitCode: 0 });
+  await stop();
+  const evidence = calls.find(c => c.kind === "acceptance").evidence;
+  assert.deepEqual(evidence.map(e => e.text).sort(), [
+    "cargo fmt -- --check [exit 0]", "git --no-pager diff --check [exit 0]",
+  ]);
 });
 
 test("a plain 2>&1 verifier proves, a piped one does not", async (t) => {

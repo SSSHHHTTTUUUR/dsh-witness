@@ -8,6 +8,12 @@ independent interface version and is not coupled to this number.
 
 ### Added
 
+- Rust and the bridge now recognize `cargo fmt --check`, `cargo fmt -- --check`,
+  `rustfmt --check`, and `git diff --check` as read-only verification commands.
+  Formatter runs without a check flag still invalidate prior evidence.
+- The evidence funnel reports `dropped_masked_exit`, `dropped_before_write`,
+  and `additional_checks` as numeric counters. The research summary treats
+  missing counters in older logs as zero.
 - `build.rs` embeds `JEV_PROXY_REVISION` into `jev-proxy` at compile time so
   runtime checks never inspect the live git checkout; `scripts/install-local.sh`
   and `scripts/package-release.sh` also write a `0600` `revision` marker file
@@ -42,6 +48,10 @@ independent interface version and is not coupled to this number.
 
 ### Fixed
 
+- A successful `&&` chain now invalidates prior evidence at the last write
+  and records each subsequent check separately. Only checks after that write
+  can clear the dirty flag. Chains containing `;`, `||`, or pipes still
+  invalidate evidence on writes but cannot prove that a check passed.
 - `detectRevision()` in `bridge/jev-bridge.mjs` now resolves the repository
   root relative to `bridge/` (`../`) instead of the removed nested layout.
 - `proxy_revision` in installed binaries is no longer relabeled `-dirty` by

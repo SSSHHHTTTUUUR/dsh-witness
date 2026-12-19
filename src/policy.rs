@@ -2402,6 +2402,9 @@ pub fn is_verifier(command: &str) -> bool {
         let (ctx, next) = scanner.step(command, i);
         if ctx == QuoteCtx::Plain {
             let byte = bytes[i];
+            if byte == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                return false;
+            }
             if byte == b'|' || byte == b';' || byte == b'\n' || byte == b'\r' {
                 return false;
             }
@@ -2447,10 +2450,12 @@ fn read_only_verifier_prefix(tokens: &[String]) -> bool {
         return false;
     };
     match head {
-        "git" => matches!(
-            unwrapped.get(1).map(String::as_str),
-            Some("status" | "diff" | "log" | "show")
-        ),
+        "git" => {
+            matches!(
+                unwrapped.get(git_index(unwrapped)).map(String::as_str),
+                Some("status" | "diff" | "log" | "show")
+            ) && !unwrapped.iter().any(|arg| arg.starts_with("--output"))
+        }
         "ls" | "cat" | "grep" | "head" | "tail" | "pwd" | "wc" | "which" | "readlink" | "stat"
         | "file" | "od" | "hexdump" | "strings" | "sha256sum" | "md5sum" | "b2sum" | "shasum"
         | "cd" => true,
@@ -2502,6 +2507,8 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
     };
     match head {
         "cargo" => cargo_verifier(unwrapped),
+        "rustfmt" => check_flag(&unwrapped[1..], false),
+        "git" => git_diff_check(unwrapped),
         "nix" => nix_verifier(unwrapped, depth),
         "node" => node_verifier(unwrapped),
         "check-local.sh" => true,
@@ -2703,36 +2710,120 @@ fn node_verifier(tokens: &[String]) -> bool {
 /// The cargo subcommand is the first token that is not an option or a
 /// `+toolchain`. Options taking a separate value are skipped with that value,
 /// or `cargo --color always test` would look like the `always` subcommand.
-fn cargo_verifier(tokens: &[String]) -> bool {
-    let mut i = 1;
-    while let Some(token) = tokens.get(i) {
+fn cargo_index(tokens: &[String]) -> usize {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
         if token.starts_with('+') {
-            i += 1;
-            continue;
-        }
-        if matches!(
+            index += 1;
+        } else if matches!(
             token.as_str(),
             "--color" | "--config" | "-C" | "--explain" | "-Z"
         ) {
-            i += 2;
-            continue;
-        }
-        if token.starts_with("--color=")
+            index += 2;
+        } else if token.starts_with("--color=")
             || token.starts_with("--config=")
             || token.starts_with("--explain=")
             || (token.starts_with("-C") && token.len() > 2)
             || (token.starts_with("-Z") && token.len() > 2)
+            || (token.starts_with('-') && token != "--")
         {
-            i += 1;
-            continue;
+            index += 1;
+        } else {
+            break;
         }
-        if token.starts_with('-') {
-            i += 1;
-            continue;
+    }
+    index
+}
+
+pub(crate) fn cargo_fmt_check(tokens: &[String]) -> bool {
+    let i = cargo_index(tokens);
+    tokens.get(i).is_some_and(|t| t == "fmt") && check_flag(&tokens[i + 1..], true)
+}
+
+const FORMAT_VALUES: &[&str] = &[
+    "-p",
+    "--package",
+    "--manifest-path",
+    "--message-format",
+    "--config",
+    "--config-path",
+    "--edition",
+    "--style-edition",
+    "--emit",
+    "--print",
+];
+const DIFF_VALUES: &[&str] = &[
+    "--src-prefix",
+    "--dst-prefix",
+    "--line-prefix",
+    "--diff-filter",
+    "--output-indicator-new",
+    "-S",
+    "-G",
+    "-O",
+    "--find-object",
+    "--anchored",
+    "--diff-algorithm",
+    "--rotate-to",
+    "--skip-to",
+];
+
+pub(crate) fn check_flag(args: &[String], forward: bool) -> bool {
+    has_check_option(args, forward, FORMAT_VALUES)
+}
+
+// Only cargo fmt can forward a check through the first -- separator.
+fn has_check_option(args: &[String], mut forward: bool, values: &[&str]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--check" => return true,
+            "--" if forward => forward = false,
+            "--" => break,
+            flag if values.contains(&flag) => {
+                args.next();
+            }
+            _ if arg.starts_with('#') => break,
+            _ => {}
         }
-        return matches!(token.as_str(), "test" | "clippy" | "check");
     }
     false
+}
+
+pub(crate) fn git_index(tokens: &[String]) -> usize {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        match token.as_str() {
+            "-C" => index += 2,
+            "--no-pager" => index += 1,
+            "--git-dir" | "--work-tree" => {
+                if tokens.get(index + 1).is_none() {
+                    return tokens.len();
+                }
+                index += 2;
+            }
+            _ if token.starts_with("-C") && token.len() > 2 => index += 1,
+            _ if token.starts_with("--git-dir=") || token.starts_with("--work-tree=") => index += 1,
+            _ => break,
+        }
+    }
+    index
+}
+
+fn git_diff_check(tokens: &[String]) -> bool {
+    let i = git_index(tokens);
+    tokens.get(i).is_some_and(|t| t == "diff")
+        && !tokens[i + 1..].iter().any(|t| t.starts_with("--output"))
+        && has_check_option(&tokens[i + 1..], false, DIFF_VALUES)
+}
+
+fn cargo_verifier(tokens: &[String]) -> bool {
+    let i = cargo_index(tokens);
+    match tokens.get(i).map(String::as_str) {
+        Some("fmt") => check_flag(&tokens[i + 1..], true),
+        Some("test" | "clippy" | "check") => true,
+        _ => false,
+    }
 }
 
 /// A verifier wrapped by `nix develop --command`.
@@ -3036,7 +3127,7 @@ mod tests {
         assert!(is_verifier("nix develop -c cargo test --locked"));
         assert!(!is_verifier("nix develop -c cargo run -- test"));
         assert!(!is_verifier("cargo fmt"));
-        assert!(!is_verifier("cargo fmt --check"));
+        assert!(is_verifier("cargo fmt --check"));
     }
 
     #[test]

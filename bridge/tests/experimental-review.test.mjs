@@ -450,9 +450,47 @@ test("acceptance funnel counts distinct selected citations and emits only counte
   assert.equal(events.length, 1);
   assert.deepEqual(JSON.parse(events[0].detail), {
     tool_results: 16, eligible: 14, recorded: 14, current: 13, selected: 12, cited: 1,
+    dropped_masked_exit: 0, dropped_before_write: 0, additional_checks: 0,
     dropped_non_proof: 1, dropped_aborted: 1, invalidated_stale: 1, evicted_budget: 1,
   });
 });
+
+for (const [command, prior, masked, before, current] of [
+  ["cargo fmt && cargo fmt -- --check && git --no-pager diff --check", true, 0, 0, 2],
+  ["cargo test && cargo fmt", true, 0, 1, 0],
+  ["cargo test && cargo fmt && cargo fmt --check && rustfmt src/lib.rs && git diff --check", true, 0, 2, 1],
+  ["cargo fmt -- --check > /tmp/f.log 2>&1; tail -n 10 /tmp/f.log", false, 1, 0, 0],
+  ["cargo test | tail -n 20", false, 1, 0, 0],
+  ["rustfmt --check src/lib.rs | tee /tmp/f.log", false, 1, 0, 0],
+  ["git diff --check || true", false, 1, 0, 0],
+  ["cargo fmt && cargo fmt -- --check; true", true, 1, 0, 0],
+  ["cargo test | cargo fmt", true, 1, 0, 0],
+  ["rustfmt src/lib.rs", true, 0, 0, 0],
+  ["cargo fmt", true, 0, 0, 0],
+  ["cargo fmt && exit 0 && cargo test", true, 0, 0, 0],
+  ["echo data > src/lib.rs && cargo fmt --check", true, 0, 0, 1],
+  ["cargo fmt && rustfmt --check 'src/a; b|c.rs'", true, 0, 0, 1],
+]) {
+  test("evidence after " + command, async t => {
+    isolateDiagnostics(t);
+    const { ctx, worker, traces, step, run } = await experimentalFixture(t, ({ kind, evidence }) =>
+      kind === "triage" ? { status: "ready", requirements: ["Check formatting"] } :
+        { status: evidence.some(e => e.ok) ? "verified" : "unverified", items: [] });
+    await step("Check formatting");
+    if (prior) await run("bash", { command: "cargo test" }, "old", { exitCode: 0 });
+    await run("bash", { command }, "combined", { exitCode: 0 });
+    const answer = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+    assert.equal(answer.verdict, current ? "verified" : "unverified");
+    const f = JSON.parse(traces.find(e => e.event === "evidence_funnel").detail);
+    assert.equal(f.current, current);
+    assert.equal(f.invalidated_stale, Number(prior));
+    assert.equal(f.dropped_before_write, before);
+    assert.equal(f.dropped_masked_exit, masked);
+    assert.equal(f.dropped_non_proof, Number(!masked && !before && !current));
+    assert.equal(f.tool_results + f.additional_checks,
+      f.recorded + f.dropped_aborted + f.dropped_non_proof + f.dropped_masked_exit + f.dropped_before_write);
+  });
+}
 
 const { bridge_replays } = JSON.parse(readFileSync(new URL("../../research/eval_tasks.json", import.meta.url), "utf8"));
 for (const replay of bridge_replays) {

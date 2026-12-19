@@ -701,6 +701,9 @@ export function mutationImpact(event = {}) {
   const paths = [event.path, ...(Array.isArray(event.paths) ? event.paths : [])].filter(Boolean).map(String);
   const detectedPath = paths[0] || pathFromValue(command);
   if (tool === "bash" || tool === "shell" || tool === "exec" || tool === "terminal") {
+    if (event.sourceWrite) {
+      return { kind: "code_edit", reason: "source_write", paths: [] };
+    }
     const redirectTargets = [];
     for (const match of command.matchAll(/(?:^|[^\d&>])>{1,2}\s*(?!&)([^\s;|&)]+)/g)) {
       redirectTargets.push(String(match[1]).replace(/^['"]|['"]$/g, ""));

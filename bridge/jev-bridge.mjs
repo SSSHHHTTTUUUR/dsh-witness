@@ -327,8 +327,8 @@ export function apply(ctx, config) {
     const mutatingResult = !!resultBody?.mutation && resultBody.mutation !== "unchanged";
     const jobEpoch = resultBody?.[JOB_START_EPOCH];
     const observedEpoch = jobEpoch === undefined ? startEpoch : jobEpoch;
-    const stale = !mutatingResult && observedEpoch !== undefined &&
-      !!exec?.agent && observedEpoch !== epochOf(exec.agent);
+    const stale = observedEpoch !== undefined && !!exec?.agent && observedEpoch !== epochOf(exec.agent) &&
+      (!mutatingResult || !!mixedChecks(resultBody.command || "")?.tail.length);
     if (mutatingResult) bumpEpoch(exec.agent);
     compaction.observeTool(exec, result, resultBody, stale);
     if (mutatingResult) {
@@ -338,14 +338,14 @@ export function apply(ctx, config) {
         if (job.agent === exec.agent && job.verifier) backgroundJobs.delete(id);
       }
     }
-    if (remindersOn && resultBody && exec?.agent && !stale) {
+    if (remindersOn && resultBody && exec?.agent && (!stale || mutatingResult)) {
       const current = verification.get(exec.agent) || freshVerification();
       verification.set(
         exec.agent,
         noteToolOutcome(current, {
           name: resultBody.tool,
           command: resultBody.command,
-          exitCode: resultBody.exit_code,
+          exitCode: stale ? null : resultBody.exit_code,
           mutation: resultBody.mutation,
         }),
       );
@@ -1512,7 +1512,7 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch) 
       jobs.delete(jobId);
       const body = {
         tool: "bash",
-        command: job.command,
+        command: job.command || "",
         mutated: didMutate({ name: "bash" }, job.command),
         mutation: mutationOutcome({
           name: "bash",
@@ -1611,14 +1611,14 @@ function nonWorkspaceSegment(segment) {
   const head = baseName(list[0] || "").toLowerCase();
   if (!head) return true;
   if (head === "cargo") {
-    const sub = list.slice(1).find((token) => !token.startsWith("-") && !token.startsWith("+"));
+    const sub = list[cargoIndex(list)];
     if (["test", "clippy", "check", "bench", "audit", "deny"].includes(sub)) return true;
     if (sub === "nextest") return list[2] === "run";
     if (NON_SOURCE_CARGO.has(sub)) return true;
-    if (sub === "fmt") return list.includes("--check");
+    if (sub === "fmt") return readOnlyCargo(list);
     return false;
   }
-  if (head === "git") return SAFE_GIT.has(list[1]);
+  if (head === "git") return readOnlyGit(list) || (list[1] !== "diff" && SAFE_GIT.has(list[1]));
   if (head === "python" || head === "python3") {
     return pythonModuleReadOnly(list);
   }
@@ -1642,8 +1642,7 @@ function nonWorkspaceSegment(segment) {
   if (head === "ruff") return !list.includes("--fix") &&
     (list[1] === "check" || (list[1] === "format" && list.includes("--check")));
   if (head === "black") return list.includes("--check") || list.includes("--diff");
-  if (head === "rustfmt") return list.includes("--check") ||
-    (list.includes("--emit") && list.includes("stdout"));
+  if (head === "rustfmt") return checkFlag(list.slice(1));
   if (head === "gofmt") return list.includes("--check") || list.includes("-l") || list.includes("-d");
   if (head === "prettier") return list.includes("--check") || list.includes("-c");
   if (head === "just") return ["test", "check", "lint"].includes(list[1]);
@@ -1689,12 +1688,16 @@ function pythonModuleReadOnly(list) {
 }
 
 function knownSourceWriter(command) {
+  return splitSegments(command).some(sourceWriterSegment);
+}
+
+function sourceWriterSegment(command) {
   const list = unwrapCommandTokens(tokens(stripSinkRedirects(command)));
   const head = baseName(list[0] || "").toLowerCase();
   if (head === "cargo") {
-    const sub = list.slice(1).find((token) => !token.startsWith("-") && !token.startsWith("+"));
+    const sub = list[cargoIndex(list)];
     if (["update", "install", "vendor"].includes(sub)) return true;
-    if (sub === "fmt" && !list.includes("--check")) return true;
+    if (sub === "fmt" && !readOnlyCargo(list)) return true;
   }
   if ((head === "python" || head === "python3") && list[1] === "-m") {
     const module = list[2];
@@ -1705,9 +1708,9 @@ function knownSourceWriter(command) {
         (rest[0] === "format" && !rest.includes("--check"));
     }
   }
-  if (head === "git" && DESTRUCTIVE_GIT.has(list[1])) return true;
-  if (head === "rustfmt") return !list.includes("--check") &&
-    !(list.includes("--emit") && list.includes("stdout"));
+  if (head === "git" && (DESTRUCTIVE_GIT.has(list[1]) ||
+      (list[gitIndex(list)] === "diff" && !readOnlyGit(list)))) return true;
+  if (head === "rustfmt") return !checkFlag(list.slice(1));
   if (head === "gofmt") return list.includes("-w");
   if (head === "black") return !list.includes("--check") && !list.includes("--diff");
   if (head === "ruff" && !list.includes("--check") &&
@@ -3490,6 +3493,7 @@ function readOnlySegment(segment) {
   const head = baseName(list[0]).toLowerCase();
   if (head === "git") return readOnlyGit(list);
   if (head === "cargo") return readOnlyCargo(list);
+  if (head === "rustfmt") return checkFlag(list.slice(1));
   if (head === "set") {
     const args = list.slice(1);
     return (
@@ -3684,7 +3688,7 @@ function readOnlyTar(list) {
   return lists;
 }
 
-function readOnlyCargo(list) {
+function cargoIndex(list) {
   let index = 1;
   while (index < list.length) {
     const token = list[index];
@@ -3705,23 +3709,51 @@ function readOnlyCargo(list) {
       break;
     }
   }
-  if (list[index] !== "fmt") return false;
-  return list.slice(index + 1).includes("--check");
+  return index;
 }
 
-function readOnlyGit(list) {
+function readOnlyCargo(list) {
+  const index = cargoIndex(list);
+  return list[index] === "fmt" && checkFlag(list.slice(index + 1), true);
+}
+
+// Only cargo fmt can forward a check through the first -- separator.
+const FORMAT_VALUES = new Set(["-p", "--package", "--manifest-path", "--message-format",
+  "--config", "--config-path", "--edition", "--style-edition", "--emit", "--print"]);
+const DIFF_VALUES = new Set(["--src-prefix", "--dst-prefix", "--line-prefix", "--diff-filter", "--output-indicator-new",
+  "-S", "-G", "-O", "--find-object", "--anchored", "--diff-algorithm", "--rotate-to", "--skip-to"]);
+
+function checkFlag(args, forward = false, values = FORMAT_VALUES) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--check") return true;
+    if (arg.startsWith("#")) break;
+    if (arg === "--") {
+      if (!forward) break;
+      forward = false;
+    } else if (values.has(arg)) i++;
+  }
+  return false;
+}
+
+function gitIndex(list) {
   let index = 1;
   while (index < list.length) {
     const token = list[index];
     if (token === "-C") index += 2;
     else if (token === "--no-pager") index += 1;
     else if (token === "--git-dir" || token === "--work-tree") {
-      if (index + 1 >= list.length) return false;
+      if (index + 1 >= list.length) return list.length;
       index += 2;
     } else if (token.startsWith("-C") && token.length > 2) index += 1;
     else if (token.startsWith("--git-dir=") || token.startsWith("--work-tree=")) index += 1;
     else break;
   }
+  return index;
+}
+
+function readOnlyGit(list) {
+  const index = gitIndex(list);
   const sub = list[index];
   if (!sub) return false;
   const args = list.slice(index + 1);
@@ -3966,7 +3998,8 @@ export function noteToolOutcome(state, note) {
       next.remindedMissing = false;
     }
   }
-  if (kind === "passed") {
+  if (kind === "passed" || (outcome === "changed" && isShell(note.name) &&
+      note.exitCode === 0 && !note.isError && mixedChecks(note.command || "")?.tail.length)) {
     next.verification = "passed";
     next.failedCommand = "";
     next.failedExit = null;
@@ -4039,8 +4072,8 @@ function messageText(message) {
 // failed read-only inspection, is not evidence that source changed.
 function failureInvalidates(command, failed) {
   if (!failed) return false;
-  if (readOnlyShell(command)) return false;
   if (containsVerifier(command) || knownSourceWriter(command)) return true;
+  if (readOnlyShell(command)) return false;
   const targets = shellWriteTargets(stripSinkRedirects(command)) || [];
   if (targets.some((target) => !temporaryOutput(target))) return true;
   if (nonWorkspaceCommand(command)) return false;
@@ -4060,6 +4093,29 @@ function containsVerifier(command) {
     }
   }
   return false;
+}
+
+// Keep the write outcome for the proxy even when a later check passes.
+function mixedChecks(command) {
+  const parts = andParts(stripSinkRedirects(command));
+  if (!parts || parts.length < 2 || hasShellSubstitution(command)) return null;
+  let before = 0;
+  let wrote = false;
+  const tail = [];
+  for (const raw of parts) {
+    const part = stripOutputRedirects(raw).trim();
+    if (!part || hasRedirect(part)) return null;
+    // A shell exit or replacement can succeed without reaching the tail.
+    if (["exit", "exec", "return"].includes(tokens(part)[0])) return null;
+    const redirectWrite = unsafeOutputRedirect(raw);
+    if (!redirectWrite && segmentVerifier(part, 0)) tail.push(part);
+    else if (redirectWrite || (!readOnlySegment(part) && !segmentReadOnly(part))) {
+      wrote = true;
+      before += tail.length;
+      tail.length = 0;
+    }
+  }
+  return wrote && (before || tail.length) ? { before, tail } : null;
 }
 
 export function verificationKind(command, exitCode) {
@@ -4152,6 +4208,7 @@ function andParts(command) {
         i += 2;
         continue;
       }
+      if (ch === "#" && (i === 0 || /\s/.test(command[i - 1]))) return null;
       if (pair === "||" || ch === "|" || ch === ";" || ch === "&" || ch === "\n" || ch === "\r") {
         return null;
       }
@@ -4185,6 +4242,11 @@ function segmentVerifier(segment, depth) {
   const list = unwrapCommandTokens(raw);
   const head = baseName(list[0] || "");
   if (head === "cargo") return cargoVerifier(list);
+  if (head === "rustfmt") return checkFlag(list.slice(1));
+  if (head === "git") {
+    const i = gitIndex(list);
+    return list[i] === "diff" && readOnlyGit(list) && checkFlag(list.slice(i + 1), false, DIFF_VALUES);
+  }
   if (head === "nix") return nixVerifier(list, depth);
   if (head === "node") return nodeVerifier(list);
   if (head === "pytest" || head === "py.test") {
@@ -4245,37 +4307,11 @@ function makeVerifier(list) {
 }
 
 function cargoVerifier(list) {
-  const valued = new Set(["--color", "--config", "-C", "--explain", "-Z"]);
-  let i = 1;
-  while (i < list.length) {
-    const token = list[i];
-    if (token.startsWith("+")) {
-      i += 1;
-      continue;
-    }
-    if (valued.has(token)) {
-      i += 2;
-      continue;
-    }
-    if (
-      token.startsWith("--color=") ||
-      token.startsWith("--config=") ||
-      token.startsWith("--explain=") ||
-      (token.startsWith("-C") && token.length > 2) ||
-      (token.startsWith("-Z") && token.length > 2)
-    ) {
-      i += 1;
-      continue;
-    }
-    if (token.startsWith("-")) {
-      i += 1;
-      continue;
-    }
-    if (token === "nextest") return list[i + 1] === "run" && !list.includes("--no-run");
-    if (token === "test" && list.includes("--no-run")) return false;
-    return token === "test" || token === "clippy" || token === "check";
-  }
-  return false;
+  const i = cargoIndex(list);
+  const token = list[i];
+  if (token === "fmt") return checkFlag(list.slice(i + 1), true);
+  if (token === "nextest") return list[i + 1] === "run" && !list.includes("--no-run");
+  return token === "test" || token === "clippy" || token === "check";
 }
 
 function nixVerifier(list, depth) {
@@ -4344,7 +4380,7 @@ function segmentReadOnly(segment) {
   const list = unwrapCommandTokens(tokens(segment));
   const head = baseName(list[0] || "");
   if (["true", "pwd", "ls", "echo"].includes(head)) return true;
-  return head === "git" && ["status", "diff", "log", "show"].includes(list[1]);
+  return head === "git" && readOnlyGit(list) && ["status", "diff", "log", "show"].includes(list[gitIndex(list)]);
 }
 
 // Redact credential values, not whole lines. Ordinary security prose such
@@ -4497,6 +4533,7 @@ function taskDiagnostics(registration) {
     return task.funnel ??= {
       tool_results: 0, eligible: 0, recorded: 0, dropped_aborted: 0,
       invalidated_stale: 0, evicted_budget: 0,
+      dropped_masked_exit: 0, dropped_before_write: 0, additional_checks: 0,
     };
   }
 
@@ -4505,7 +4542,8 @@ function taskDiagnostics(registration) {
     const current = task.evidence.filter(e => e.status !== "stale").length;
     return {
       ...counters, current, selected,
-      dropped_non_proof: counters.tool_results - counters.dropped_aborted - counters.recorded,
+      dropped_non_proof: counters.tool_results + counters.additional_checks - counters.dropped_aborted
+        - counters.dropped_masked_exit - counters.dropped_before_write - counters.recorded,
       evicted_budget: counters.evicted_budget + current - selected,
     };
   }
@@ -4886,7 +4924,13 @@ function taskDiagnostics(registration) {
       return;
     }
     const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
-    let write = workspaceWrite(name, body);
+    const concurrentWrite = origin && origin.revision !== task.revision;
+    // Restored jobs retain the writer flag but no command text.
+    let write = (origin?.inherited && origin.mayWrite) || workspaceWrite(body.tool, body);
+    const shell = isShell(body.tool);
+    const mixed = shell && write && mixedChecks(body.command);
+    const masked = shell && !andParts(stripOutputRedirects(stripSinkRedirects(body.command))) &&
+      containsVerifier(body.command);
     const changedPath = (() => {
       try {
         const operands = fsOperands(exec);
@@ -4899,7 +4943,8 @@ function taskDiagnostics(registration) {
       const mutationEvent = {
         tool: isShell(body.tool) ? "bash" : name,
         name,
-        command: isShell(body.tool) ? body.command : "",
+        command: shell ? body.command : "",
+        sourceWrite: shell && write && (origin?.inherited || masked || !!mixed || knownSourceWriter(body.command)),
         path: changedPath,
         paths: fsOperands(exec),
       };
@@ -4944,7 +4989,9 @@ function taskDiagnostics(registration) {
     }
     if (origin && origin.revision !== task.revision && !write) return;
 
-    const verifier = isShell(body.tool) && verificationKind(body.command, body.exit_code);
+    const droppedMasked = dispatched && masked && body.exit_code != null;
+    const ordered = dispatched && mixed && !failed && body.exit_code === 0 && !concurrentWrite;
+    const verifier = shell && verificationKind(body.command, body.exit_code);
     const changed = write || (verifier && !failed);
     if (changed) {
       task.sourceRevision++;
@@ -4953,6 +5000,31 @@ function taskDiagnostics(registration) {
       task.course = null;
     }
     const signal = task.detect({ name, arguments: args, result, failed, revision: task.sourceRevision });
+    const pendingWriter = task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite);
+    if (droppedMasked || ordered) {
+      if (droppedMasked) {
+        counters.dropped_masked_exit++;
+      } else {
+        // One tool result may supply several independently addressable checks.
+        counters.additional_checks += mixed.before + mixed.tail.length - 1;
+        counters.dropped_before_write += mixed.before;
+        counters.eligible += mixed.tail.length;
+        if (!pendingWriter) {
+          for (const command of mixed.tail) {
+            // Combined stdout cannot be attributed to an individual segment.
+            const entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool,
+              text: `${diagnosticText(command, 380)} [exit 0]`, ok: true };
+            recordEvidence(task, experimental ? normalizeEvidence({ ...entry, command,
+              scope: { kind: "local_check", resource: "code", command },
+              reason: "observed_success" }) : entry, command);
+            counters.recorded++;
+          }
+        }
+      }
+      checkpoint(task);
+      if (signal) checkProgress(task, signal);
+      return;
+    }
     const text = resultText(result).replace(/\[(?:exit code|status):[^\]\n]+\]\s*$/i, "").trim();
     const content = evidenceText(text, 1550);
     let observation = "";
@@ -5004,12 +5076,13 @@ function taskDiagnostics(registration) {
     if (!observation && signal) observation = signal;
     if (observation) {
       if (dispatched) counters.eligible++;
-      if (proof && (task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite))) proof = false;
+      if (proof && pendingWriter) proof = false;
       let entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool, text: observation, ok: proof };
       if (experimental) {
         entry = normalizeEvidence({
           ...entry,
           command: isShell(body.tool) ? body.command : undefined,
+          scope: verifier ? { kind: "local_check", resource: "code", command: body.command } : undefined,
           path: changedPath || undefined,
           status: proof ? "verified" : failed ? "failed" : "unverified",
           reason: proof ? "observed_success" : failed ? "observation_failed" : "observation",
@@ -5712,7 +5785,10 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") return;
     // A result produced before a later mutation observed the old workspace;
     // it must neither add proof nor erase a dead end.
-    if (stale) return;
+    if (stale) {
+      if (workspaceWrite(body.tool, body)) state.evidence = [];
+      return;
+    }
     const failed = result?.isError === true ||
       (typeof body.exit_code === "number" && body.exit_code !== 0);
     // A background launch has no exit status yet; it neither proves the
@@ -5750,6 +5826,11 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
         tool: body.tool || toolName,
         text: diagnosticText(`changed ${operands || body.command || body.tool || toolName}`, 380),
       });
+      if (isShell(body.tool) && body.exit_code === 0) {
+        for (const command of mixedChecks(body.command)?.tail || []) {
+          addEvidence(state, { kind: "check", tool: body.tool, text: diagnosticText(`${command} [exit 0]`, 380) });
+        }
+      }
       return;
     }
     if (verifier) {

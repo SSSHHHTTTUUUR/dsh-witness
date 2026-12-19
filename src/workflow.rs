@@ -400,22 +400,24 @@ pub fn note_post_with_outcome(
             state.accounted_edits.push_back(id.to_owned());
         }
     }
-    let verifier_command = policy::is_shell_tool(tool) && is_pure_verifier(command);
-    let mutating = if stale
-        && verifier_command
-        && !matches!(outcome, Some(Mutation::Changed | Mutation::Unknown))
-    {
-        // Legacy callers may omit `mutation`; a stale pure verifier still
-        // neither dirties the tree nor counts as a mutation.
-        false
-    } else if let Some(outcome) = outcome {
-        outcome != Mutation::Unchanged
-    } else if policy::is_shell_tool(tool) && !command.trim().is_empty() {
-        is_mutating(tool, command)
+    let (pure, tail) = if policy::is_shell_tool(tool) {
+        verification_order(command)
     } else {
-        mutated || is_mutating(tool, command)
+        (false, false)
     };
-    let pure_verifier = !stale && outcome != Some(Mutation::Changed) && verifier_command;
+    let mutating =
+        if stale && pure && !matches!(outcome, Some(Mutation::Changed | Mutation::Unknown)) {
+            // Legacy callers may omit `mutation`; a stale pure verifier still
+            // neither dirties the tree nor counts as a mutation.
+            false
+        } else if let Some(outcome) = outcome {
+            outcome != Mutation::Unchanged
+        } else if policy::is_shell_tool(tool) && !command.trim().is_empty() {
+            is_mutating(tool, command)
+        } else {
+            mutated || is_mutating(tool, command)
+        };
+    let pure_verifier = !stale && outcome != Some(Mutation::Changed) && pure;
     if mutating {
         // A pure verifier is classified as mutating only because it is not a
         // read-only inspection; it must not re-dirty the tree it just checked.
@@ -424,7 +426,9 @@ pub fn note_post_with_outcome(
         }
         state.consecutive_stop_signals = 0;
     }
-    if pure_verifier {
+    let verified_after_write =
+        !stale && tail && exit_code == Some(0) && outcome != Some(Mutation::Unknown);
+    if pure_verifier || verified_after_write {
         match exit_code {
             Some(0) => {
                 state.dirty_since_last_verification = false;
@@ -1671,39 +1675,41 @@ fn safety_block_rule(
     policy::hard_shell_denial_rule(command, workspace, host)
 }
 
-/// A command whose only effect is running verification. Every segment must
-/// either be a standalone verifier (`cargo test`, `cargo check`, ...) or
-/// a read-only prefix such as `git status &&`. This is what clears the dirty
-/// flag after a post-execute note; a verifier chained with a real write
-/// (`cargo test && rm -f src/tmp.rs`) is not pure.
-fn is_pure_verifier(command: &str) -> bool {
+/// Return (pure verifier, verifier after the last possible write).
+/// Only a successful AND-list establishes that the tail actually ran.
+fn verification_order(command: &str) -> (bool, bool) {
     if policy::has_shell_substitution(command) {
-        return false;
+        return (false, false);
     }
-    if output_redirect_targets(command)
-        .iter()
-        .any(|target| !safe_output_redirect_target(target))
-    {
-        return false;
+    let stripped = strip_sink_redirects(command);
+    if !policy::status_covers_all_segments(&stripped) {
+        return (false, false);
     }
-    let stripped = strip_output_redirects(&strip_sink_redirects(command));
-    let stripped = stripped.trim();
-    if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
-        return false;
-    }
-    if !policy::status_covers_all_segments(stripped) {
-        return false;
-    }
-    let segments = policy::segments(stripped);
+    let segments = policy::segments(&stripped);
+    let mut wrote = false;
     let mut saw_verifier = false;
     for segment in segments {
-        if policy::is_verifier(segment) {
+        let redirect_write = output_redirect_targets(segment)
+            .iter()
+            .any(|target| !safe_output_redirect_target(target));
+        let part = strip_output_redirects(segment);
+        if part.trim().is_empty() || policy::has_unquoted_gt_or_bg(&part) {
+            return (false, false);
+        }
+        if matches!(
+            policy::tokenize(&part).first().map(String::as_str),
+            Some("exit" | "exec" | "return")
+        ) {
+            return (false, false);
+        }
+        if !redirect_write && policy::is_verifier(&part) {
             saw_verifier = true;
-        } else if !read_only_segment(segment) {
-            return false;
+        } else if redirect_write || !read_only_segment(&part) {
+            wrote = true;
+            saw_verifier = false;
         }
     }
-    saw_verifier
+    (saw_verifier && !wrote, saw_verifier && wrote)
 }
 
 pub fn is_mutating(tool: &str, command: &str) -> bool {
@@ -2113,7 +2119,8 @@ fn read_only_segment(segment: &str) -> bool {
     let head = policy::command_base(first).to_ascii_lowercase();
     match head.as_str() {
         "git" => read_only_git(&tokens),
-        "cargo" => read_only_cargo(&tokens),
+        "cargo" => policy::cargo_fmt_check(&tokens),
+        "rustfmt" => policy::check_flag(&tokens[1..], false),
         // `set -e` and friends only change shell options; they never touch a
         // file or the network.
         "set" => harmless_set(&tokens),
@@ -2467,59 +2474,12 @@ fn skip_sed_address(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// `cargo fmt --check` only inspects formatting. A plain `cargo fmt` rewrites
-/// files and stays mutating. Leading `+toolchain` and cargo global options are
-/// skipped before the subcommand is checked; `fmt` must be followed by a
-/// `--check` token (including after `--`).
-fn read_only_cargo(tokens: &[String]) -> bool {
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        if token.starts_with('+') {
-            index += 1;
-        } else if matches!(
-            token.as_str(),
-            "--color" | "--config" | "-C" | "--explain" | "-Z"
-        ) {
-            index += 2;
-        } else if token.starts_with("--color=")
-            || token.starts_with("--config=")
-            || token.starts_with("--explain=")
-            || (token.starts_with("-C") && token.len() > 2)
-            || (token.starts_with("-Z") && token.len() > 2)
-            || (token.starts_with('-') && token != "--")
-        {
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    if tokens.get(index).map(String::as_str) != Some("fmt") {
-        return false;
-    }
-    tokens[index + 1..].iter().any(|token| token == "--check")
-}
-
 /// A `git` call that only inspects the repository. Leading global options
 /// (`-C <path>`, `--no-pager`, `--git-dir`, `--work-tree`) are skipped before
 /// the subcommand is checked, so `git -C repo status` is read-only while
 /// `git -C repo reset` is not. `--output` writes a file and is rejected.
 fn read_only_git(tokens: &[String]) -> bool {
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        match token.as_str() {
-            "-C" => index += 2,
-            "--no-pager" => index += 1,
-            "--git-dir" | "--work-tree" => {
-                if tokens.get(index + 1).is_none() {
-                    return false;
-                }
-                index += 2;
-            }
-            _ if token.starts_with("-C") && token.len() > 2 => index += 1,
-            _ if token.starts_with("--git-dir=") || token.starts_with("--work-tree=") => index += 1,
-            _ => break,
-        }
-    }
+    let index = policy::git_index(tokens);
     let Some(subcommand) = tokens.get(index) else {
         return false;
     };
@@ -4151,7 +4111,50 @@ still thinking";
     }
 
     #[test]
-    fn cargo_fmt_check_is_read_only_and_does_not_clear_dirty() {
+    fn only_a_successful_check_after_the_last_write_clears_dirty() {
+        let settings = staged();
+        for (command, exit, dirty) in [
+            (
+                "cargo fmt && cargo fmt -- --check && git --no-pager diff --check",
+                0,
+                false,
+            ),
+            ("cargo test && cargo fmt", 0, true),
+            (
+                "cargo fmt && cargo fmt --check && rustfmt src/lib.rs",
+                0,
+                true,
+            ),
+            ("cargo fmt && cargo fmt --check", 1, true),
+            ("cargo fmt && cargo fmt -- --check; true", 0, true),
+            ("cargo fmt || cargo test", 0, true),
+            ("cargo fmt | cargo test", 0, true),
+            ("cargo fmt && exit 0 && cargo test", 0, true),
+            ("echo data > src/lib.rs && cargo fmt --check", 0, false),
+            ("cargo fmt && rustfmt --check 'src/a; b|c.rs'", 0, false),
+        ] {
+            let mut state = Workflow::default();
+            note_post_with_outcome(
+                &mut state,
+                &settings,
+                PostNote {
+                    tool: "bash",
+                    command,
+                    mutated: true,
+                    exit_code: Some(exit),
+                    output_tail: "",
+                    raw_stop: false,
+                },
+                Some(Mutation::Changed),
+                None,
+                false,
+            );
+            assert_eq!(state.dirty_since_last_verification, dirty, "{command}");
+        }
+    }
+
+    #[test]
+    fn cargo_fmt_check_is_read_only_and_clears_dirty() {
         let settings = staged();
         let mut state = Workflow::default();
         note_post(
@@ -4182,8 +4185,8 @@ still thinking";
             },
         );
         assert!(
-            state.dirty_since_last_verification,
-            "fmt --check alone must not clear a dirty tree"
+            !state.dirty_since_last_verification,
+            "fmt --check must clear a dirty tree"
         );
 
         state.dirty_since_last_verification = false;

@@ -152,9 +152,14 @@ def canonical_checkpoint(value):
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
 
 
-FUNNEL_FIELDS = (
+LEGACY_FUNNEL_FIELDS = (
     "tool_results", "eligible", "recorded", "current", "selected", "cited",
     "dropped_non_proof", "dropped_aborted", "invalidated_stale", "evicted_budget",
+)
+
+
+FUNNEL_FIELDS = LEGACY_FUNNEL_FIELDS + (
+    "dropped_masked_exit", "dropped_before_write", "additional_checks",
 )
 
 
@@ -165,11 +170,11 @@ def evidence_funnel(detail):
         values = json.loads(detail.partition("detail=")[2] if "detail=" in detail else detail)
     except ValueError:
         return None
-    if not isinstance(values, dict) or set(values) != set(FUNNEL_FIELDS):
+    if not isinstance(values, dict) or not set(LEGACY_FUNNEL_FIELDS) <= values.keys() <= set(FUNNEL_FIELDS):
         return None
     if any(type(n) is not int or n < 0 for n in values.values()):
         return None
-    return values
+    return {field: values.get(field, 0) for field in FUNNEL_FIELDS}
 
 
 def verdicts(path):

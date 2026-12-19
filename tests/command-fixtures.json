@@ -60,6 +60,181 @@
       "id": "ro-cargo-fmt-check",
       "command": "cargo fmt --check",
       "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "fmt-forward",
+      "command": "cargo fmt -- --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "fmt-pkg",
+      "command": "cargo fmt -p pkg-core -- --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "fmt-package",
+      "command": "cargo fmt --package pkg-core --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "fmt-all",
+      "command": "cargo fmt --all --manifest-path pkg-core/Cargo.toml -- --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "rustfmt-check",
+      "command": "rustfmt --check src/lib.rs",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-check",
+      "command": "git diff --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-pager",
+      "command": "git --no-pager diff --check",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-index",
+      "command": "git diff --cached --check -- src/lib.rs",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-staged",
+      "command": "git diff --check --staged",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-rev",
+      "command": "git diff HEAD~1 HEAD --check -- src/lib.rs",
+      "mutating": false,
+      "verifier": true,
+      "workspace_write": false
+    },
+    {
+      "id": "rustfmt-write",
+      "command": "rustfmt src/lib.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "rustfmt-stdout",
+      "command": "rustfmt --emit stdout src/lib.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "fmt-path",
+      "command": "cargo fmt --manifest-path pkg--check/Cargo.toml",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "fmt-value",
+      "command": "cargo fmt -p --check",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "fmt-operand",
+      "command": "cargo fmt -- -- --check",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "rustfmt-operand",
+      "command": "rustfmt -- --check",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "rustfmt-config",
+      "command": "rustfmt --config-path --check src/lib.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "diff-output",
+      "command": "git diff --check --output=src/lib.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "write-then-check",
+      "command": "cargo fmt && cargo fmt -- --check && git --no-pager diff --check",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "check-then-write",
+      "command": "cargo test && cargo fmt",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "masked-write",
+      "command": "cargo fmt && cargo fmt -- --check; true",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "masked-after",
+      "command": "cargo fmt --check || rustfmt src/lib.rs",
+      "mutating": true,
+      "verifier": false,
+      "workspace_write": true
+    },
+    {
+      "id": "diff-path",
+      "command": "git diff -- --check",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "diff-value",
+      "command": "git diff -S --check",
+      "mutating": false,
+      "verifier": false,
+      "workspace_write": false
+    },
+    {
+      "id": "masked-fmt",
+      "command": "cargo fmt --check | head",
+      "mutating": false,
       "verifier": false,
       "workspace_write": false
     },
