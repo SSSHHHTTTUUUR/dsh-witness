@@ -87,6 +87,29 @@ def endpoint(process, port_file, log):
     raise RuntimeError("jev-proxy did not become ready")
 
 
+DEEPSEEK_FLASH_FAST_PROVIDER = "opencode-go-fast"
+DEEPSEEK_FLASH_FAST_MODEL = {
+    "id": "deepseek-v4.1-flash-fast",
+    "name": "DeepSeek V4.1 Flash 1214 Fast",
+    "input": ["text", "image"],
+    "contextWindow": 1000000,
+    "maxTokens": 384000,
+    "reasoningEfforts": {
+        "off": None,
+        "low": "low",
+        "high": "high",
+        "max": "max",
+    },
+    "compat": {
+        "supportsStore": False,
+        "supportsStrictMode": True,
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": False,
+        "thinkingFormat": "deepseek",
+    },
+}
+
+
 def overlay(base_url, token, profile):
     compaction = {
         "auto": True, "thresholdRatio": 0.25, "retainTokens": 36000,
@@ -111,7 +134,24 @@ def overlay(base_url, token, profile):
     }
     patches = [
         {"id": "llm-pi-ai", "config": {"providers": {
-            "opencode-go": {"baseURL": base_url, "apiKeyEnv": "OPENCODE_API_KEY"}
+            "opencode-go": {
+                "baseURL": base_url,
+                "apiKeyEnv": "OPENCODE_API_KEY",
+                "models": [{
+                    "id": "deepseek-v4.1-flash",
+                    "name": "DeepSeek V4.1 Flash 1214",
+                }],
+            },
+            # Separate openai-completions route so opencode-go keeps its built-in
+            # catalog metadata and native session-header wrapper.
+            DEEPSEEK_FLASH_FAST_PROVIDER: {
+                "displayName": "OpenCode Go (Fast)",
+                "api": "openai-completions",
+                "baseURL": base_url,
+                "apiKeyEnv": "OPENCODE_API_KEY",
+                "headers": {"x-opencode-session": f"dsh-jev-fast-{secrets.token_hex(12)}"},
+                "models": [DEEPSEEK_FLASH_FAST_MODEL],
+            },
         }}},
         {"id": "agent-default-model", "config": {
             "provider": "opencode-go", "model": "deepseek-v4.1-flash",
@@ -245,6 +285,18 @@ def main(args):
                     # session's home; inheriting HOME must not inherit that.
                     dsh_env.pop("DSH_HOME", None)
                 if profile == "dsh-tui":
+                    # Reset persisted TUI choice so every launch starts on standard
+                    # DeepSeek V4.1 Flash instead of a previously selected Fast run.
+                    prefs_dir = TUI_HOME / ".dsh-tui"
+                    model_pref = prefs_dir / "model.json"
+                    if not prefs_dir.is_symlink() and not model_pref.is_symlink():
+                        prefs_dir.mkdir(parents=True, exist_ok=True)
+                        model_pref.write_text(
+                            json.dumps(
+                                {"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
+                                indent=2,
+                            ) + "\n"
+                        )
                     dsh_env.update(
                         DSH_TUI_BACKEND="dsh",
                         DSH_TUI_NO_LAUNCHPAD="1",
