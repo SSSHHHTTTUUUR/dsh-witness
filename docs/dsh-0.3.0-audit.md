@@ -1,51 +1,95 @@
 # DSH 0.3.0 Upgrade & Audit Checklist
 
-Prepared on 2026-12-20 before upgrading Node.js and `@deepseek-ai/dsh`.
+Prepared on 2026-12-20; static source audit executed against staged
+`@deepseek-ai/dsh@0.3.0-rc.4` (`@earendil-works/pi-ai@1.10.0`) after upgrading
+the host runtime to Node `v24.22.3` (`nodejs24-bin` / `nodejs24-npm-bin`).
 
-## Current Blockers (Verified 2026-12-20)
+## Current Environment & Compatibility (Verified 2026-12-20)
 
 | Component | Installed | Required / Available |
 | --- | --- | --- |
-| Node.js | `v22.23.4` (`/usr/bin/node`) | `nodejs24` `1:24.22.3-1.fc45` in Fedora 45 `updates` |
-| `@deepseek-ai/dsh` | `0.2.2-rc.5` (requires `node >=24.9.0`) | `0.3.0-rc.4` (requires `node ^24.22.3 \|\| >=26.13.1`) |
-| `@deepseek-harness-tui/dsh-tui` (global) | `0.21.0` | `0.21.3` (matches shared profile) |
-| `@deepseek-harness-tui/dsh-tui` (profile) | `0.21.3` | Peer ranges list through `@deepseek-ai/dsh-*` `0.3.0-rc.2` |
+| Node.js | `v24.22.3` (`/usr/bin/node`) | Satisfies both `0.2.2-rc.5` (`>=24.9.0`) and `0.3.0-rc.4` (`^24.22.3 \|\| >=26.13.1`) |
+| npm | `11.19.1` (`/usr/bin/npm`) | Bundled via `nodejs24-npm-bin` |
+| `@deepseek-ai/dsh` | `0.2.2-rc.5` (live) | `0.3.0-rc.4` audited in scratch (not yet installed globally) |
+| `@deepseek-harness-tui/dsh-tui` | `0.21.3` (global launcher & profile) | Peer ranges list through `@deepseek-ai/dsh-*` `0.3.0-rc.2` |
 
 > [!WARNING]
-> Check `@deepseek-harness-tui/dsh-tui` peer ranges before upgrading `dsh` to `0.3.0-rc.4`: `dsh-tui@0.21.3` currently lists peer compatibility up to `0.3.0-rc.2`.
+> Check `@deepseek-harness-tui/dsh-tui` peer ranges before upgrading global `dsh` to `0.3.0-rc.4`: `dsh-tui@0.21.3` currently lists peer compatibility up to `0.3.0-rc.2`.
 
-## Pre-Upgrade Steps
+## Static Audit Findings on `dsh 0.3.0-rc.4`
 
-1. Install Node.js 24 (`sudo dnf swap nodejs22 nodejs24` or install `nodejs24` per Fedora packaging) and verify `node -v` reports `>=24.22.3`.
-2. Align global `dsh-tui` launcher with the shared profile (`0.21.3`).
-3. Upgrade `@deepseek-ai/dsh` in a test/staging run before relying on it for live worker tasks, and record the exact version in `docs/dsh-jev-deployment-current.md`.
+### 1. New built-in tools & `pre-execute` / mutation tracking
 
-## Post-Upgrade Audit Items
+- `dsh-base` replaced `dsh-tool-executor-native`/`ptc` with
+  `dsh-tool-registry-native`/`ptc`, removed `dsh-tool-working-directory`, and
+  added `dsh-agent-preset-registry` (also enabled explicitly in
+  `dsh-headless/cordis.patch.yml`), `dsh-session-store`,
+  `dsh-session-data-persisted`, `dsh-working-directory-context`,
+  `dsh-upstream-skills`, `dsh-cli-account`, and `dsh-deepseek-auth`.
+- New tool packages / names found in `0.3.0-rc.4`:
+  - `dsh-cua`: `cua_run_code` (runs arbitrary TypeScript against global `cua`
+    and hooks `tools/execute` for held-input cleanup).
+  - `dsh-cua-mcp`: `cua_get_api_reference`, `cua_reset`.
+  - `dsh-tool-document`: `document_render`, `document_convert`,
+    `document_recalculate`.
+  - `dsh-tool-exec-host`: `list_host`, `change_host` (switches target host,
+    e.g., SSH via `dsh-exec-host-ssh`, for subsequent tool calls).
+  - `dsh-tool-session-control`: `session_send_message`.
+- `dsh-tools` still gates registered tools through `tools/pre-execute` and
+  guards (only `UNKNOWN_TOOL` fails before `tools/pre-execute`).
+- Policy/mutation impact in [jev-bridge.mjs](../bridge/jev-bridge.mjs):
+  - `cua_run_code` does not match `isShell`, `FS_SEARCH_TOOLS`, `EDIT_TOOLS`,
+    or `WRITE_NAME`, so `localDenyDetail` does not inspect its TypeScript body;
+    `readOnlyToolName` returns `false`, so it is conservatively treated as a
+    possible mutator.
+  - `change_host` can reroute later tool calls to a remote host; keep it out of
+    unreviewed allow-lists and audit its runtime behavior before enabling
+    `dsh-tool-exec-host`.
+  - `document_render`, `document_convert`, `document_recalculate`,
+    `cua_reset`, and `session_send_message` are conservatively treated as
+    non-read-only; `cua_get_api_reference` and `list_host` match read-only
+    prefixes/infixes.
+- Remaining runtime step after upgrading `dsh`: run
+  `eval/runtime_policy_probe.mjs` and `eval/runtime_probe.mjs` against the
+  upgraded binary and inspect live tool lists for headless and TUI profiles.
 
-### 1. New built-in tools (especially Computer Use / CUA)
+### 2. `compactPressure` and `tool-result-pruner` — **NOT fixed yet**
 
-- Enumerate every registered tool name and argument schema exposed by headless and TUI profiles in `dsh 0.3.0-rc.x`.
-- Verify none can bypass `tools.guard` / `tools/pre-execute` in [jev-bridge.mjs](../bridge/jev-bridge.mjs) or `policy::is_fs_or_search_tool` / `policy::is_shell_tool` in [src/policy.rs](../src/policy.rs) and [src/enforce.rs](../src/enforce.rs).
-- Check whether new tools should be added to `READ_ONLY_TOOLS` or treated as mutating in [jev-bridge.mjs](../bridge/jev-bridge.mjs) (`WRITE_NAME`, `READ_ONLY_TOOLS`, `EDIT_TOOLS`, `FS_SEARCH_TOOLS`) so mutation epoch tracking and evidence invalidation stay accurate.
-- Run `eval/runtime_policy_probe.mjs` and `eval/runtime_probe.mjs` against the upgraded `dsh`.
+- In `dsh-compaction-basic/lib/index.js` (`compactPressure`, lines 999–1004),
+  `0.3.0-rc.4` still calls `prune.pruneSession(agent.session)`, re-measures,
+  and returns `null` early if `measurement.totalTokens < spec.thresholdTokens`.
+- **Action:** keep `pruner.thresholdChars = 1_000_000_000` in
+  [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py) until upstream
+  removes the prune-only early exit.
 
-### 2. `compactPressure` and `tool-result-pruner`
+### 3. `retainTokens` and `pi-ai` image token counting — **Fixed in `0.3.0-rc.4`**
 
-- Inspect `compaction-basic` in the upgraded `@deepseek-ai/dsh-*` packages to see whether prune-only early exit before summarization is fixed.
-- Currently [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py) sets `pruner.thresholdChars = 1_000_000_000` so every threshold crossing summarizes down to `retainTokens`.
-- If fixed, replace `1e9` with a real threshold, update assertions in [scripts/jev-launcher-test.py](../scripts/jev-launcher-test.py), and verify compaction anchor delivery and telemetry in a real long session.
+- `@earendil-works/pi-ai` moved from `1.8.0` to `1.10.0`.
+- `dsh-llm-pi-ai` now implements `imageRequestPricing()` / `priceImages()`
+  (absent in `0.2.2-rc.5`) using
+  `estimateTextAndImageContentTokens([{ type: "image", mimeType: "image/png", data: "" }])`
+  (`Math.ceil(4800 / 3.5) = 1372` visual tokens per retained image, `0` when
+  offloaded or text-only).
+- `dsh-token-meter` bumped `contextBreakdown` `stateVersion` from `6` to `7`
+  and now sums every surviving system message rather than only the last one.
+- **Action:** after upgrading global `dsh`, re-run
+  `research/capture_dsh_image_context.mjs` / `research/test_image_context.mjs`
+  and a real image compaction probe before raising `retainTokens` above
+  `36000` (and updating `expected_compaction` in
+  [scripts/jev-launcher-test.py](../scripts/jev-launcher-test.py)).
 
-### 3. Recalibrate `retainTokens`
+### 4. `liangshen` compatibility — **Keep for now**
 
-- Currently [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py) clamps `retainTokens` to `36000` to work around pi-ai image token counting.
-- Verify the pi-ai version bundled in `dsh 0.3.0-rc.x` and re-run `research/capture_dsh_image_context.mjs` / `research/test_image_context.mjs` plus a compaction probe with image attachments.
-- Adjust `retainTokens` (and update `expected_compaction` in [scripts/jev-launcher-test.py](../scripts/jev-launcher-test.py)) only after verifying actual request sizes and token counts.
-
-### 4. Remove `liangshen` compatibility when dropped
-
-- Track `dsh-tui 0.22.0`. Once `presets/liangshen/agent.cordis.yml` is removed, delete the `liangshen` branch in `tui_presets()` / `preset_config()` inside [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py) and its corresponding cases in [scripts/jev-launcher-test.py](../scripts/jev-launcher-test.py).
+- `dsh-tool-subagent-control` in `0.3.0-rc.4` still does not export
+  `./list-agents`.
+- `@deepseek-harness-tui/dsh-tui` latest on npm is still `0.21.3` (`0.22.0`
+  is not released yet).
+- **Action:** keep the `liangshen` branch in `tui_presets()` /
+  `preset_config()` inside [scripts/dsh-jev-launcher.py](../scripts/dsh-jev-launcher.py)
+  until `dsh-tui 0.22.0` removes `presets/liangshen/agent.cordis.yml`.
 
 ### 5. Local environment cleanup
 
-- Confirm any pending edits to `~/.codex/skills/orchestrate-agents/` match the `0.2.2` launcher (`/jev/config` readiness, configurable `jev.toml` model/effort/host policy, `revision` file).
-- After a couple of successful `dsh-jev` runs on the shared profile layout, remove `~/.dsh/jev-profiles-backup.*`.
+- `~/.codex/skills/orchestrate-agents/` updated for `0.2.2` on 2026-12-20.
+- After a couple of successful `dsh-jev` runs on the shared profile layout,
+  remove `~/.dsh/jev-profiles-backup.*`.
