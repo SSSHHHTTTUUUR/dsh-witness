@@ -5,6 +5,7 @@ Runs the candidate launcher against a stub worker binary, a copied real proxy
 binary, a stub upstream, and synthetic credentials inside a throwaway HOME.
 No real credential is read; key files contain synthetic marker values only.
 """
+import hashlib
 import http.server
 import os
 import runpy
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch as patch_env
 
 LAUNCHER = Path(__file__).with_name("dsh-jev-launcher.py")
 AK = "api" + chr(45) + "key"
@@ -197,6 +199,11 @@ def pruner_errors(config):
 
 
 def main():
+    with tempfile.TemporaryDirectory(prefix="dsh-jev-test-") as td, patch_env.dict(os.environ, HOME=td):
+        return run_tests(Path(td))
+
+
+def run_tests(root):
     failures = []
     upstream_port = free_port()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), Silent)
@@ -225,16 +232,63 @@ def main():
           and headless_metadata[0].get("compaction") == expected_compaction
           and headless_metadata[0].get("pruner") == expected_pruner,
           repr(headless_metadata))
+    modules = root / ".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui/node_modules"
+    agent = modules / "@deepseek-harness-tui/dsh-tui/presets/liangshen/agent.cordis.yml"
+    agent.parent.mkdir(parents=True)
+    agent.write_text("name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'")
+    control = root / ".local/node_modules/@deepseek-ai/dsh-tool-subagent-control/package.json"
+    control.parent.mkdir(parents=True)
+    control.write_text('{"exports": {"./list-agents": "./list.js"}}')
     tui = overlay("http://localhost", "stub", "dsh-tui")
     presets = {item["config"]["preset"]: item["config"]["config"]
                for patch in tui for item in patch.get("insert", [])
                if item["id"].startswith("jev-compaction-")}
-    preset_names = ("standard", "ptc", "cordis", "liangshen")
-    expected_preset = {"compaction-basic": expected_compaction, "tool-result-pruner": expected_pruner}
+    preset_names = ("standard", "ptc", "minimal", "cordis", "liangshen")
     check("tui presets covered", set(presets) == set(preset_names))
-    check("tui compaction and pruner", presets == dict.fromkeys(preset_names, expected_preset))
+    role = "You are a coding agent powered by the {{model}} model."
+    prompt = next(p["config"] for p in headless if p.get("id") == "system-prompt")
+    block = prompt["personaSuffix"]
+    encoded = block.encode("utf-8")
+    check("exact static brief", hashlib.sha256(encoded).hexdigest() ==
+          "2c3b261baf62de77e0755b2baec6a2516f0749f818157a735bcbbb421003a9f7")
+    check("prompt budget and no template variables", len(encoded) <= 2000 and "{{" not in block)
+    check("headless keeps deployment role", prompt == {"personaPrefix": role, "personaSuffix": block})
+    for name, cfg in presets.items():
+        persona = {"prefix": role}
+        if name == "cordis":
+            persona["prefix"] += " You help the user customize DeepSeek Harness itself."
+        if name in ("minimal", "liangshen"):
+            persona = {"prefix": "You are a helpful software engineer assistant.",
+                       "complete": True, "includeRuntimeContext": False}
+        persona["prefix"] += "\n\n" + block
+        expected = {"compaction-basic": expected_compaction, "persona": persona}
+        if name != "minimal":
+            expected["tool-result-pruner"] = expected_pruner
+        check(f"{name} persona, compaction and pruner", cfg == expected)
+    for profile in ("headless", "dsh-tui"):
+        fresh = overlay("http://localhost:9000", "different-token", profile)
+        if profile == "headless":
+            check("headless prompt stable",
+                  [p["config"] for p in fresh if p.get("id") == "system-prompt"] == [prompt])
+        else:
+            check("all preset prompts stable", [item["config"]["config"] for patch in fresh
+                  for item in patch.get("insert", []) if item["id"].startswith("jev-compaction-")]
+                  == list(presets.values()))
+    control.write_text('{"exports": {".": "./index.js"}}')
+    compat = [item for p in overlay("http://localhost", "stub", "dsh-tui") for item in p.get("insert", [])]
+    declared = [item["config"] for item in compat if item.get("name") == "@deepseek-ai/dsh-agent-preset"]
+    check("no duplicate liangshen", len(declared) == 1 and declared[0]["id"] == "liangshen"
+          and not any(item["config"].get("preset") == "liangshen" for item in compat))
+    include = declared[0]["plugins"][0]["config"]
+    check("liangshen disables only redundant list-agents", include["path"] == agent.as_uri()
+          and include["patches"] == [{"id": k, "config": v} for k, v in presets["liangshen"].items()]
+          + [{"id": "tool-subagent-list-agents", "disabled": True}])
+    agent.unlink()
+    check("removed liangshen gets no patch", not any("liangshen" in item["id"]
+          for p in overlay("http://localhost", "stub", "dsh-tui") for item in p.get("insert", [])))
     compaction_configs = [expected_compaction] + [cfg.get("compaction-basic") for cfg in presets.values()]
-    pruner_configs = [expected_pruner] + [cfg.get("tool-result-pruner") for cfg in presets.values()]
+    pruner_configs = [expected_pruner] + [cfg.get("tool-result-pruner") for name, cfg in presets.items()
+                                          if name != "minimal"]
     compaction_errors_found = [error for cfg in compaction_configs for error in compaction_errors(cfg)]
     pruner_errors_found = [error for cfg in pruner_configs for error in pruner_errors(cfg)]
     check("compaction config compatible", not compaction_errors_found, "; ".join(compaction_errors_found))
