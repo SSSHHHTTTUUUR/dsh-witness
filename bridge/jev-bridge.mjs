@@ -57,7 +57,7 @@ export function classifyAnchorEvidence(selected) {
   return { confirmed, deadEnds };
 }
 export const inject = ["tools", "commands"];
-export const BRIDGE_VERSION = "0.2.1";
+export const BRIDGE_VERSION = "0.2.2";
 function readRevisionFile(url) {
   try {
     const info = lstatSync(url);

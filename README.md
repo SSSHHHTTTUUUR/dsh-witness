@@ -84,9 +84,14 @@ Policy checks look at the arguments of tools that actually read, write, search, 
 
 ## Automatic DSH diagnostics
 
-Install `jev-bridge.mjs`, `jev-progress.mjs` and `jev-evidence.mjs` together
-from `bridge/` alongside the release binary in
-`~/.local/lib/dsh-jev/`. Only the owner should be able to write them.
+Run `scripts/install-local.sh` from the repository root to build the release
+binary with an embedded `JEV_PROXY_REVISION`, verify no `dsh-jev`/`jev-proxy`
+process is running, atomically install the launcher, `jev-proxy`,
+`jev-bridge.mjs`, `jev-progress.mjs`, `jev-evidence.mjs` and the `revision`
+marker into `~/.local/`, print SHA-256 checksums, and run `dsh-jev --check`.
+Only the owner should be able to write the installed files. `jev-proxy` never
+reads live git state at runtime, and the launcher/bridge fall back to the
+installed `~/.local/lib/dsh-jev/revision` marker when outside a checkout.
 To opt in on the next launch, set these in `jev.toml`:
 
 ```toml

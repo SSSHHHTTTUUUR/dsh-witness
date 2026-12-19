@@ -73,7 +73,7 @@ async function fixture(t, { flags = {}, telemetry = true, respond = null } = {})
     controlToken: "fixture",
     verificationReminders: false,
     metadata: {
-      bridge_version: "0.2.1",
+      bridge_version: "0.2.2",
       model: "deepseek-v4.1-flash",
       compaction: { thresholdRatio: 0.25, retainTokens: 36000, maxTokens: 16384 },
       profile: "headless",

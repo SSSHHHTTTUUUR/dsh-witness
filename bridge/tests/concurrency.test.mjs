@@ -129,7 +129,7 @@ async function createBridge(t, options = {}) {
     controlToken: "fixture",
     verificationReminders: options.reminders !== false,
     metadata: {
-      bridge_version: "0.2.1",
+      bridge_version: "0.2.2",
       model: "deepseek-v4.1-flash",
       compaction: { thresholdRatio: 0.25, retainTokens: 36000 },
       profile: "headless",

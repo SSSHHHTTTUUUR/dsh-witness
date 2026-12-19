@@ -242,7 +242,7 @@ def overlay(base_url, token, profile, config):
         "thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024,
     }
     metadata = {
-        "bridge_version": "0.2.1",
+        "bridge_version": "0.2.2",
         "bridge_revision": repo_revision(),
         "model": model,
         "reasoning_effort": effort,

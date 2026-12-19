@@ -4,6 +4,56 @@ All notable changes to `jev-proxy` and the `dsh-jev` launcher are recorded
 here. Versions follow semantic versioning. `scripts/opencode-review` has an
 independent interface version and is not coupled to this number.
 
+## 0.2.2 — 2026-12-20
+
+### Added
+
+- `build.rs` embeds `JEV_PROXY_REVISION` into `jev-proxy` at compile time so
+  runtime checks never inspect the live git checkout; `scripts/install-local.sh`
+  and `scripts/package-release.sh` also write a `0600` `revision` marker file
+  under `~/.local/lib/dsh-jev/` read safely by both the launcher and the bridge.
+- `scripts/install-local.sh`: idempotent local installer that refuses to run
+  while `dsh-jev` or `jev-proxy` is active, builds release with a matching
+  `JEV_PROXY_REVISION`, replaces all runtime artifacts atomically via
+  `install` + `mv`, writes `revision`, prints SHA-256 digests, and runs
+  `dsh-jev --check`.
+- Configurable top-level `jev.toml` settings: `worker_model`,
+  `reasoning_effort` (alias `reasoningEffort`), `upstream_proxy`,
+  `blocked_paths`, and `blocked_commands` (extending Linux defaults).
+  `/jev/config` exposes effective settings and `host_policy` to the launcher
+  and bridge.
+- Opt-in `--github` launcher flag exposing the caller's `gh` login and
+  selected Git identity/signing settings inside isolated worker sessions.
+- Separate `opencode-go-fast` route (`deepseek-v4.1-flash-fast`) while
+  resetting TUI startup selection to the configured primary `worker_model`.
+- Persistent session invariants across compaction via `system-prompt` (headless)
+  and `preset-patch` (TUI presets, including `liangshen` compatibility handling).
+- Shared DSH `profiles/` tree between real and isolated homes while keeping
+  session transcripts, credentials, and `.dsh-tui/` isolated.
+- `docs/dsh-0.3.0-audit.md` checklist covering the upcoming Node 24+ and
+  `dsh 0.3.0-rc.x` upgrade audit.
+
+### Changed
+
+- Flattened bridge sources from `bridge/home/tea/config/dsh/` to `bridge/`,
+  removed host-specific `/etc/sing-box`, `nixos-rebuild`, and `nix flake check`
+  rules from code, and replaced fixed user paths in tests and docs.
+- `dsh-jev --check` now prints both `proxy=<rev>` and `bridge=<rev>`.
+
+### Fixed
+
+- `detectRevision()` in `bridge/jev-bridge.mjs` now resolves the repository
+  root relative to `bridge/` (`../`) instead of the removed nested layout.
+- `proxy_revision` in installed binaries is no longer relabeled `-dirty` by
+  subsequent edits in the source checkout.
+- Installed `~/.local/bin/dsh-jev` no longer reports `bridge_revision: unknown`
+  when running outside the repository checkout.
+
+### Removed
+
+- Retired historical `docs/dsh-jev-deployment.md` and
+  `bridge/changes-vs-installed.patch`.
+
 ## 0.2.1 — 2026-12-13
 
 ### Fixed
