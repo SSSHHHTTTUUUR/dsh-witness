@@ -1,8 +1,8 @@
-// Offline integration assessment for exact-image reuse on installed DSH
-// 0.2.2-rc.5. The harness builds synthetic but schema-valid Session logs, drives
+// Offline integration assessment for exact-image reuse on installed DSH.
+// The harness builds synthetic but schema-valid Session logs, drives
 // the installed message projection / compaction / image-offload code, assembles
 // requests through installed dsh-llm-pi-ai `toPiContext`, serializes with
-// installed pi-ai 1.8.0 `openai-completions`, and captures the fetch body.
+// installed pi-ai `openai-completions`, and captures the fetch body.
 //
 // The optional reuse body is produced only as a measurement probe through the
 // pi-ai `onPayload` hook. DSH does not expose `onPayload`; the probe is not an
@@ -54,16 +54,20 @@ const packageJson = root => JSON.parse(readFileSync(join(root, 'package.json'), 
 const sha256 = value => createHash('sha256').update(value).digest('hex')
 const fileSha256 = path => sha256(readFileSync(path))
 
+const dshPackage = packageJson(dsh)
+const cliVersion = execFileSync(process.execPath, [join(dsh, dshPackage.bin.dsh), '--version'], {
+  encoding: 'utf8',
+}).trim()
 const versions = {
-  dsh: packageJson(dsh).version,
+  dsh: cliVersion,
   dsh_llm_pi_ai: packageJson(join(dsh, 'node_modules/@deepseek-ai/dsh-llm-pi-ai')).version,
   dsh_compaction_image_offload: packageJson(join(dsh, 'node_modules/@deepseek-ai/dsh-compaction-image-offload')).version,
   pi_ai: packageJson(join(dsh, 'node_modules/@earendil-works/pi-ai')).version,
 }
-if (versions.dsh !== '0.2.2-rc.5') throw new Error(`expected DSH 0.2.2-rc.5, got ${versions.dsh}`)
-if (versions.dsh_llm_pi_ai !== '0.2.2-rc.5') throw new Error('unexpected dsh-llm-pi-ai version')
-if (versions.dsh_compaction_image_offload !== '0.2.2-rc.5') throw new Error('unexpected dsh-compaction-image-offload version')
-if (versions.pi_ai !== '1.8.0') throw new Error(`expected pi-ai 1.8.0, got ${versions.pi_ai}`)
+if (cliVersion !== dshPackage.version) throw new Error(`DSH CLI ${cliVersion} differs from package ${dshPackage.version}`)
+for (const name of ['dsh_llm_pi_ai', 'dsh_compaction_image_offload']) {
+  if (versions[name] !== versions.dsh) throw new Error(`unexpected ${name} version: ${versions[name]}`)
+}
 
 const sessionLib = join(dsh, 'node_modules/@deepseek-ai/dsh-session/lib/index.js')
 const formatCatalogLib = join(dsh, 'node_modules/@deepseek-ai/dsh-session-format-catalog/lib/index.js')
@@ -72,7 +76,23 @@ const offloadProjectionLib = join(dsh, 'node_modules/@deepseek-ai/dsh-compaction
 const attachmentLocalLib = join(dsh, 'node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js')
 const sdk = join(dsh, 'node_modules/@earendil-works/pi-ai/dist')
 
-const { Session, SessionId, appendPluginRecord } = await import(pathToFileURL(sessionLib).href)
+const sessionApi = await import(pathToFileURL(sessionLib).href)
+const { SessionId, checkSessionLog } = sessionApi
+const storePackage = sessionApi.Session ? 'dsh-session' : 'dsh-session-store'
+const storeRoot = join(dsh, 'node_modules/@deepseek-ai', storePackage)
+const { Session, appendPluginRecord } = await import(pathToFileURL(join(storeRoot, 'lib/index.js')).href)
+const { ArraySessionData } = sessionApi.Session ? {} : await import(
+  pathToFileURL(join(dsh, 'node_modules/@deepseek-ai/dsh-session-data/lib/index.js')).href
+)
+
+function buildSession(header, events, inheritedEventCount, projections, mode) {
+  if (sessionApi.Session) return Session.create(header.id, events, header, inheritedEventCount, projections)
+  const log = checkSessionLog(header.id, header, events, inheritedEventCount, 'snapshot')
+  // These synthetic logs have no registered session state or request header.
+  const data = new ArraySessionData(log, { getState: () => undefined })
+  return Session.fromData(data, { mode, projections })
+}
+
 const { sessionFormatCatalog } = await import(pathToFileURL(formatCatalogLib).href)
 const { currentSessionMessageProjections } = await import(pathToFileURL(projectionsLib).href)
 const { imageOffloadProjection } = await import(pathToFileURL(offloadProjectionLib).href)
@@ -244,7 +264,7 @@ class SessionBuilder {
   }
 
   build(projections = [imageOffloadProjection]) {
-    return Session.create(SessionId(this.id), this.events, this.header, 0, projections)
+    return buildSession(this.header, this.events, 0, projections, 'create')
   }
 }
 
@@ -274,22 +294,20 @@ function refsHash(refs) {
   return sha256(JSON.stringify(refs))
 }
 
+const resizePolicy = { minShrinkFactor: 1.1, byteHeadroom: 0.95 }
+
 function makeImageContext(limits = {}) {
   const byId = new Map()
   const readCalls = []
   const attachments = {
     imageHostPath: () => undefined,
-    async readImageRequest(ref) {
+    async readImageRequest(ref, target) {
       const id = String(ref.attachmentId)
       readCalls.push(id)
       const data = byId.get(id)
       if (data === undefined) throw new Error(`missing fixture attachment ${id}`)
       return {
-        variantId: requestImageVariantId(ref, {
-          width: ref.width,
-          height: ref.height,
-          maxBytes: 1024 * 1024,
-        }),
+        variantId: requestImageVariantId(ref, target, resizePolicy),
         attachment: ref,
         data,
         mediaType: ref.mediaType,
@@ -572,13 +590,7 @@ function restoreSession(session, projections = currentSessionMessageProjections)
   })
   for (const row of physical.rows) restore.decodeRow(row)
   const artifact = restore.finish()
-  return Session.create(
-    SessionId(artifact.header.id),
-    artifact.events,
-    artifact.header,
-    artifact.inheritedEventCount,
-    projections,
-  )
+  return buildSession(artifact.header, artifact.events, artifact.inheritedEventCount, projections, 'restore')
 }
 
 // A downstream-style plugin projection. It is deliberately NOT a DSH-supported
@@ -674,8 +686,9 @@ function staticChecks() {
     'utf8',
   )
   const sessionTypesSource = readFileSync(join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/types.ts'), 'utf8')
-  const sessionIndexSource = readFileSync(join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/index.ts'), 'utf8')
+  const sessionIndexSource = readFileSync(join(storeRoot, 'src/index.ts'), 'utf8')
   const sessionSurfaceSource = readFileSync(join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/surface.ts'), 'utf8')
+  const storeSurfaceSource = readFileSync(join(storeRoot, 'src/surface.ts'), 'utf8')
   const knownEventTypesSource = readFileSync(join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/known-event-types.ts'), 'utf8')
   const compactionSource = readFileSync(join(dsh, 'node_modules/@deepseek-ai/dsh-compaction-basic/src/region.ts'), 'utf8')
   const serializerStart = piSource.indexOf('else if (msg.role === "toolResult")')
@@ -706,7 +719,7 @@ function staticChecks() {
       downstream_events_excluded_from_known_catalog: knownEventTypesSource.includes('Downstream (out-of-repo) plugin events are outside this list'),
       plugin_record_is_ignorable: sessionIndexSource.includes('ignorable: true'),
       unknown_ignorable_cannot_carry_surface_op: sessionSurfaceSource.includes('event.ignorable === true) return'),
-      unknown_ignorable_can_still_be_projected_when_registered: sessionSurfaceSource.includes('projections.find(item => item.type === event.type)'),
+      unknown_ignorable_can_still_be_projected_when_registered: storeSurfaceSource.includes('projections.find(item => item.type === event.type)'),
       projection_contract_requires_session_event_map: sessionSurfaceSource.includes('declare it with `@messageProjection` in SessionEventMap'),
       plugin_record_contract_says_never_model_visible: sessionIndexSource.includes('enters the model-visible surface'),
     },
@@ -742,7 +755,8 @@ const sourceFiles = {
   'dsh-llm/src/content.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-llm/src/content.ts'),
   'dsh-llm/src/types.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-llm/src/types.ts'),
   'dsh-session/src/surface.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/surface.ts'),
-  'dsh-session/src/index.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/index.ts'),
+  [`${storePackage}/src/surface.ts`]: join(storeRoot, 'src/surface.ts'),
+  [`${storePackage}/src/index.ts`]: join(storeRoot, 'src/index.ts'),
   'dsh-session/src/types.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/types.ts'),
   'dsh-session/src/known-event-types.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-session/src/known-event-types.ts'),
   'dsh-compaction-image-offload/src/image-offload.ts': join(dsh, 'node_modules/@deepseek-ai/dsh-compaction-image-offload/src/image-offload.ts'),
@@ -1120,11 +1134,11 @@ try {
     const session = builder.build()
     const captured = await captureSession(session)
     const measured = measureBody(captured.body)
-    const target128 = { width: 128, height: 128, maxBytes: 1024 * 1024 }
-    const target64 = { width: 64, height: 64, maxBytes: 1024 * 1024 }
-    const variantSameA = String(requestImageVariantId(first.ref, target128))
-    const variantSameB = String(requestImageVariantId(second.ref, target128))
-    const variantOther = String(requestImageVariantId(first.ref, target64))
+    const target128 = { width: 128, height: 128, maxImageBytes: 1024 * 1024, imageTargetBytes: 1024 * 1024 }
+    const target64 = { ...target128, width: 64, height: 64 }
+    const variantSameA = String(requestImageVariantId(first.ref, target128, resizePolicy))
+    const variantSameB = String(requestImageVariantId(second.ref, target128, resizePolicy))
+    const variantOther = String(requestImageVariantId(first.ref, target64, resizePolicy))
     if (variantSameA !== variantSameB) throw new Error('same attachment and target must share a variant')
     if (variantSameA === variantOther) throw new Error('different target must not share a variant')
     if (measured.detail_field_present) throw new Error('serialized request unexpectedly carries detail')

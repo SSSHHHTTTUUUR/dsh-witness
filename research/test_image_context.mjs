@@ -3,6 +3,8 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { readFileSync, realpathSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
@@ -18,6 +20,7 @@ function runHarness() {
 }
 
 function installedDshAvailable() {
+  if (process.env.DSH_ROOT) return true
   try {
     execFileSync('which', ['dsh'], { stdio: 'ignore' })
     return true
@@ -34,8 +37,11 @@ test('installed DSH image-context assessment is deterministic and fail-closed',
 
   const report = JSON.parse(first)
   assert.equal(report.schema, 'dsh-image-context-results/1')
-  assert.equal(report.installed.dsh, '0.2.2-rc.5')
-  assert.equal(report.installed.pi_ai, '1.8.0')
+  const root = process.env.DSH_ROOT ? resolve(here, process.env.DSH_ROOT)
+    : dirname(dirname(realpathSync(execFileSync('which', ['dsh'], { encoding: 'utf8' }).trim())))
+  const version = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version
+  assert.equal(report.installed.dsh, version(root))
+  assert.equal(report.installed.pi_ai, version(join(root, 'node_modules/@earendil-works/pi-ai')))
   assert.equal(report.fixture.provider_calls, 0)
   assert.equal(report.tokens_and_billing.provider_calls, 0)
   assert.equal(report.tokens_and_billing.token_counts_measured, false)
@@ -45,6 +51,8 @@ test('installed DSH image-context assessment is deterministic and fail-closed',
   assert.equal(report.static_checks.dsh_image_reuse_event_present, false)
   assert.equal(report.static_checks.image_block.detail_field_present, false)
   assert.equal(report.static_checks.openai_serializer.image_detail_field_present, false)
+
+  assert.equal(report.static_checks.external_plugin_model_visible_event.unknown_ignorable_can_still_be_projected_when_registered, true)
 
   const repeatedTwo = report.scenarios.repeated_2
   assert.equal(repeatedTwo.baseline.image_occurrences, 2)

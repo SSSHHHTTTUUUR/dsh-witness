@@ -55,14 +55,14 @@ Prepared on 2026-12-20; static source audit checked against
   and `eval/tui_probe.py` (`fullscreen exit 0`) all passed; none of `cua_*`,
   `document_*`, `change_host`, or `session_send_message` appeared in the default
   headless tool catalog.
-- Known outdated probe assertions (not `dsh 0.3.0` regressions):
-  `eval/runtime_probe.mjs:342` checks legacy `acceptance=incomplete`/`pass`
-  instead of `unverified`/`verified`, and
-  `research/capture_dsh_image_context.mjs:63` pins `0.2.2-rc.5`.
-- Note: `npm 11.19.1` skipped install scripts (outside `allowScripts`) for
-  `@deepseek-ai/dsh-subprocess-local`, `koffi`, `node-pty`, and `protobufjs`;
-  headless and PTY probes passed, though embedded terminal/subprocess behavior
-  should be watched during interactive use.
+- The runtime probe checks `verified` / `unverified` acceptance and `unavailable`
+  during outages. Resume without fresh evidence keeps the historical verdict
+  and stays in `monitor` without another acceptance call.
+- `npm 11.19.1` skipped install scripts outside `allowScripts`. On Node
+  `v24.22.3`, both DSH and the TUI profile's linked `@deepseek-ai` tree ran
+  `dsh-subprocess-local` commands and PTYs with Linux scope containment.
+  `node-pty` and `koffi` loaded their Linux x64 prebuilds. A libc `getpid`
+  call and a `protobufjs` encode/decode round trip passed.
 
 ### 2. `compactPressure` and `tool-result-pruner` — **NOT fixed yet**
 
@@ -84,9 +84,9 @@ Prepared on 2026-12-20; static source audit checked against
   offloaded or text-only).
 - `dsh-token-meter` bumped `contextBreakdown` `stateVersion` from `6` to `7`
   and now sums every surviving system message rather than only the last one.
-- **Action:** after upgrading global `dsh`, re-run
-  `research/capture_dsh_image_context.mjs` / `research/test_image_context.mjs`
-  and a real image compaction probe before raising `retainTokens` above
+- The offline `research/capture_dsh_image_context.mjs` and
+  `research/test_image_context.mjs` passed on DSH `0.3.0-rc.2` with pi-ai `1.10.0`.
+- **Action:** run a real image compaction probe before raising `retainTokens` above
   `36000` (and updating `expected_compaction` in
   [scripts/jev-launcher-test.py](../scripts/jev-launcher-test.py)).
 

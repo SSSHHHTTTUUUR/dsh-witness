@@ -329,6 +329,7 @@ await hooks.get("tools/post-execute")(
 const compactStatus = await post(proxyUrl, "/jev/control", { command: "status" }, control("compact-a"));
 report.protocol.compactionKeepsDirty = compactStatus.json?.dirty === true;
 
+const expectedAcceptance = missing ? "unverified" : "verified";
 if (diagnostics) {
   const subject = agent("status-check");
   const messages = [{ source: {kind:"user"}, content: requirements.join(". ") }];
@@ -339,7 +340,7 @@ if (diagnostics) {
   await hooks.get("agent/turn-stopping")({agent:subject});
   const status = await commands.get("jev").handler({agent:subject,rawInput:"status"});
   report.protocol.status = status.text;
-  if (!status.text.includes("acceptance=" + (missing ? "incomplete" : "pass"))) fail("unexpected /jev status: " + status.text);
+  if (!status.text.split(/\s+/).includes("acceptance=" + expectedAcceptance)) fail("unexpected /jev status: " + status.text);
 }
 
 let sessionId;
@@ -485,18 +486,19 @@ report.ok = dshExit === 0
 if (diagnostics) {
   const records = existsSync(checkpoints) ? readdirSync(checkpoints) : [];
   const saved = records.length === 1 && JSON.parse(readFileSync(join(checkpoints, records[0]))).state;
-  const expected = outage ? "unavailable" : missing ? "incomplete" : "pass";
+  const expected = outage ? "unavailable" : expectedAcceptance;
   report.dsh.checkpoint = saved?.outcome?.status || "missing";
   if (resume) {
-    // The second process sees the old read in model history but performs
-    // no new I/O. It must keep the goal and require fresh evidence.
+    // The checkpoint retains the historical outcome. Without a fresh read
+    // the resumed turn stays in monitor and must not request acceptance again.
     report.ok &&= saved?.goal === obligation && saved.historicalCount === 1 &&
-      report.dsh.checkpoint === "incomplete" &&
-      calls.filter(c => c.kind === "acceptance" && c.verdict === "incomplete").length === 1 &&
+      saved.turn === 2 && saved.phase === "monitor" && saved.finished === false &&
+      report.dsh.checkpoint === "verified" &&
+      calls.filter(c => c.kind === "acceptance").length === 1 &&
       calls.filter(c => c.kind === "triage").length === 1;
   } else report.ok &&= report.dsh.checkpoint === expected;
   report.ok &&= ["triage", "plan_review", "acceptance"].every(kind =>
-    calls.filter(c => c.kind === kind && c.session && c.agent && c.verdict === (kind === "triage" ? "ready" : kind === "acceptance" ? expected : "pass")).length === 1)
+    calls.filter(c => c.kind === kind && c.session && c.agent && c.verdict === (kind === "triage" ? "ready" : kind === "acceptance" ? expected : "verified")).length === 1)
     && (course ? wire.some(w => w.notice) && calls.filter(c => c.kind === "course_check" && c.verdict === "advise").length === 1 : wire.length === (resume ? 3 : 2))
     && wire.every(w => ["acceptance", "review", "context", "fact_check", "search_relevance"].every(name => w.tools.includes("jev_" + name)));
 }
