@@ -68,8 +68,11 @@ def probe(home, port):
     binary.mkdir(parents=True)
     (binary / "dsh").symlink_to((HOME / ".local/bin/dsh").resolve())
     profile = Path(".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui")
-    shutil.copytree(HOME / profile, home / profile, symlinks=True,
+    shutil.copytree(HOME / profile, home / ".dsh/profiles/dsh-tui", symlinks=True,
                     ignore=shutil.ignore_patterns(".plugin-manager"))
+    # Support both the legacy launcher and the shared-profile launcher.
+    (home / profile).parent.parent.mkdir(parents=True)
+    (home / profile).parent.symlink_to(home / ".dsh/profiles", target_is_directory=True)
     prefs = home / ".local/state/dsh-jev/tui-home/.dsh-tui"
     prefs.mkdir()
     (prefs / "onboarding.json").write_text('{"completed":true,"version":1}')

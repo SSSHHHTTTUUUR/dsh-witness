@@ -69,10 +69,11 @@ def build_home(base, record):
     return home
 
 
-def run_launcher(home, args):
+def run_launcher(home, args, **extra):
     env = {"PATH": os.environ["PATH"]}
     env.update(
         HOME=str(home),
+        **extra,
         RECORD_FILE=os.environ["RECORD_FILE"],
     )
     env.pop(GOVAR, None)
@@ -248,6 +249,14 @@ def main():
         home = build_home(base, record)
         tui_home = home / ".local" / "state" / "dsh-jev" / "tui-home"
 
+        real = home / ".dsh"
+        isolated = tui_home / ".dsh"
+        profiles = isolated / "profiles"
+        for root in (real, isolated):
+            (root / "sessions").mkdir(parents=True)
+            (root / ".credentials.yaml").write_text(root.parent.name)
+        (real / "profiles/dsh-tui").mkdir(parents=True)
+        (real / "profiles/dsh-tui/package.json").write_text("shared")
         result = run_launcher(home, ["--profile", "headless", "probe", "task"])
         check("headless run exits 0", result.returncode == 0, result.stderr[-400:])
         env = read_env(record)
@@ -274,6 +283,38 @@ def main():
         env = read_env(record)
         check("tui HOME substituted", env.get("HOME") == str(tui_home))
         check("tui backend set", env.get("DSH_TUI_BACKEND") == "dsh")
+        check("both profiles use shared tree", profiles.is_symlink() and profiles.samefile(real / "profiles")
+              and (profiles / "dsh-tui/package.json").read_text() == "shared")
+        check("tui isolates session and credential paths", env.get("DSH_HOME") == str(isolated)
+              and not (isolated / "sessions").samefile(real / "sessions")
+              and (isolated / ".credentials.yaml").read_text() == tui_home.name
+              and (real / ".credentials.yaml").read_text() == home.name)
+        profiles.unlink()
+        profiles.mkdir()
+        marker = profiles / "newer"
+        marker.write_text("keep")
+        result = run_launcher(home, ["tui"])
+        check("legacy directory preserved", result.returncode != 0 and "migrate" in result.stderr
+              and not profiles.is_symlink() and marker.read_text() == "keep")
+        profiles.rename(isolated / "backup")
+        profiles.symlink_to(real)
+        result = run_launcher(home, ["headless", "probe"])
+        check("unexpected link preserved and rejected", result.returncode != 0 and "migrate" in result.stderr
+              and profiles.samefile(real))
+        profiles.unlink()
+        (real / "profiles").chmod(0o777)
+        result = run_launcher(home, ["tui"])
+        check("rejects unsafe shared permissions", result.returncode != 0 and "permissions" in result.stderr
+              and not profiles.is_symlink())
+        (real / "profiles").chmod(0o700)
+        custom = home / "custom"
+        result = run_launcher(home, ["headless", "probe"], DSH_HOME=str(custom))
+        check("custom source only shares profiles", result.returncode == 0
+              and profiles.samefile(custom / "profiles") and read_env(record)["DSH_HOME"] == str(isolated))
+        profiles.unlink()
+        result = run_launcher(home, ["--help"])
+        check("help also isolates DSH_HOME", result.returncode == 0 and read_env(record)["DSH_HOME"] == str(isolated)
+              and profiles.samefile(real / "profiles"))
 
         result = run_launcher(home, ["tui", "--inherit-home", "probe"])
         check("tui rejects --inherit-home", result.returncode != 0 and "--inherit-home" in result.stderr)

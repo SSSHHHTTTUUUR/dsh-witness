@@ -110,6 +110,31 @@ DEEPSEEK_FLASH_FAST_MODEL = {
 }
 
 
+def prepare_profiles():
+    """Share only the installation tree, including profile locks and module fallback."""
+    isolated = TUI_HOME / ".dsh"
+    override = os.environ.get("DSH_HOME", "")
+    source = Path(override).expanduser() if override.strip() else HOME / ".dsh"
+    if not source.is_absolute() or source.resolve().is_relative_to(TUI_HOME.resolve()):
+        raise ValueError("expected an absolute DSH_HOME outside the isolated home")
+    shared = source / "profiles"
+    link = isolated / "profiles"
+    for path in (TUI_HOME, isolated, source, shared):
+        if path.is_symlink():
+            raise ValueError(f"refusing symlink directory: {path}")
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = path.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError(f"unsafe owner or permissions: {path}")
+    try:
+        link.symlink_to(shared, target_is_directory=True)
+    except FileExistsError:
+        if not link.is_symlink() or link.resolve() != shared.resolve():
+            raise ValueError(f"preserved {link}; migrate existing profiles to {shared} "
+                             "and move the old path aside before retrying") from None
+    return isolated
+
+
 def overlay(base_url, token, profile):
     compaction = {
         "auto": True, "thresholdRatio": 0.25, "retainTokens": 36000,
@@ -199,7 +224,9 @@ def main(args):
     if args[:1] in (["--help"], ["-h"]):
         print(USAGE, flush=True)
         if profile == "headless":
-            return subprocess.call([DSH, "--profile", profile, "--help"])
+            env = {name: value for name, value in os.environ.items() if name not in KEYS}
+            env.update(HOME=str(TUI_HOME), DSH_HOME=str(prepare_profiles()))
+            return subprocess.call([DSH, "--profile", profile, "--help"], env=env)
         return 0
     if not args and profile == "headless":
         print(USAGE)
@@ -223,9 +250,7 @@ def main(args):
     ):
         if not path.is_file() or (path.stat().st_mode & 0o022):
             raise ValueError(f"dsh-jev: the {label} at {path} is missing or writable beyond its owner")
-    dsh_home = TUI_HOME / ".dsh"
-    if dsh_home.is_symlink() or (dsh_home.exists() and dsh_home.stat().st_mode & 0o022):
-        raise ValueError("dsh-jev: the DSH home is a symlink or writable beyond its owner")
+    isolated = prepare_profiles() if not inherit_home and args != ["--check"] else None
 
     proxy_env = {name: value for name, value in os.environ.items()
                  if name.lower() not in PROXY_NAMES}
@@ -242,8 +267,6 @@ def main(args):
         NO_PROXY="localhost,127.0.0.1,::1",
         no_proxy="localhost,127.0.0.1,::1",
     )
-
-    isolate_home = profile == "dsh-tui" or not inherit_home
 
     with tempfile.TemporaryDirectory(prefix="dsh-jev-") as directory:
         temp = Path(directory)
@@ -274,11 +297,8 @@ def main(args):
                     (scratch / name).mkdir(parents=True)
                 git_config = scratch / "gitconfig"
                 git_config.write_text("")
-                if isolate_home:
-                    dsh_env.update(
-                        HOME=str(TUI_HOME),
-                        DSH_HOME=str(TUI_HOME / ".dsh"),
-                    )
+                if isolated is not None:
+                    dsh_env.update(HOME=str(TUI_HOME), DSH_HOME=str(isolated))
                 else:
                     # A nested invocation (dsh-jev inside a dsh-jev agent
                     # session) inherits this variable pointing at the parent
