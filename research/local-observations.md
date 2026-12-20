@@ -60,3 +60,87 @@ The 460 matching proxy records include 355 pre-execution allows and one local en
 Triage marked all seven runs ready. Plan review verified two and left five unverified. Four acceptance checks recorded zero observations, including all three failures. Inspect the check scope and the available evidence before attributing these outcomes to implementation defects. Some briefs explicitly assigned compilation to the orchestrator.
 
 The orchestrator fixed a separate runtime download rejection and moved deferred vote handling behind expiry checks. The integrated workspace recorded 2,060 passed, 0 failed and 18 ignored. Both previously intermittent consent cases passed 100 repetitions each. The Windows package verifier rejected the uncommitted source tree. These results cover the integrated candidate. They cannot establish a false-positive rate for individual worker verdicts.
+
+## Headless orchestration follow-up, 2026-12-20
+
+One read-only probe and eight implementation runs across four sessions exercised a multi-crate Rust desktop app. The work covered bounded binary import, normalization, settings and state transitions. DeepSeek V4.1 Flash ran at high effort with dsh 0.3.0-rc.2, Node 24.22.3 and advisory workflow with experimental review off. Proxy and bridge reported 0.2.2 with matching dirty revisions. The isolated home linked to the shared profiles directory. The TUI launcher and profile both reported 0.21.3. All nine processes exited successfully with completed turns and empty stderr. No launcher or native binding failure appeared. This sample covers headless execution on one installation.
+
+The session join and checkpoint order matched all 462 raw tool results, including one error and 55 truncated results. All 354 step endings reported usage. The sums were 1,124,379 input, 47,695,872 cache-read and 511,020 output tokens. Process durations ranged from 14 to 1,616 seconds and summed to 3,514 seconds across overlapping runs.
+
+| Work including follow-ups | Runs | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Stale |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Probe | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |
+| State transitions | 2 | 68 | 54 | 45 | 4 | 4 | 2 | 23 | 41 |
+| Import | 2 | 199 | 187 | 166 | 1 | 1 | 0 | 33 | 165 |
+| Settings | 4 | 194 | 162 | 152 | 11 | 11 | 5 | 42 | 141 |
+| Total | 9 | 462 | 404 | 363 | 16 | 16 | 7 | 99 | 347 |
+
+Aborted drops and budget evictions were zero. Non-proof includes results outside eligibility. Two initial runs ended with zero current evidence despite successful formatting and whitespace checks chained after a formatter write. Advisory invalidation clears all prior evidence on a write. The Cargo verifier recognizes tests, checks and Clippy but omits formatting. A replay should compare separate read-only checks with mixed chains and retain a reason per result before attributing individual drops.
+
+All 462 pre-execution decisions allowed execution. Triage marked nine ready. Plan review verified five and left four unverified. No course checks or review retries appeared. All nine acceptances were unverified, with zero verified or failed. Recorded judge times summed to 43.689 seconds across checkpoints. Compilation and behavioral checks belonged to the integrator. Integration exposed an ownership error, and independent review found a missed state after a transition. The worker corrected both. The verdicts flagged limited evidence without locating either defect. Separate worker obligations from integration gates in future evaluations.
+
+Three compactions reported prompt/output token pairs of 59,272/1,096, 66,436/2,148 and 65,947/704. All three anchors arrived at 2,192, 1,938 and 1,588 bytes respectively. No prune-only event appeared. Russian reports, unpiped checks and Git boundaries held after compaction. A separate uncompacted run used a semicolon chain around a failed formatting check before repeating the check cleanly. Preserve the verifier exit code independently of subsequent log inspection.
+
+## Experimental review in headless orchestration, 2026-12-20
+
+A multi-crate Rust desktop app provided a live sample spanning markup transformations, profile settings, editor controls, localization and layout. The headless preflight passed. The configured workflow was advisory with experimental review enabled, and the matched verdict rows reported effective `experimental-review` mode. Dsh was 0.3.0-rc.2, the TUI launcher and profile were 0.21.3, and Node was 24.22.3.
+
+| Assignment | Exit | Complete final | Raw tool results | Acceptance |
+| --- | ---: | --- | ---: | --- |
+| Read-only toolchain probe | 0 | Yes | 2 | Two unverified |
+| Initial markup transformation | 1 | No | 35 | No checkpoint |
+| Initial profile settings | 1 | No | 87 | No checkpoint |
+
+Both initial writer processes encountered temporary-filesystem quota failures. Each NDJSON stream ended with one malformed row. The profile settings run also reported a subprocess spawn failure. The first run left a regression test and scaffold. The second left a settings candidate that the integrator compiled and tested after adding preview action routing. These two passing integration tests belong to the integrator.
+
+| Probe checkpoint | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Aborted | Masked exit | Before write | Additional | Stale | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial | 1 | 1 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| After continuation | 2 | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The counters are cumulative within the probe. Both local acceptance checks stopped before the judge. The single continuation repeated the exact successful read-only version check and reached the same evidence classification. This is evidence of unnecessary retry for a version-only task. Probe traffic was 30,267 input, 31,616 cache-read and 693 output tokens. The probe gives no denominator for measuring stale evidence loss in write tasks. The three initial triage judge calls took 7.917 seconds in total.
+
+Two disk-backed writer runs recovered the implementation. Both exited 0 with completed final events and empty stderr. The markup run took 2,547.237 seconds and produced 103 tool results. The interface run took 3,612.845 seconds and produced 408 tool results. Both ran post-edit formatting and whitespace checks and focused tests. The interface run also completed lint and dictionary checks. Its acceptance funnel and verdict were absent from the matched journal despite two successful compactions and a normal completion.
+
+| Markup checkpoint | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Aborted | Masked exit | Before write | Additional | Stale | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial | 98 | 88 | 66 | 6 | 6 | 2 | 38 | 0 | 0 | 0 | 6 | 57 | 0 |
+| After continuation | 103 | 94 | 72 | 4 | 4 | 1 | 38 | 0 | 0 | 0 | 7 | 65 | 0 |
+
+The final markup snapshot recorded 65 stale invalidations out of 72 recorded observations, compared with 347 of 363 in the earlier advisory sample. The observed proportions were 90.3% and 95.6%. Workload and sample sizes differ. This comparison cannot isolate the effect of targeted invalidation. The worker's successful mixed formatter-write, format-verifier, whitespace-verifier and test chain is visible in the raw events. The aggregate funnel retains current observations, with insufficient command-level attribution to identify which clauses survived. The judge failed both markup acceptances, including after a rerun of checks and a focused diff inspection. The run did demonstrate a red-to-green regression test in its raw events. The continuation did not establish a new functional regression.
+
+Across the five sessions there were 635 pre-execution allows and two local environment-print denials. Five triage judge calls and two markup acceptance judge calls took 18.107 seconds in total. Acceptance across the sample was zero verified, two locally unverified and two judge-failed, with two single continuations and no plan or course checkpoint observed. Completed steps across the five invocations reported 1,705,833 input, 55,003,520 cache-read and 417,125 output tokens, a cache-read/input ratio of 32.24.
+
+The interface run had four truncated compaction summaries and two successful summaries. The separate compaction usage events reported prompt/output pairs of 64,729/165 and 81,085/99 with delivered anchors of 1,987 and 2,213 bytes. The successful summary calls reported 214,464/7,268 and 195,985/10,717. There were no prune-only events. The final report remained Russian, and the assigned post-compaction check chains preserved exit status. No Git writes or external posts by workers appeared. Add an end-of-turn acceptance emission invariant across compaction, and emit the recognized verifier and drop reason per shell segment so mixed-chain retention can be compared directly.
+
+The acceptance funnel summed 10 current, 10 selected and 3 cited observations across four checkpoint snapshots. This includes repeated measurements of the same session state. The final snapshots for the two reporting sessions aggregate to 105 results, 96 eligible, 72 recorded, 4 current, 4 selected, 1 cited, 40 non-proof, 7 additional and 65 stale. Aborted, masked-exit, before-write and budget counts were zero. The other three sessions accounted for 530 raw tool results without an evidence funnel.
+
+A focused bridge replay passed for a mixed check chain. The replay verifies that reminders resolve after the checked suffix and that only that suffix is cited. Per-command attribution in the live worker remains unavailable.
+
+The first integrated candidate passed 1,431 application tests and three localization tests. Independent review identified a rendering error when a selected code sample contained fence markers. Visual inspection exposed missing glyphs in the toolbar. Neither issue appeared in a Jev acceptance explanation. These checks and findings belong to the orchestrator and independent reviewer.
+
+The correction assignment started with 47 tool results, then exited 143 without a final event or stderr diagnostic. A resume of the same session exited 0 after about 1,049 seconds, with a completed final, 45 tool results and empty stderr. The signal's cause was unavailable. The worker reproduced the fence failure, then passed 59 markup and 42 interaction tests as well as formatting and whitespace checks. It also bounded edit history and replaced missing glyphs with drawn arrows. Final revision checks remained integrator-owned.
+
+| Correction checkpoint | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Aborted | Masked exit | Before write | Additional | Stale | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial stop | 36 | 27 | 2 | 0 | 0 | 0 | 34 | 0 | 1 | 0 | 1 | 2 | 0 |
+| Explicit acceptance and final stop, same counts | 43 | 35 | 2 | 0 | 0 | 0 | 42 | 0 | 1 | 0 | 2 | 2 | 0 |
+| Latest snapshot per reporting session | 148 | 131 | 74 | 4 | 4 | 1 | 82 | 0 | 1 | 0 | 9 | 67 | 0 |
+
+All three correction acceptance checkpoints and one explicit review were unverified in the local precheck. At both stops, successful verifiers preceded scratch cleanup, which the bridge classified as a mutation. The worker's continuation rebuilt the scratch environment, repeated green checks and cleaned up again. No additional product defect surfaced. A setup command used a masked shell chain, consistent with the new masked-exit tally, while the actual verifiers ran as plain commands or a successful conjunction. An isolated replay of the installed bridge recognized the standalone checks, including environment-prefixed commands, and recognized the checked suffix for reminder purposes. The live aggregate does not establish which individual proof was dropped. Keep scratch cleanup outside acceptance invalidation when it cannot affect the inputs or result of a verifier, and stop recommending a repeat when the only missing evidence is due to such cleanup.
+
+Across all seven invocations in six sessions there were 727 raw tool results, 726 pre-execution allows and three local env-print denials. Seven triage calls and two acceptance judge calls took 28.011 seconds total. No plan or course checkpoint appeared. Acceptance returned zero verified, five unverified and two failed. One additional, explicitly requested review was locally unverified. All three continuations repeated checks without identifying a functional gap. Worker steps reported 2,073,019 input, 62,663,767 cache-read and 472,823 output tokens, with a cache-read/input ratio of 30.23. The resumed assignment recorded no additional compaction.
+
+A second correction addressed focus after leaving a read-only pane, history crossing edits to the same draft from a different input, and a mismatch between an entry tooltip and the default mode. Integrated lint also found redundant test-only borrows. The first invocation returned 143 after about 589 seconds and 45 tool results. The driver reported a closed journal handle. The resume returned 0 after about 666 seconds and 16 results, with empty stderr, green formatting and whitespace checks, 46 interaction tests and three localization tests.
+
+| Second correction checkpoint | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Aborted | Masked exit | Before write | Additional | Stale | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial stop | 11 | 10 | 1 | 0 | 0 | 0 | 11 | 0 | 0 | 0 | 1 | 1 | 0 |
+| After continuation | 16 | 15 | 1 | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 2 | 1 | 0 |
+| Final snapshot per task with a funnel | 164 | 146 | 75 | 4 | 4 | 1 | 99 | 0 | 1 | 0 | 11 | 68 | 0 |
+
+The second correction also had two locally unverified acceptance checkpoints. Its single continuation reran checks without surfacing a new defect. Unlike the prior correction, its successful checks were not followed by scratch cleanup, so cleanup alone cannot explain this outcome. The compaction usage event was 62,869 prompt and 91 output tokens, with a 1,703-byte anchor. The summary call separately reported 206,433 prompt and 5,579 output tokens. No prune-only event appeared. Post-compaction output remained Russian, and the assigned checks and worker Git boundaries held.
+
+Final experiment totals span nine invocations in six sessions. There were 788 raw tool results, 787 pre-execution allows and three local env-print denials. Nine triage and two acceptance judge calls took 37.155 seconds. Plan and course checkpoints remained absent. Seven acceptance checkpoints were unverified and two failed, with zero verified. There were eight local prechecks including the explicit review call, and four single continuations. Worker steps reported 2,404,557 input, 69,253,978 cache-read and 520,984 output tokens, a cache-read/input ratio of 28.80. Final task snapshots include 68 stale invalidations over 75 recorded observations. Integration and independent review found concrete product issues where the judge reported coverage or evidence gaps. Replay the zero-current-evidence path across both fresh and resumed sessions, including silent successful verifiers, and regress acceptance emission after compaction.
+
+The final integrated checks passed with 1,443 application tests, ten ignored, and three localization tests. The visual smoke matrix rendered 196 screenshots. Six additional editor screenshots covered three densities, and interactive preview switching was inspected in a virtual display. Independent review recorded a nonblocking ambiguity involving legacy mixed-width code fences and confirmed the product fixes. These are integrator and reviewer outcomes, separate from the worker acceptance totals.
