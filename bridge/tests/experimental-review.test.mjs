@@ -533,3 +533,78 @@ for (const replay of bridge_replays) {
     if (replay.events.includes("compact")) assert.equal(funnel.selected, 1);
   });
 }
+
+for (const command of ["cargo --version", "cargo test -p pkg-core"]) {
+  test(`advisory experimental preserves ${command} through cleanup and replay`, async t => {
+    isolateDiagnostics(t);
+    const { step, run, stop, traces, worker } = await experimentalFixture(t, ({ kind }) =>
+      kind === "triage" ? { status: "ready", requirements: ["Check package"] } :
+        { status: "unverified", items: [] }, { workflow_mode: "advisory" });
+    await step("Check package");
+    if (command.includes("test")) await run("edit", { path: "src/lib.rs" }, "changed");
+    await run("bash", { command }, "ok", { exitCode: 0 });
+    await run("bash", { command: "rm -f /tmp/check.log" }, "", { exitCode: 0 });
+    await step("Check package", 3);
+    await stop();
+    assert.equal(JSON.parse(traces.find(e => e.event === "evidence_funnel").detail).current, 1);
+    assert.equal(worker.steered.length, 0);
+  });
+}
+
+test("resume counts history but cites only fresh checks after replay", async t => {
+  isolateDiagnostics(t);
+  const { step, run, stop, traces, worker, hook, calls } = await experimentalFixture(t, () =>
+    ({ status: "ready", requirements: ["Run cargo test", "Run git diff --check"] }),
+  { workflow_mode: "advisory" });
+  await step("Check package");
+  await run("edit", { path: "src/lib.rs" }, "changed");
+  await run("bash", { command: "cargo test" }, "ok", { exitCode: 0 });
+  hook("agent/disposed", { agent: worker });
+  worker.session = { id: worker.id };
+  await step("continue", 1, worker, 2);
+  await run("bash", { command: "cargo test && git diff --check" }, "", { exitCode: 0 });
+  await stop();
+  const counts = JSON.parse(traces.find(e => e.event === "evidence_funnel").detail);
+  assert.equal(counts.tool_results, 3);
+  assert.equal(counts.seg_test, 2);
+  assert.equal(counts.seg_diff, 1);
+  assert.equal(counts.resumed_untracked, 1);
+  assert.equal(counts.cited, 2);
+  assert.equal(traces.find(e => e.event === "local_acceptance").reason, "verified");
+  assert.deepEqual(calls.map(c => c.kind), ["triage"]);
+  assert.equal(worker.steered.length, 0);
+});
+
+for (const exit of [null, 1, 0]) {
+  test(`compaction preserves the post-edit verification gap (exit ${exit})`, async t => {
+    isolateDiagnostics(t);
+    const { step, run, stop, traces, worker, hook } = await experimentalFixture(t, ({ kind }) =>
+      kind === "triage" ? { status: "ready", classification: "unclassified", requirements: ["Run cargo test"] } :
+        { status: "unverified", items: [] }, { workflow_mode: "advisory" });
+    await step("Run cargo test");
+    await run("edit", { path: "src/lib.rs" }, "changed");
+    if (exit !== null) await run("bash", { command: "cargo test" }, "", { exitCode: exit }, exit !== 0);
+    for (const [seq, type] of ["compaction/start", "compaction/summary", "compaction/end"].entries()) {
+      hook("session/event", worker.session, { type, seq: seq + 1, data: { compactionId: "check", turn: 1 } });
+    }
+    await step("", 2);
+    await stop();
+    assert.equal(worker.steered.length, exit === 0 ? 0 : 1);
+    assert.equal(traces.find(e => e.event === "local_acceptance").reason,
+      exit === null ? "unverified" : exit === 0 ? "verified" : "failed");
+    if (exit !== null) assert.deepEqual(JSON.parse(traces.find(e => e.event === "evidence_segments").detail),
+      { [exit === 0 ? "test.passed" : "test.failed"]: 1 });
+  });
+}
+
+test("zero failures and redirected output preserve exact check proof", async t => {
+  isolateDiagnostics(t);
+  const { step, run, stop, traces, calls } = await experimentalFixture(t, () =>
+    ({ status: "ready", requirements: ["Run cargo test -p pkg-core"] }));
+  await step("Run cargo test -p pkg-core");
+  await run("bash", { command: "cargo test -p pkg-core > /tmp/check.log 2>&1" }, "1 passed; 0 failed", { exitCode: 0 });
+  await run("bash", { command: "rm -f /tmp/check.log" }, "", { exitCode: 0 });
+  await stop();
+  assert.equal(traces.find(e => e.event === "local_acceptance")?.reason, "verified");
+  assert.deepEqual(calls.map(c => c.kind), ["triage"]);
+});

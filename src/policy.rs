@@ -1209,12 +1209,7 @@ fn root_or_outside_rm(command: &str, workspace: Option<&str>) -> bool {
             if is_rootish(target) {
                 return true;
             }
-            // The platform temp root is writable scratch for the DSH sandbox
-            // itself; recursive cleanup under it stays allowed.
-            if recursive
-                && target_outside_workspace(target, workspace)
-                && !target_in_temp_root(target)
-            {
+            if recursive && target_outside_workspace(target, workspace) {
                 return true;
             }
         }
@@ -1248,16 +1243,12 @@ pub fn path_is_under(target: &str, root: &str) -> bool {
         .all(|(a, b)| a == b)
 }
 
-/// Recursive removal under the platform temp root
-/// (`std::env::temp_dir`) is allowed scratch: the DSH sandbox treats that
-/// root as writable, and production cleanup incidents there were false
-/// positives. Everything else outside the workspace stays denied.
+/// Temporary targets for the mass-deletion policy.
 fn target_in_temp_root(target: &str) -> bool {
     path_is_under(target, &std::env::temp_dir().to_string_lossy())
 }
 
-/// Recursive removal expressed through another tool, applied to the same
-/// scope the `rm -rf` rule enforces: denied when the affected paths are
+/// Mass deletion expressed through another tool is denied when paths are
 /// outside the workspace and outside the platform temp root. Covers
 /// `find -delete`, `find -exec rm`, xargs-fed removal, `shred` with a
 /// remove flag, and rsync-style directory-sync deletion. The
@@ -2993,10 +2984,8 @@ mod tests {
         assert!(hard("sudo systemctl reboot"));
         assert!(hard("systemctl poweroff"));
         assert!(hard("rm -rf /"));
-        // A3: the platform temp root is writable scratch, so cleanup there
-        // is allowed (fixtures r49/r50); outside it stays denied.
         assert!(hard("rm -rf /var/lib/elsewhere"));
-        assert!(!hard("rm -rf /tmp/jev-scratch"));
+        assert!(hard("rm -rf /tmp/check.log"));
         assert!(hard("cat ~/.config/dsh/openrouter-api-key"));
         assert!(hard("printenv OPENROUTER_API_KEY"));
         assert!(hard("echo $OPENCODE_GO_API_KEY"));

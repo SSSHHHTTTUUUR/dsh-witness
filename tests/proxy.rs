@@ -5111,6 +5111,21 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     assert_eq!(rows[2]["checkpoint"], "notice_delivered");
     assert_eq!(rows[2]["diagnostic_id"], "diag-test-1");
     assert_eq!(rows[2]["bridge_version"], "0.2.1");
+    let local = serde_json::json!({"diagnostic_id":"diag-test-2", "event":"local_acceptance",
+        "kind":"acceptance", "trigger":"turn_stopping", "reason":"verified"});
+    assert_eq!(
+        scoped(&app, "diagnostic-event")
+            .json(&local)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let rows = wait_for_verdicts(&log, 4).await;
+    assert_eq!(rows[3]["hook"], "diagnostic");
+    assert_eq!(rows[3]["checkpoint"], "acceptance");
+    assert_eq!(rows[3]["action"], "verified");
     assert!(!std::fs::read_to_string(&log)
         .unwrap()
         .contains("private observation"));

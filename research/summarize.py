@@ -160,6 +160,7 @@ LEGACY_FUNNEL_FIELDS = (
 
 FUNNEL_FIELDS = LEGACY_FUNNEL_FIELDS + (
     "dropped_masked_exit", "dropped_before_write", "additional_checks",
+    "seg_fmt", "seg_diff", "seg_lint", "seg_test", "seg_other", "resumed_untracked", "dropped_concurrent",
 )
 
 
@@ -210,6 +211,20 @@ def verdicts(path):
                     counts[f"diagnostic/{cp or 'unknown'}/{outcome}"] += 1
                     counts[f"diagnostic_outcome/{outcome}"] += 1
             elif hook == "diagnostic-trace":
+                if cp == "evidence-segments":
+                    raw = str(event.get("detail", "")).split("detail=")[-1]
+                    try:
+                        segments = json.loads(raw)
+                    except ValueError:
+                        segments = None
+                    if isinstance(segments, dict) and segments and all(
+                        re.fullmatch(r"(fmt|diff|lint|test|other)\.(non_proof|masked_exit|before_write|pending_writer|failed|passed)", key)
+                        and type(value) is int and value > 0 for key, value in segments.items()
+                    ):
+                        for key, value in segments.items():
+                            counts[f"evidence_segments/{key}"] += value
+                    else:
+                        counts["evidence_segments/invalid"] += 1
                 if cp == "evidence-funnel":
                     values = evidence_funnel(event.get("detail"))
                     if values is None:

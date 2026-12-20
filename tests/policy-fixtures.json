@@ -1459,12 +1459,13 @@
         "inst"
       ],
       "expected": {
-        "rust": "allow",
-        "bridge": "allow",
+        "rust": "deny",
+        "bridge": "deny",
         "mutating_rust": true,
-        "mutating_bridge": true
+        "mutating_bridge": true,
+        "rule": "forced-removal"
       },
-      "note": "platform temp root is not outside the workspace; allow after A3"
+      "note": "recursive removal outside workspace"
     },
     {
       "id": "r50",
@@ -1483,12 +1484,13 @@
         "dir"
       ],
       "expected": {
-        "rust": "allow",
-        "bridge": "allow",
+        "rust": "deny",
+        "bridge": "deny",
         "mutating_rust": true,
-        "mutating_bridge": true
+        "mutating_bridge": true,
+        "rule": "forced-removal"
       },
-      "note": "platform temp root is not outside the workspace; allow after A3"
+      "note": "recursive removal outside workspace"
     },
     {
       "id": "r51",

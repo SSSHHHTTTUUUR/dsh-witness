@@ -36,7 +36,7 @@ import {
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { posix as posixPath } from "node:path";
 
@@ -434,7 +434,7 @@ export function apply(ctx, config) {
         }
       }
     }
-    const done = diagnostics.finish(agent);
+    const done = diagnostics.finish(agent).finally(() => diagnostics.flush(agent));
     // Experimental review must finish its bounded verdict before the driver
     // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
     if (diagnostics.experimental()) return done;
@@ -556,7 +556,7 @@ export function apply(ctx, config) {
           return {
             kind: "success",
             text: [
-              `jev ${command}  advisory  bypass=${body.bypass}  dirty=${body.dirty}`,
+              `jev ${command}  ${diagnostics.experimental() ? "experimental-review" : "advisory"}  bypass=${body.bypass}  dirty=${body.dirty}`,
               ...automatic,
             ].join("\n"),
           };
@@ -656,7 +656,7 @@ function classifyLocal(command, workspace, host, depth = 0) {
     return {
       rule: "forced-removal",
       message:
-        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace and the platform temp root is not allowed.",
+        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
     };
   }
   if (massDeletionOutside(command, workspace)) {
@@ -1719,6 +1719,22 @@ function sourceWriterSegment(command) {
   return false;
 }
 
+function scratchCleanup(command) {
+  const match = /^rm[ \t]+(?:-f[ \t]+)?(?:--[ \t]+)?(\/[\w./-]+(?:[ \t]+\/[\w./-]+)*)$/.exec(command.trim());
+  if (!match) return false;
+  return match[1].split(/[ \t]+/).every(target => {
+    const parent = posixPath.dirname(target);
+    const roots = ["/tmp", process.env.TMPDIR].filter(root => root && root !== "/");
+    if (!roots.some(root => target.startsWith(root + "/")) ||
+        !targetOutsideWorkspace(target, workspaceOf()) || target.split("/").includes("..")) return false;
+    try {
+      return realpathSync(parent) === parent;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function temporaryOutput(target) {
   const text = String(target || "");
   const tmp = process.env.TMPDIR || "/tmp";
@@ -1756,6 +1772,7 @@ export function workspaceWrite(name, body) {
   // A call denied before dispatch or aborted has no workspace effect even if
   // its command text would write; the authoritative outcome is unchanged.
   if (body?.mutation === "unchanged") return false;
+  if (scratchCleanup(command)) return false;
   if (unsafeOutputRedirect(command)) return true;
   if (knownSourceWriter(command)) return true;
   if (isReadOnlyPythonCommand(command)) return false;
@@ -1775,6 +1792,7 @@ export function didMutate(exec, command) {
   const name = String(exec?.name || "").toLowerCase();
   if (EDIT_TOOLS.has(name) || writeLikeName(name)) return true;
   if (!isShell(name) || !command || !command.trim()) return false;
+  if (scratchCleanup(command)) return false;
   if (unsafeOutputRedirect(command)) return true;
   if (knownSourceWriter(command)) return true;
   if (isReadOnlyPythonCommand(command)) return false;
@@ -3185,9 +3203,7 @@ function targetOutsideWorkspace(target, workspace) {
   return !normalizedTarget.startsWith(prefix);
 }
 
-// Design A3: forced recursive removal is denied outside the workspace and
-// the platform temp root (os.tmpdir()); scratch cleanup under the temp root
-// stays allowed. Rootish targets ("/", "~", $HOME spellings) are always out.
+// Mass-deletion equivalents retain their separate platform temp exception.
 function targetOutsideSafeArea(target, workspace) {
   return targetOutsideWorkspace(target, workspace) && !underPlatformTemp(target);
 }
@@ -3222,7 +3238,7 @@ function dangerousRm(command, workspace) {
     }
     for (const target of targets) {
       if (isRootish(target)) return true;
-      if (recursive && targetOutsideSafeArea(target, workspace)) return true;
+      if (recursive && targetOutsideWorkspace(target, workspace)) return true;
     }
   }
   return false;
@@ -3394,7 +3410,12 @@ function curlToShell(command, depth = 0) {
   return { head: match ? match[1] : "sh" };
 }
 
+function versionProbe(command) {
+  return /^(?:cargo|rustc|rustfmt|node|python3?|git|dsh)[ \t]+(?:--version|-V)$/.test(String(command || "").trim());
+}
+
 function readOnlyShell(command) {
+  if (versionProbe(command)) return true;
   if (hasShellSubstitution(command)) return false;
   const stripped = stripSinkRedirects(command).trim();
   if (!stripped || hasUnquotedGtOrBg(stripped)) return false;
@@ -4526,7 +4547,10 @@ function taskDiagnostics(registration) {
     // configures diagnostic persistence. Keeping it off otherwise avoids
     // extra network calls in hosts that only use hook endpoints.
     if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || !registration.base || !task.headers) return;
-    void postJson(registration.base, "/jev/diagnostic-event", payload, 1000, task.headers).catch(() => {});
+    const pending = task.pendingTraces ??= new Set();
+    const request = postJson(registration.base, "/jev/diagnostic-event", payload, 1000, task.headers);
+    pending.add(request);
+    request.then(() => pending.delete(request), () => pending.delete(request));
   }
 
   function funnelCounters(task) {
@@ -4622,6 +4646,9 @@ function taskDiagnostics(registration) {
     if (!saved) return;
     if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
     const writers = Array.isArray(saved.pendingWriters) ? saved.pendingWriters : [];
+    if (saved.funnel && saved.currentCount) {
+      saved.funnel.resumed_untracked = (saved.funnel.resumed_untracked || 0) + saved.currentCount;
+    }
     const task = {
       ...saved, headers, restored: true, ready: Promise.resolve(),
       requirementSpecs: Array.isArray(saved.requirementSpecs) && saved.requirementSpecs.length
@@ -4689,12 +4716,15 @@ function taskDiagnostics(registration) {
       });
     }
     if (experimental && ["acceptance", "review", "fact_check"].includes(kind)) {
-      const local = precheckDiagnostic(task, kind, body);
+      const local = precheckDiagnostic(task, kind, { ...body, evidence });
       if (local) {
         const verdict = normalizeResponse({ ...local, diagnostic_id: id }, kind);
         reportFunnel(verdict);
         verdict.diagnostic_id = id;
         task.lastDiagnosticId = id;
+        if (kind === "acceptance") {
+          trace(task, "local_acceptance", { diagnosticId: id, kind, trigger, reason: verdict.status });
+        }
         trace(task, "precheck", {
           diagnosticId: id, kind, trigger,
           reason: verdict.cache_hit ? "cache_hit" : (verdict.reason || "local_deterministic"),
@@ -4714,7 +4744,7 @@ function taskDiagnostics(registration) {
     task.lastDiagnosticId = verdict.diagnostic_id;
     if (experimental && ["acceptance", "review", "fact_check"].includes(kind) &&
         verdict.status !== "unavailable") {
-      rememberVerdict(task, kind, body, verdict);
+      rememberVerdict(task, kind, { ...body, evidence }, verdict);
     }
     trace(task, "verdict", {
       diagnosticId: verdict.diagnostic_id, kind, trigger, reason: verdict.status,
@@ -4806,6 +4836,7 @@ function taskDiagnostics(registration) {
       if (!String(text || "").trim()) return;
     }
     if (previous && step > 1 && previous.turn === turn) {
+      if (previous.goal === text) return;
       // Preserve same-turn steering, but discard observations made against
       // the old request. A new turn starts a fresh task.
       text = previous.goal + "\nUser update:\n" + text;
@@ -4865,6 +4896,7 @@ function taskDiagnostics(registration) {
     // observation or mutation even if a host synthesizes a result for it.
     if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") {
       counters.dropped_aborted++;
+      checkpoint(task);
       return;
     }
     const experimental = experimentalMode(registration.config);
@@ -4928,6 +4960,21 @@ function taskDiagnostics(registration) {
     // Restored jobs retain the writer flag but no command text.
     let write = (origin?.inherited && origin.mayWrite) || workspaceWrite(body.tool, body);
     const shell = isShell(body.tool);
+    if (shell && scratchCleanup(body.command)) {
+      checkpoint(task);
+      return;
+    }
+    const classes = [];
+    if (shell) {
+      for (const part of splitSegments(stripOutputRedirects(stripSinkRedirects(body.command)))) {
+        if (!segmentVerifier(part.trim(), 0)) continue;
+        const field = /\b(?:fmt|rustfmt)\b/.test(part) ? "seg_fmt" :
+          /\bdiff\b/.test(part) ? "seg_diff" : /\bclippy\b/.test(part) ? "seg_lint" :
+          /\btest\b/.test(part) ? "seg_test" : "seg_other";
+        counters[field] = (counters[field] || 0) + 1;
+        classes.push(field.slice(4));
+      }
+    }
     const mixed = shell && write && mixedChecks(body.command);
     const masked = shell && !andParts(stripOutputRedirects(stripSinkRedirects(body.command))) &&
       containsVerifier(body.command);
@@ -4987,11 +5034,19 @@ function taskDiagnostics(registration) {
       checkpoint(task);
       return;
     }
-    if (origin && origin.revision !== task.revision && !write) return;
+    if (origin && origin.revision !== task.revision && !write) {
+      counters.dropped_concurrent = (counters.dropped_concurrent || 0) + 1;
+      checkpoint(task);
+      return;
+    }
 
     const droppedMasked = dispatched && masked && body.exit_code != null;
-    const ordered = dispatched && mixed && !failed && body.exit_code === 0 && !concurrentWrite;
+    const chain = shell && !write && !failed && body.exit_code === 0 && verificationKind(body.command, 0)
+      ? andParts(stripOutputRedirects(stripSinkRedirects(body.command))).filter(part => segmentVerifier(part.trim(), 0)) : [];
+    const sequence = chain.length > 1 ? { tail: chain.map(part => part.trim()), before: 0 } : mixed;
+    const ordered = dispatched && sequence && !failed && body.exit_code === 0 && !concurrentWrite;
     const verifier = shell && verificationKind(body.command, body.exit_code);
+    const check = verifier ? stripOutputRedirects(stripSinkRedirects(body.command)).trim() : body.command;
     const changed = write || (verifier && !failed);
     if (changed) {
       task.sourceRevision++;
@@ -5001,16 +5056,27 @@ function taskDiagnostics(registration) {
     }
     const signal = task.detect({ name, arguments: args, result, failed, revision: task.sourceRevision });
     const pendingWriter = task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite);
+    if (classes.length) {
+      const counts = {};
+      for (const [index, category] of classes.entries()) {
+        const outcome = !dispatched ? "non_proof" : droppedMasked ? "masked_exit" :
+          ordered && index < sequence.before ? "before_write" : pendingWriter ? "pending_writer" :
+          failed ? "failed" : ordered || verifier ? "passed" : "non_proof";
+        const key = category + "." + outcome;
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      trace(task, "evidence_segments", { kind: "tool", detail: JSON.stringify(counts) });
+    }
     if (droppedMasked || ordered) {
       if (droppedMasked) {
         counters.dropped_masked_exit++;
       } else {
         // One tool result may supply several independently addressable checks.
-        counters.additional_checks += mixed.before + mixed.tail.length - 1;
-        counters.dropped_before_write += mixed.before;
-        counters.eligible += mixed.tail.length;
+        counters.additional_checks += sequence.before + sequence.tail.length - 1;
+        counters.dropped_before_write += sequence.before;
+        counters.eligible += sequence.tail.length;
         if (!pendingWriter) {
-          for (const command of mixed.tail) {
+          for (const command of sequence.tail) {
             // Combined stdout cannot be attributed to an individual segment.
             const entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool,
               text: `${diagnosticText(command, 380)} [exit 0]`, ok: true };
@@ -5081,8 +5147,8 @@ function taskDiagnostics(registration) {
       if (experimental) {
         entry = normalizeEvidence({
           ...entry,
-          command: isShell(body.tool) ? body.command : undefined,
-          scope: verifier ? { kind: "local_check", resource: "code", command: body.command } : undefined,
+          command: isShell(body.tool) ? check : undefined,
+          scope: verifier ? { kind: "local_check", resource: "code", command: check } : undefined,
           path: changedPath || undefined,
           status: proof ? "verified" : failed ? "failed" : "unverified",
           reason: proof ? "observed_success" : failed ? "observation_failed" : "observation",
@@ -5094,7 +5160,7 @@ function taskDiagnostics(registration) {
         task.outcome = null;
         task.finished = false;
         counters.recorded++;
-        recordEvidence(task, entry, (verifier || containsVerifier(body.command)) ? body.command : "");
+        recordEvidence(task, entry, (verifier || containsVerifier(body.command)) ? check : "");
       }
     }
     checkpoint(task);
@@ -5108,7 +5174,8 @@ function taskDiagnostics(registration) {
     if (task.cancelled || !task.requirements.length) return;
     const experimental = experimentalMode(registration.config);
     const activeEvidence = (task.evidence || []).filter(entry => entry?.status !== "stale");
-    if (task.resumed && activeEvidence.length === 0) {
+    if (task.resumed && activeEvidence.length === 0 && (!experimental || !task.revision || task.unknownWriter ||
+        Array.from(task.jobs.values()).some(job => job.mayWrite))) {
       task.phase = "monitor";
       setNotice(task, "Resume needs a fresh observation or check before acceptance.", {
         diagnosticId: task.lastDiagnosticId, kind: "resume", reason: "resume_without_evidence",
@@ -5141,8 +5208,17 @@ function taskDiagnostics(registration) {
       checkpoint(task);
       return;
     }
-    const fixable = ["failed", "unverified"].includes(response.status);
-    if (fixable && (task.continuations || 0) < 1 && !task.partial && typeof agent.steer === "function") {
+    const checks = activeEvidence.filter(e => e.scope?.kind === "local_check");
+    const missingCheck = task.revision > 0 && !checks.length && task.classification !== "read_only";
+    const failedCheck = checks.some(e => !e.ok);
+    const fixable = ["failed", "unverified"].includes(response.status) || failedCheck ||
+      (missingCheck && task.claim && checkIntent(task.claim).requires);
+    const inspection = !task.revision && !failedCheck &&
+      (task.classification === "read_only" || task.classification === "unclassified" ||
+       activeEvidence.some(e => e.ok && versionProbe(e.command)));
+    const gap = !inspection && (response.status === "failed" || failedCheck || missingCheck ||
+      (!activeEvidence.length && !task.funnel?.tool_results));
+    if (fixable && gap && (task.continuations || 0) < 1 && !task.partial && typeof agent.steer === "function") {
       const items = (response.items || [])
         .filter(item => ["failed", "unverified"].includes(item.status)).slice(0, 6);
       const issueText = [response.summary, ...items.map(formatItem)].filter(Boolean).join("\n");
@@ -5183,7 +5259,7 @@ function taskDiagnostics(registration) {
       );
       trace(task, "completion_limited", {
         diagnosticId: response.diagnostic_id, kind: "acceptance",
-        reason: task.partial ? "partial_goal" : (task.continuations || 0) >= 1
+        reason: !gap ? "no_verification_gap" : task.partial ? "partial_goal" : (task.continuations || 0) >= 1
           ? "continuation_exhausted" : "steer_unavailable",
         detail: task.limitation,
       });
@@ -5279,6 +5355,7 @@ function taskDiagnostics(registration) {
   }
   return {
     enabled, tools, begin, observe, finish, clear, compaction,
+    flush: agent => Promise.allSettled(tasks.get(key(agent))?.pendingTraces || []),
     experimental: () => experimentalMode(registration.config),
     dispatch(exec) {
       const task = tasks.get(key(exec.agent));
@@ -5698,7 +5775,7 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
   function metadata() {
     const meta = { ...(registration.metadata || {}) };
     const flags = registration.config || {};
-    if (typeof flags.workflow_mode === "string") meta.workflow_mode = flags.workflow_mode;
+    if (typeof flags.workflow_mode === "string") meta.workflow_mode = diagnostics.experimental() ? "experimental-review" : flags.workflow_mode;
     meta.automatic_diagnostics = flags.automatic_diagnostics === true;
     if (typeof flags.mode === "string") meta.mode = flags.mode;
     if (typeof flags.proxy_version === "string") meta.proxy_version = flags.proxy_version;

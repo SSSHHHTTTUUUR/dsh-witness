@@ -334,6 +334,17 @@ def configure_github(env, git_config):
                      '\tinsteadOf = ssh://git@github.com/\n')
 
 
+def scratch_root():
+    root = Path(os.environ.get("DSH_JEV_SCRATCH_DIR", f"/var/tmp/dsh-jev-{os.getuid()}"))
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError("scratch root must be absolute and free of symlinks")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("scratch root must be a private directory owned by the current user")
+    return root
+
+
 def main(args):
     profile = "headless"
     if args[:2] in (["--profile", "tui"], ["--profile", "dsh-tui"]):
@@ -409,6 +420,13 @@ def main(args):
         ]
         if upstream := os.environ.get("DSH_JEV_UPSTREAM_PROXY"):
             command.extend(["--upstream-proxy", upstream])
+        proxy_env.pop("DSH_JEV_RUN_TMP", None)
+        if args != ["--check"]:
+            run = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=scratch_root()))
+            scratch = Path(run) / "scratch"
+            for name in ("cache", "state", "share", "cargo", "npm-cache", "tmp"):
+                (scratch / name).mkdir(parents=True)
+            proxy_env["DSH_JEV_RUN_TMP"] = str(scratch / "tmp")
         with tempfile.TemporaryFile(mode="w+") as log:
             proxy = subprocess.Popen(command, env=proxy_env, stdout=log,
                                      stderr=log, start_new_session=True)
@@ -423,9 +441,6 @@ def main(args):
                         f"(proxy={proxy_rev}, bridge={bridge_rev})"
                     )
                     return 0
-                scratch = Path(directory) / "scratch"
-                for name in ("cache", "state", "share", "cargo", "npm-cache"):
-                    (scratch / name).mkdir(parents=True)
                 if github:
                     # DSH's workspace-write sandbox mounts a private /tmp.
                     TUI_HOME.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -461,6 +476,9 @@ def main(args):
                         DSH_TUI_WORKSPACE_TARGET=dsh_env.get("DSH_TUI_WORKSPACE_TARGET") or os.getcwd(),
                     )
                 dsh_env.update(
+                    TMPDIR=str(scratch / "tmp"),
+                    TMP=str(scratch / "tmp"),
+                    TEMP=str(scratch / "tmp"),
                     XDG_CACHE_HOME=str(scratch / "cache"),
                     XDG_STATE_HOME=str(scratch / "state"),
                     XDG_DATA_HOME=str(scratch / "share"),
@@ -474,7 +492,16 @@ def main(args):
                 if os.environ.get("DSH_JEV_DEBUG"):
                     added = sorted(name for name in dsh_env if name not in proxy_env)
                     print("dsh-jev: worker env adds", ", ".join(added), file=sys.stderr)
-                patch.write_text(json.dumps(overlay(base_url, token, profile, config)))
+                patches = overlay(base_url, token, profile, config)
+                if profile == "headless":
+                    args = ["--add-dir", str(scratch), *args]
+                else:
+                    patches.append({"id": "sandbox-policy", "config": {
+                        "mode": dsh_env.get("DSH_PERMISSION_MODE", "workspace-write"),
+                        "workspaceRoot": dsh_env["DSH_TUI_WORKSPACE_TARGET"],
+                        "additionalWritableRoots": [str(scratch)],
+                    }})
+                patch.write_text(json.dumps(patches))
                 worker = subprocess.Popen(
                     [DSH, "--profile", profile, "--patch", patch, *args], env=dsh_env
                 )
@@ -487,13 +514,18 @@ def main(args):
                 stop(proxy)
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
 def interrupt(signum, _frame):
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in STOP_SIGNALS:
         signal.signal(sig, interrupt)
     try:
         sys.exit(main(sys.argv[1:]))

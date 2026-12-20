@@ -323,3 +323,26 @@ test("recording a rerun preserves results in other scopes and replaces only its 
   assert.deepEqual(task.evidence.map(e => [e.scope.resource, e.ok]), [["linux", true], ["windows", false]]);
   assert.equal(precheckDiagnostic(task, "acceptance", { requirements: ["Run cargo test"] }), null);
 });
+
+test("a single-file check survives edits outside its path", () => {
+  const task = { evidence: [normalizeEvidence({ id: "check", tool: "bash", ok: true,
+    command: "rustfmt --check src/lib.rs", scope: { kind: "local_check" } })] };
+  assert.deepEqual(applyAddressableMutation(task, { tool: "edit", path: "src/main.rs" }).invalidated, []);
+  assert.deepEqual(applyAddressableMutation(task, { tool: "edit", path: "src/lib.rs" }).invalidated, ["check"]);
+});
+
+test("normalized check outranks newer unrelated reads at the acceptance cap", () => {
+  const task = { requirements: ["Verify package"], evidence: [] };
+  recordEvidence(task, normalizeEvidence({ id: "check", tool: "bash", ok: true,
+    command: "cargo test", text: "passed", scope: { kind: "local_check" } }), "cargo test");
+  for (let i = 0; i < 13; i++) recordEvidence(task, { id: String(i), tool: "read", text: String(i), ok: true });
+  assert.ok(selectAddressableEvidence(task).some(entry => entry.id === "check"));
+});
+
+test("zero cancellations in a test summary do not contradict an observed pass", () => {
+  const check = text => evaluateStructuredRequirements(["Run node --test check.mjs"], [{
+    command: "node --test check.mjs", tool: "bash", text, ok: true, scope: { kind: "local_check" },
+  }]).status;
+  assert.equal(check("ℹ pass 1\nℹ cancelled 0\nℹ skipped 0"), "verified");
+  assert.equal(check("ℹ pass 1\nℹ cancelled 1"), "unverified");
+});

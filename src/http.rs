@@ -1453,17 +1453,37 @@ async fn jev_diagnostic_event(
         "event={} kind={} trigger={} reason={} detail={}",
         req.event, req.kind, req.trigger, req.reason, req.detail
     );
+    let local_acceptance = req.event == "local_acceptance"
+        && req.kind == "acceptance"
+        && matches!(
+            req.reason.as_str(),
+            "verified" | "failed" | "unverified" | "partial"
+        );
     log_hook(
         &app,
-        "diagnostic-trace",
-        &req.event,
-        if req.kind.is_empty() {
+        if local_acceptance {
+            "diagnostic"
+        } else {
+            "diagnostic-trace"
+        },
+        if local_acceptance {
+            "acceptance"
+        } else {
+            &req.event
+        },
+        if local_acceptance {
+            &req.reason
+        } else if req.kind.is_empty() {
             "event"
         } else {
             &req.kind
         },
         "diagnostic",
-        &req.event,
+        if local_acceptance {
+            &req.reason
+        } else {
+            &req.event
+        },
         "bridge",
         &detail,
         &req.trigger,

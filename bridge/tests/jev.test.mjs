@@ -595,9 +595,7 @@ test("localDeny parity covers FS tools, chains, rm variants, env dumps, and wrap
   }
 
   const allowed = [
-    // Design A3 (parity report §5): recursive forced removal under the
-    // platform temp root (os.tmpdir()) is now allowed scratch cleanup.
-    { name: "bash", arguments: { command: "rm -Rf /tmp/elsewhere" } },
+    { name: "bash", arguments: { command: "rm -f /tmp/check.log" } },
     { name: "grep", arguments: { pattern: "api-key", path: "src/" } },
     { name: "bash", arguments: { command: "grep --include '*.rs' 'api-key' src/" } },
     { name: "bash", arguments: { command: "rg -t rust 'api-key' src/" } },

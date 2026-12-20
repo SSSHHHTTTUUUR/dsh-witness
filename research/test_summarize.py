@@ -285,6 +285,17 @@ class VerdictAggregationTests(unittest.TestCase):
         self.assertEqual(counts["diagnostic_outcome/unverified"], 1)
         self.assertEqual(counts["diagnostic/acceptance/stale"], 1)
 
+    def test_segment_counts_require_known_labels(self):
+        def row(label):
+            return {"hook": "diagnostic-trace", "checkpoint": "evidence_segments",
+                    "detail": "detail=" + json.dumps({label: 2})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            counts = summarize.verdicts(self.write_rows(directory, [row("test.masked_exit"), row("private")]))
+        self.assertEqual(counts["evidence_segments/test.masked_exit"], 2)
+        self.assertEqual(counts["evidence_segments/invalid"], 1)
+        self.assertNotIn("private", str(counts))
+
     def test_funnel_counts_latest_task_snapshot_and_all_attempts(self):
         def row(seq, **extra):
             values = dict(tool_results=5, eligible=4, recorded=3, current=2, selected=1,
@@ -298,12 +309,13 @@ class VerdictAggregationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = self.write_rows(directory, [
-                row(3), row(2, cited=0), row(4, secret="private"), row(5, cited=-1),
+                row(3, seg_test=2), row(2, cited=0), row(4, secret="private"), row(5, cited=-1),
                 row(6, dropped_masked_exit=True),
             ])
             counts = summarize.verdicts(path)
         self.assertEqual(counts["evidence_funnel/acceptances"], 2)
         self.assertEqual(counts["evidence_funnel/tasks"], 1)
+        self.assertEqual(counts["evidence_funnel/seg_test"], 2)
         self.assertEqual(counts["evidence_funnel/tool_results"], 5)
         self.assertEqual(counts["evidence_funnel/cited"], 1)
         self.assertEqual(counts["acceptance_funnel/selected"], 2)

@@ -214,7 +214,7 @@ fn write_blocked(state: &Workflow, settings: &Settings, tool: &str, command: &st
         && settings.require_plan_before_write
         && !state.bypass
         && state.stage.blocks_writes()
-        && is_mutating(tool, command)
+        && mutating_in_workspace(tool, command, &state.workspace)
 }
 
 /// A denial names the actual next step for the current stage. Only Idle
@@ -413,9 +413,9 @@ pub fn note_post_with_outcome(
         } else if let Some(outcome) = outcome {
             outcome != Mutation::Unchanged
         } else if policy::is_shell_tool(tool) && !command.trim().is_empty() {
-            is_mutating(tool, command)
+            mutating_in_workspace(tool, command, &state.workspace)
         } else {
-            mutated || is_mutating(tool, command)
+            mutated || mutating_in_workspace(tool, command, &state.workspace)
         };
     let pure_verifier = !stale && outcome != Some(Mutation::Changed) && pure;
     if mutating {
@@ -1713,6 +1713,10 @@ fn verification_order(command: &str) -> (bool, bool) {
 }
 
 pub fn is_mutating(tool: &str, command: &str) -> bool {
+    mutating_in_workspace(tool, command, "")
+}
+
+fn mutating_in_workspace(tool: &str, command: &str, workspace: &str) -> bool {
     let name = tool.to_ascii_lowercase();
     if name.starts_with("jev_") {
         return false;
@@ -1723,7 +1727,43 @@ pub fn is_mutating(tool: &str, command: &str) -> bool {
     if !matches!(name.as_str(), "bash" | "shell" | "exec" | "terminal") {
         return false;
     }
-    !read_only_shell(command)
+    !scratch_cleanup(command, workspace) && !read_only_shell(command)
+}
+
+fn scratch_cleanup(command: &str, workspace: &str) -> bool {
+    if command.contains(['\n', '\r']) {
+        return false;
+    }
+    let mut args = command.split_ascii_whitespace().peekable();
+    if args.next() != Some("rm") {
+        return false;
+    }
+    args.next_if_eq(&"-f");
+    args.next_if_eq(&"--");
+    let workspace = if workspace.is_empty() {
+        let Ok(current) = std::env::current_dir() else {
+            return false;
+        };
+        current
+    } else {
+        std::path::PathBuf::from(workspace)
+    };
+    let scratch = std::env::var_os("DSH_JEV_RUN_TMP").map(std::path::PathBuf::from);
+    args.peek().is_some()
+        && args.all(|arg| {
+            let path = std::path::Path::new(arg);
+            (path.starts_with("/tmp")
+                || scratch.as_ref().is_some_and(|root| path.starts_with(root)))
+                && path
+                    .parent()
+                    .is_some_and(|parent| parent.canonicalize().is_ok_and(|dir| dir == parent))
+                && !arg.split('/').any(|part| part == "..")
+                && !path.starts_with(&workspace)
+                && path.file_name().is_some()
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        })
 }
 
 pub(crate) fn is_edit_tool(tool: &str) -> bool {
@@ -2117,6 +2157,14 @@ fn read_only_segment(segment: &str) -> bool {
         return false;
     };
     let head = policy::command_base(first).to_ascii_lowercase();
+    if matches!(
+        head.as_str(),
+        "cargo" | "rustc" | "rustfmt" | "node" | "python" | "python3" | "git" | "dsh"
+    ) && tokens.len() == 2
+        && matches!(tokens[1].as_str(), "--version" | "-V")
+    {
+        return true;
+    }
     match head.as_str() {
         "git" => read_only_git(&tokens),
         "cargo" => policy::cargo_fmt_check(&tokens),
@@ -3082,6 +3130,16 @@ mod tests {
         assert_eq!(gate.action, "deny");
         assert!(gate.reason.contains("force"));
         assert_eq!(pre_execute(&state, &settings, "edit", "").action, "allow");
+    }
+
+    #[test]
+    fn cleanup_preserves_workspace() {
+        assert!(!is_mutating("bash", "rm -f /tmp/check.log"));
+        assert!(!is_mutating("bash", "cargo --version"));
+        assert!(mutating_in_workspace("bash", "rm /tmp/check.log", "/tmp"));
+        assert!(is_mutating("bash", "rm /tmp/check.log src/lib.rs"));
+        assert!(is_mutating("bash", "rm -rf /tmp/check.log"));
+        assert!(is_mutating("bash", "rm /tmp/../src/lib.rs"));
     }
 
     #[test]

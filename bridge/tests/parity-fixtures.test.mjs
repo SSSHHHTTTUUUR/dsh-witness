@@ -169,8 +169,8 @@ test("verification targets: anchor allowed, true positives denied, env carve-out
       const detail = verdict(id);
       assert.ok(detail && detail.rule === "env-print", `${id} must stay denied`);
     }
-    // Recursive cleanup under the platform temp root is allowed (A3).
-    for (const id of ["r49", "r50", "r51", "b06"]) {
+    for (const id of ["r49", "r50"]) assert.equal(verdict(id).rule, "forced-removal");
+    for (const id of ["r51", "b06"]) {
       assert.equal(verdict(id), null, `${id} temp-root cleanup must be allowed`);
     }
     // Mass-deletion equivalents outside workspace and temp root are denied.

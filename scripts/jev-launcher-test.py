@@ -70,7 +70,15 @@ def build_home(base):
     dsh = bin_dir / "dsh"
     dsh.write_text("""#!/bin/sh
 set -eu
+if [ "${5:-}" = --add-dir ]; then
+    test "$6/tmp" = "$TMPDIR"
+    shift 2
+fi
 env > "$RECORD_FILE"
+if [ "${5:-}" = signal-probe ]; then
+    kill "-$6" "$PPID"
+    exec sleep 15
+fi
 if [ "${5:-}" = github-probe ]; then
     cd "$HOME"
     git --no-pager var GIT_AUTHOR_IDENT
@@ -352,6 +360,7 @@ def run_tests(root):
         check("git config redirected", env.get("GIT_CONFIG_GLOBAL", "").endswith("/scratch/gitconfig"))
         check("npm cache redirected", env.get("npm_config_cache", "").endswith("/scratch/npm-cache"))
         check("rustup passed through read-only", env.get("RUSTUP_HOME") == str(home / ".rustup"))
+        check("disk scratch", env["TMPDIR"].startswith("/var/tmp/dsh-jev-"))
         check("scratch cleaned after exit", not Path(env.get("XDG_CACHE_HOME", "/nonexistent")).exists())
         check("no host gh config by default", "GH_CONFIG_DIR" not in env)
 
@@ -455,6 +464,14 @@ def run_tests(root):
         result = run_launcher(home, ["--check"])
         check("check exits 0", result.returncode == 0, result.stderr[-400:])
         check("check prints health line", "healthy" in result.stdout)
+        for sig, code in (("TERM", 143), ("INT", 130)):
+            result = run_launcher(home, ["signal-probe", sig])
+            check(f"SIG{sig} drains worker", result.returncode == code and not result.stderr, result.stderr[-400:])
+            check(f"SIG{sig} removes scratch", not Path(read_env(record)["TMPDIR"]).exists())
+        link = base / "scratch-link"
+        link.symlink_to(home)
+        result = run_launcher(home, ["probe"], DSH_JEV_SCRATCH_DIR=str(link))
+        check("scratch rejects symlinks", result.returncode != 0 and "symlinks" in result.stderr)
 
         rev_file = home / ".local" / "lib" / "dsh-jev" / "revision"
         installed_launcher = home / ".local" / "bin" / "dsh-jev"

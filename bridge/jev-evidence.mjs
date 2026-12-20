@@ -17,7 +17,7 @@ function ranked(entries, targets) {
   const indexed = entries.map((entry, index) => ({
     entry,
     index,
-    check: verifiers.has(entry),
+    check: verifiers.has(entry) || entry.scope?.kind === "local_check",
     words: terms(entry.text),
     size: Buffer.byteLength(String(entry.text || "")),
   }));
@@ -74,7 +74,7 @@ function ranked(entries, targets) {
   const checks = indexed.filter(item => item.check && !anchorSet.has(item.entry) &&
       !failureSet.has(item.entry)).sort(byRecency).map(item => item.entry);
   const rest = indexed.filter(item => !anchorSet.has(item.entry) &&
-      !failureSet.has(item.entry) && !verifiers.has(item.entry))
+      !failureSet.has(item.entry) && !item.check)
     .sort((a, b) => byRecency(a, b) || b.size - a.size).map(item => item.entry);
   const order = [];
   const seen = new Set();
@@ -270,7 +270,11 @@ function snapshot(task) {
     status: latest.status,
     items: latest.items?.map(({ item, status, evidence }) => ({ item, status, evidence })),
   };
-  return { goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
+  const funnel = Object.fromEntries(Object.entries(task.funnel || {}).filter(([key, value]) =>
+    /^(?:tool_results|eligible|recorded|dropped_aborted|invalidated_stale|evicted_budget|dropped_masked_exit|dropped_before_write|additional_checks|dropped_concurrent|resumed_untracked|seg_(?:fmt|diff|lint|test|other))$/.test(key) && counter(value)));
+  const history = counter(funnel.tool_results) && /^[a-f0-9]{12}$/.test(task.diagnosticBase) && counter(task.diagnosticSeq)
+    ? { funnel, currentCount: task.evidence?.filter(entry => entry.status !== "stale").length || 0, diagnosticBase: task.diagnosticBase, diagnosticSeq: task.diagnosticSeq } : {};
+  return { ...history, goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
     phase, classification, planStatus, course, finished, progress, turn, pendingWriter,
     pendingWriters, historicalCount, continuations, limitation, requirementSpecs, outcome };
 }
@@ -340,7 +344,8 @@ export function readDiagnostic(headers) {
       // The workspace could have changed while the process was away. Only
       // fresh tool results can support a new verdict. Never deserialize jobs,
       // permissions, control tokens, pending notices or evidence from disk.
-      return { ...snapshot({ ...state, historicalOutcome: null, evidence: [] }), evidence: [], trace: [] };
+      return { ...snapshot({ ...state, historicalOutcome: null, evidence: [] }),
+        ...(counter(state.currentCount) ? { currentCount: state.currentCount } : {}), evidence: [], trace: [] };
     } finally {
       closeSync(fd);
     }
@@ -738,11 +743,14 @@ export function mutationImpact(event = {}) {
   if (["edit", "write", "apply_patch", "applypatch", "notebookedit", "str_replace_editor"].includes(tool) ||
       paths.length || /\.(?:rs|js|mjs|ts|py|go|md|json|toml|lock)$/i.test(detectedPath)) {
     const path = detectedPath || "unknown";
+    if (paths.length > 1 && paths.some(target => !DOC_FILE.test(target))) {
+      return { kind: "code_edit", reason: "source_changed", paths };
+    }
     if (DOC_FILE.test(path) && !CODE_FILE.test(path)) {
       return { kind: "docs_edit", reason: "documentation_changed", paths: [path] };
     }
     if (CONFIG_FILE.test(path) || CODE_FILE.test(path) || TEST_FILE.test(path)) {
-      return { kind: "code_edit", reason: "source_changed", paths: [path] };
+      return { kind: "code_edit", reason: "source_changed", paths: paths.length ? paths : [path] };
     }
     return { kind: "code_edit", reason: "workspace_changed", paths: [path] };
   }
@@ -774,10 +782,18 @@ function invalidatesEntry(entry, impact) {
   }
   if (impact.kind === "code_edit") {
     if (scope.kind === "remote_api" || scope.kind === "gui") return false;
-    if (scope.kind === "local_check") return true;
+    if (scope.kind === "local_check") {
+      // Only single-file checks have a known dependency boundary.
+      const file = /^(?:rustfmt --check|git diff --check --) ([\w./-]+)$/.exec(checkCommand(entry))?.[1];
+      if (!file || !impact.paths.length || file.includes("..")) return true;
+      return impact.paths.some(target => {
+        const a = normalizePath(file), b = normalizePath(target);
+        return a === b || a.endsWith("/" + b) || b.endsWith("/" + a) || CONFIG_FILE.test(b);
+      });
+    }
     if (scope.kind === "local_file") {
       const path = scope.path || "";
-      if (DOC_FILE.test(path) && !CODE_FILE.test(path)) return false;
+      if (DOC_FILE.test(path) && !CODE_FILE.test(path) && !impact.paths.some(target => sameOrRelatedPath(path, target))) return false;
       return impact.paths.length === 0 || impact.paths.some(target => sameOrRelatedPath(path, target));
     }
     return false;
@@ -871,7 +887,12 @@ function checkTarget(req, entry) {
 }
 
 function typedProof(req, entry) {
-  if (entry.requirement_id !== req.id || !entry.ok || NEGATIVE_STEP.test(entry.text)) return false;
+  const text = entry.scope.kind === "local_check" ? entry.text
+    .replace(/\b0 (?:failed|cancelled|aborted|pending)\b/gi, "")
+    .replace(/^(?:ℹ|#)?\s*(?:failed|cancelled|aborted|pending)\s+0\s*$/gim, "") : entry.text;
+  if (!entry.ok || NEGATIVE_STEP.test(text)) return false;
+  if (!entry.requirement_id) return checkTarget(req, entry);
+  if (entry.requirement_id !== req.id) return false;
   if (entry.scope.kind === "local_check") return checkTarget(req, entry);
   if (entry.scope.kind === "local_file") {
     const requested = pathFromValue(req.text);
