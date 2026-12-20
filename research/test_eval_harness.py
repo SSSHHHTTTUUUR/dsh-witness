@@ -159,6 +159,59 @@ class DryRunTests(unittest.TestCase):
         rows[1]["scripted_worker"] = False
         self.assertEqual(harness.paired_analysis(rows, "E", "C")["risk_difference"], 1.0)
 
+    def test_ce_plan_requires_explicit_distinct_tasks_and_matched_budgets(self):
+        manifest = harness.load_manifest()
+        ids = [task["id"] for task in manifest["tasks"][:6]]
+        plan = harness.ce_plan(manifest, ids)
+        self.assertEqual(list(plan["arms"]), ["E", "C"])
+        self.assertEqual(plan["runs"], 12)
+        for bad in ([], ids[:4], ids + ["dev-07"], ids[:5] + ["unknown"], ids[:5] + [ids[0]]):
+            with self.assertRaises(ValueError):
+                harness.ce_plan(manifest, bad)
+        manifest["tasks"][0]["budget"]["max_turns"] += 1
+        with self.assertRaises(ValueError):
+            harness.ce_plan(manifest, ids)
+
+    def test_ce_analysis_uses_independent_logs_and_complete_measured_pairs(self):
+        import summarize
+
+        ids = ["dev-02", "dev-06", "dev-07", "dev-08", "dev-09"]
+        plan = harness.ce_plan(harness.load_manifest(), ids)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for key in ids:
+                for arm in ("E", "C"):
+                    run = root / key / arm
+                    run.mkdir(parents=True)
+                    row = dict(task_id=key, arm=arm, scripted_worker=False, claimed_success=True,
+                               success=arm == "C" or key != ids[0], worker_tokens_in=10,
+                               worker_tokens_out=5, judge_tokens_in=2 if arm == "C" else 0,
+                               judge_tokens_out=0, cost_usd=0.25, wall_seconds=3)
+                    result = run / "result.json"
+                    result.write_text(json.dumps(row))
+                event = dict(hook="diagnostic-trace", checkpoint="evidence_funnel",
+                             detail=json.dumps(dict.fromkeys(summarize.FUNNEL_FIELDS, 1)))
+                (run / "verdicts.jsonl").write_text("".join(
+                    json.dumps(dict(event, diagnostic_id=f"diag-abc123456789-{i}")) + "\n"
+                    for i in (2, 1)))
+            report = harness.analyze_ce(root, plan)
+            self.assertEqual(report["discordant"], [{"task_id": ids[0], "E": False, "C": True}])
+            self.assertEqual(report["paired_c_vs_e"]["risk_difference"], 0.2)
+            self.assertEqual(report["metrics"]["E"]["false_completions"], 1)
+            c = report["metrics"]["C"]
+            for field in ("additional_checks", "dropped_masked_exit", "dropped_before_write"):
+                self.assertEqual(c["evidence_funnel/" + field], 5)
+            self.assertEqual(c["acceptance_funnel/cited"], 10)
+            self.assertEqual(c["judge_tokens_in"], 10)
+            self.assertEqual(c["wall_seconds"], 15)
+            self.assertEqual(c["cost_total_usd"], 1.25)
+            result.write_text(json.dumps(dict(row, scripted_worker=True)))
+            with self.assertRaises(ValueError):
+                harness.analyze_ce(root, plan)
+            result.unlink()
+            with self.assertRaises(FileNotFoundError):
+                harness.analyze_ce(root, plan)
+
     def test_paid_pilot_is_refused_without_approval(self):
         self.assertEqual(harness.main(["--allow-paid"]), 2)
 

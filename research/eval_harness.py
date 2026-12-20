@@ -7,8 +7,7 @@ paired statistics (McNemar exact test, bootstrap CI, sample-size estimation).
 The paid pilot is intentionally not implemented here; `--allow-paid` stops with
 an explicit approval reminder so no accidental network spend can occur.
 
-All fixtures are synthetic and anonymized. No user journals or credentials are
-read or sent anywhere.
+Offline C/E analysis reads only supplied results and per-run verdict logs.
 """
 from __future__ import annotations
 
@@ -612,13 +611,82 @@ def dry_run(manifest: dict, task_ids: list[str] | None = None, out_path: Path | 
         Path(out_path).write_text(json.dumps(report, indent=2) + "\n")
     return report
 
+def ce_plan(manifest: dict, task_ids: list[str]) -> dict:
+    """Select a bounded comparison without executing a worker."""
+    summary = validate_manifest(manifest)
+    if not summary["valid"]:
+        raise ValueError(str(summary["errors"]))
+    tasks = {task["id"]: task for task in manifest["tasks"]}
+    if not (5 <= len(task_ids) <= 6 and len(set(task_ids)) == len(task_ids)
+            and all(key in tasks and Path(key).name == key and key != ".." for key in task_ids)):
+        raise ValueError("specify 5-6 distinct known task IDs via --tasks")
+    experiment = manifest["experiment"]
+    configs = {arm: arm_runtime_config(experiment, arm) for arm in ("E", "C")}
+    c = configs["C"]
+    if not (c["mode"] == "enforce" and c["workflow_mode"] == "experimental-review"
+            and c["automatic_diagnostics"] is True and c["experimental_review"] is True
+            and c["deterministic_local_check"] is True and c["max_continuation"] == 1):
+        raise ValueError("C must allow one retry with experimental review")
+    if any(tasks[key]["budget"] != experiment["budget"] for key in task_ids):
+        raise ValueError("task budgets differ from experiment")
+    return {"planning_only": True, "task_ids": task_ids, "arms": configs, "runs": 2 * len(task_ids)}
+
+
+def analyze_ce(directory: Path, plan: dict) -> dict:
+    """Read <task>/<arm>/result.json and each C run's own verdicts.jsonl."""
+    if __package__:
+        from . import summarize
+    else:
+        import summarize
+
+    rows = []
+    funnel = Counter()
+    discordant = []
+    missing_funnel = []
+    tokens = ("worker_tokens_in", "worker_tokens_out", "judge_tokens_in", "judge_tokens_out")
+    for key in plan["task_ids"]:
+        outcomes = {}
+        for arm in plan["arms"]:
+            run = directory / key / arm
+            path = run / "result.json"
+            row = json.loads(path.read_text())
+            if (row.get("task_id") != key or row.get("arm") != arm
+                    or row.get("scripted_worker") is not False or row.get("dry_run")
+                    or any(type(row.get(k)) is not bool for k in ("success", "claimed_success"))
+                    or any(type(row.get(k)) is not int or row[k] < 0 for k in tokens)
+                    or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
+                           for k in ("cost_usd", "wall_seconds"))):
+                raise ValueError(f"invalid or incomplete measured result: {path}")
+            rows.append(row)
+            outcomes[arm] = row["success"]
+            if arm == "C":
+                counts = summarize.verdicts(run / "verdicts.jsonl")
+                if not counts.get("evidence_funnel/tasks"):
+                    missing_funnel.append(key)
+                funnel.update({k: v for k, v in counts.items()
+                               if k.startswith(("evidence_funnel/", "acceptance_funnel/"))})
+        if outcomes["E"] != outcomes["C"]:
+            discordant.append({"task_id": key, **outcomes})
+    metrics = compute_metrics(rows)
+    for arm, totals in metrics.items():
+        totals.update({k: sum(row[k] for row in rows if row["arm"] == arm)
+                       for k in (*tokens, "wall_seconds")})
+    metrics["C"].update(funnel)
+    return {"paired_c_vs_e": paired_analysis(rows, "E", "C"), "metrics": metrics,
+            "discordant": discordant, "c_without_funnel": missing_funnel}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--validate-manifest", action="store_true")
     parser.add_argument("--validate-oracles", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--tasks", default="")
+    parser.add_argument("--tasks", default="", help="comma-separated task IDs")
+    ce = parser.add_mutually_exclusive_group()
+    ce.add_argument("--plan-ce", action="store_true", help="print offline E/C plan for 5-6 explicit tasks")
+    ce.add_argument("--analyze-ce", type=Path, metavar="DIR",
+                    help="read TASK/ARM/result.json and TASK/C/verdicts.jsonl for 5-6 explicit tasks")
     parser.add_argument("--out", type=Path, default=DEFAULT_DRY_RUN_OUT)
     parser.add_argument("--allow-paid", action="store_true",
                         help="paid pilot is intentionally disabled pending budget approval")
@@ -629,6 +697,16 @@ def main(argv=None) -> int:
         print("Refusing paid pilot: benchmark composition and budget need explicit approval. "
               "Run --dry-run or --validate-oracles locally instead.", file=sys.stderr)
         return 2
+    if args.plan_ce or args.analyze_ce:
+        if (args.dry_run or args.validate_manifest or args.validate_oracles
+                or args.stats_demo or args.out != DEFAULT_DRY_RUN_OUT):
+            parser.error("C/E planning and analysis are standalone and write only to stdout")
+        try:
+            plan = ce_plan(manifest, args.tasks.split(","))
+            print(json.dumps(analyze_ce(args.analyze_ce, plan) if args.analyze_ce else plan, indent=2))
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+        return 0
     if args.validate_manifest:
         summary = validate_manifest(manifest)
         print(json.dumps(summary, indent=2))
