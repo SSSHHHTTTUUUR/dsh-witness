@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -665,6 +665,26 @@ test("didMutate parity covers rg --pre and nix escape hatches", () => {
     ),
     true,
   );
+});
+
+test("scratch cleanup accepts logs in the run scratch directory", () => {
+  const scratchRoot = /^\/tmp(?:\/|$)/.test(tmpdir()) ? "/var/tmp" : tmpdir();
+  const base = realpathSync(mkdtempSync(join(scratchRoot, "jev-scratch-test-")));
+  const runScratch = join(base, "run-test", "scratch");
+  const temp = join(runScratch, "tmp");
+  mkdirSync(temp, { recursive: true });
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  try {
+    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(runScratch, "check.log")}`), false);
+    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(temp, "check.log")}`), false);
+    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(base, "outside.log")}`), true);
+    assert.equal(didMutate({ name: "bash" }, "rm -f /tmp/check.log"), false);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test("post-execute tolerates a missing callId in the pending warn map", async () => {
@@ -1559,6 +1579,20 @@ test("verification reminders distinguish missing, failed, and tasks without a ch
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("node --check and printf stay read-only in mixed verification chains", () => {
+  const checkChain = "node --test test/pricing.test.mjs && node --check src/pricing.mjs && node --check test/pricing.test.mjs";
+  assert.equal(verificationKind(checkChain, 0), "passed");
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash",
+    command: checkChain,
+    exit_code: 0,
+    mutation: "unknown",
+  }), false);
+  assert.equal(verificationKind("node --test pass-large.test.mjs && printf 'EXIT=%s\\n' \"$?\"", 0), "passed");
+  assert.equal(verificationKind("node --test pass-large.test.mjs && printf '%s' $OPENCODE_API_KEY", 0), null);
+  assert.equal(verificationKind("node --check --eval 'process.exit(0)'", 0), null);
 });
 
 test("denied dispatch and stale background verification use the same local and proxy outcome", async () => {

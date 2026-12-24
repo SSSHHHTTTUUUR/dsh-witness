@@ -2230,7 +2230,9 @@ function scratchCleanup(command) {
   if (!match) return false;
   return match[1].split(/[ \t]+/).every(target => {
     const parent = posixPath.dirname(target);
-    const roots = ["/tmp", process.env.TMPDIR].filter(root => root && root !== "/");
+    const tmp = process.env.TMPDIR;
+    const roots = ["/tmp", tmp, tmp ? posixPath.dirname(tmp) : null]
+      .filter(root => root && root !== "/");
     if (!roots.some(root => target.startsWith(root + "/")) ||
         !targetOutsideWorkspace(target, workspaceOf()) || target.split("/").includes("..")) return false;
     try {
@@ -5005,6 +5007,16 @@ function segmentReadOnly(segment) {
   const list = unwrapCommandTokens(tokens(segment));
   const head = baseName(list[0] || "");
   if (["true", "pwd", "ls", "echo"].includes(head)) return true;
+  if (head === "printf") return !printsSecretEnv(segment);
+  if (head === "node") {
+    const args = list.slice(1);
+    const check = args.some((token) => token === "--check" || token === "-c");
+    const unsafe = args.some((token) =>
+      token === "--" ||
+      (token.startsWith("-") && token !== "--check" && token !== "-c"));
+    const file = args.some((token) => !token.startsWith("-"));
+    return check && !unsafe && file;
+  }
   return head === "git" && readOnlyGit(list) && ["status", "diff", "log", "show"].includes(list[gitIndex(list)]);
 }
 
