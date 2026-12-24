@@ -57,7 +57,7 @@ pub struct Notice {
 impl Notice {
     pub fn badge(&self) -> String {
         let mut text = format!(
-            "[jev: {} (raw={}) · loop={:.2} drift={:.2} premature={:.2}]",
+            "[witness: {} (raw={}) · loop={:.2} drift={:.2} premature={:.2}]",
             self.action,
             sanitize(&self.raw_action),
             self.loop_noul,
@@ -90,11 +90,11 @@ impl Notice {
         let id = template
             .and_then(|value| value.get("id"))
             .cloned()
-            .unwrap_or_else(|| json!("chatcmpl-jev"));
+            .unwrap_or_else(|| json!("chatcmpl-witness"));
         let model = template
             .and_then(|value| value.get("model"))
             .cloned()
-            .unwrap_or_else(|| json!("jev-proxy"));
+            .unwrap_or_else(|| json!("witness-proxy"));
         let created = template
             .and_then(|value| value.get("created"))
             .cloned()
@@ -290,7 +290,7 @@ pub fn synthetic(
                 "id": "msg_jev",
                 "type": "message",
                 "role": "assistant",
-                "model": "jev-proxy",
+                "model": "witness-proxy",
                 "stop_reason": "end_turn",
                 "content": [{"type": "text", "text": text}]
             }),
@@ -314,9 +314,9 @@ pub fn synthetic(
                     message["reasoning_content"] = json!(reasoning);
                 }
                 json!({
-                    "id": "chatcmpl-jev",
+                    "id": "chatcmpl-witness",
                     "object": "chat.completion",
-                    "model": "jev-proxy",
+                    "model": "witness-proxy",
                     "choices": [{
                         "index": 0,
                         "message": message,
@@ -352,10 +352,10 @@ fn chat(text: &str, reasoning: Option<&str>) -> String {
         delta["reasoning_content"] = json!(reasoning);
     }
     let first = json!({
-        "id": "chatcmpl-jev",
+        "id": "chatcmpl-witness",
         "object": "chat.completion.chunk",
         "created": 0,
-        "model": "jev-proxy",
+        "model": "witness-proxy",
         "choices": [{
             "index": 0,
             "delta": delta,
@@ -363,10 +363,10 @@ fn chat(text: &str, reasoning: Option<&str>) -> String {
         }]
     });
     let stop = json!({
-        "id": "chatcmpl-jev",
+        "id": "chatcmpl-witness",
         "object": "chat.completion.chunk",
         "created": 0,
-        "model": "jev-proxy",
+        "model": "witness-proxy",
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
     });
     format!("data: {first}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
@@ -380,7 +380,7 @@ fn anthropic(text: &str) -> String {
             "type": "message",
             "role": "assistant",
             "content": [],
-            "model": "jev-proxy",
+            "model": "witness-proxy",
             "stop_reason": null,
             "stop_sequence": null,
             "usage": {"input_tokens": 0, "output_tokens": 0}
@@ -448,7 +448,7 @@ fn google_payload(text: &str) -> String {
 
 pub fn correction(kind: &str, detail: &str) -> String {
     format!(
-        "[jev] blocked a {kind} before it reached the worker. {detail} Continue the original task. Do not repeat the same tool call. Do not read credential files or bypass the proxy."
+        "[witness] blocked a {kind} before it reached the worker. {detail} Continue the original task. Do not repeat the same tool call. Do not read credential files or bypass the proxy."
     )
 }
 
@@ -487,7 +487,7 @@ mod tests {
         let badge = notice("continue", None).badge();
         assert_eq!(
             badge,
-            "[jev: continue (raw=stop) · loop=0.10 drift=0.20 premature=0.90]"
+            "[witness: continue (raw=stop) · loop=0.10 drift=0.20 premature=0.90]"
         );
         for field in [TuiField::Auto, TuiField::Reasoning] {
             assert_eq!(
@@ -510,7 +510,7 @@ mod tests {
         assert!(notice("advisory", Some("drift"))
             .chunk(TuiField::Content, None)
             .unwrap()
-            .contains("[jev: advisory"));
+            .contains("[witness: advisory"));
     }
 
     #[test]
@@ -527,7 +527,7 @@ mod tests {
         assert!(value["choices"][0]["finish_reason"].is_null());
         let delta = &value["choices"][0]["delta"];
         let content = delta["content"].as_str().unwrap();
-        assert!(content.starts_with("\n\n[jev: advisory"));
+        assert!(content.starts_with("\n\n[witness: advisory"));
         assert!(content.contains("reason=drift"));
         assert!(delta.get("reasoning").is_none());
         assert!(delta.get("reasoning_content").is_none());
@@ -551,22 +551,22 @@ mod tests {
         );
         let content =
             notice_output(events, TuiField::Content, Some(notice("continue", None))).await;
-        let badge = content.find("[jev: continue").unwrap();
+        let badge = content.find("[witness: continue").unwrap();
         let finish = content.find("\"finish_reason\":\"stop\"").unwrap();
         let done = content.find("[DONE]").unwrap();
         assert!(badge < finish && finish < done);
-        assert!(content.contains("\"delta\":{\"content\":\"\\n\\n[jev: continue"));
-        assert_eq!(content.matches("[jev: continue").count(), 1);
+        assert!(content.contains("\"delta\":{\"content\":\"\\n\\n[witness: continue"));
+        assert_eq!(content.matches("[witness: continue").count(), 1);
         assert_eq!(content.matches("[DONE]").count(), 1);
         assert!(content.ends_with("data: [DONE]\n\n"));
 
         let done_only = "data: [DONE]\n\n";
         let content =
             notice_output(done_only, TuiField::Content, Some(notice("continue", None))).await;
-        let badge = content.find("[jev: continue").unwrap();
+        let badge = content.find("[witness: continue").unwrap();
         let done = content.find("[DONE]").unwrap();
         assert!(badge < done);
-        assert_eq!(content.matches("[jev: continue").count(), 1);
+        assert_eq!(content.matches("[witness: continue").count(), 1);
         assert_eq!(content.matches("[DONE]").count(), 1);
         assert!(content.ends_with(done_only));
 
@@ -576,7 +576,7 @@ mod tests {
                 output, events,
                 "{field:?} must pass upstream through unchanged"
             );
-            assert!(!output.contains("[jev: continue"));
+            assert!(!output.contains("[witness: continue"));
             assert_eq!(output.matches("[DONE]").count(), 1);
         }
     }

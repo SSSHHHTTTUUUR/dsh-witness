@@ -1,6 +1,6 @@
 //! Staged supervisor: Idle → Requirements → Plan → Execute.
 //!
-//! Safety denials run in every mode, including `/jev off`. Plan gates run
+//! Safety denials run in every mode, including `/witness off`. Plan gates run
 //! only in `workflow_mode = "staged"` while bypass is off.
 
 use serde_json::{json, Value};
@@ -82,14 +82,14 @@ pub struct Workflow {
     pub dirty_since_last_verification: bool,
     pub consecutive_stop_signals: u32,
     pub workspace: String,
-    /// Classification from the last `jev_triage`: read-only, trivial, or
+    /// Classification from the last `witness_triage`: read-only, trivial, or
     /// staged. `None` until the worker triages the task.
     pub triage: Option<String>,
-    /// Tool steps in `execute` since the last `jev_course_check` (or the
+    /// Tool steps in `execute` since the last `witness_course_check` (or the
     /// last nudge). Drives the periodic course-alignment nudge.
     pub tool_steps_since_course_check: u32,
     failed_checks: u32,
-    /// Monotonic counter bumped on `jev_reaim` and `/jev reset` so in-flight
+    /// Monotonic counter bumped on `witness_reaim` and `/witness reset` so in-flight
     /// judge calls cannot overwrite a reset or reaimed workflow state.
     pub epoch: u64,
     /// Monotonic counter bumped on every applied workflow transition. A
@@ -276,19 +276,19 @@ fn write_blocked(state: &Workflow, settings: &Settings, tool: &str, command: &st
 fn write_lock_reason(state: &Workflow) -> String {
     match state.stage {
         Stage::Idle => format!(
-            "Writes are locked in stage {}. Inspect as needed, then call jev_triage before writing. A bounded repair with a clear specification and targeted check can unlock edits directly. A staged task needs jev_requirements, then jev_plan_review.",
+            "Writes are locked in stage {}. Inspect as needed, then call witness_triage before writing. A bounded repair with a clear specification and targeted check can unlock edits directly. A staged task needs witness_requirements, then witness_plan_review.",
             state.stage.as_str()
         ),
         Stage::Requirements => format!(
-            "Writes are locked in stage {}. Submit jev_requirements with the functional items, constraints, forbidden actions, and verification criteria. Writes unlock only after the plan is approved.",
+            "Writes are locked in stage {}. Submit witness_requirements with the functional items, constraints, forbidden actions, and verification criteria. Writes unlock only after the plan is approved.",
             state.stage.as_str()
         ),
         Stage::Plan => format!(
-            "Writes are locked in stage {}. Submit jev_plan_review with executable steps for every approved requirement, including verification. Writes unlock when the plan is approved.",
+            "Writes are locked in stage {}. Submit witness_plan_review with executable steps for every approved requirement, including verification. Writes unlock when the plan is approved.",
             state.stage.as_str()
         ),
         Stage::Execute => format!(
-            "Writes are locked in stage {} while the write gate is active. Finish the approved plan or check /jev status.",
+            "Writes are locked in stage {} while the write gate is active. Finish the approved plan or check /witness status.",
             state.stage.as_str()
         ),
     }
@@ -318,7 +318,7 @@ pub fn note_plan(state: &mut Workflow, text: &str, approved: bool) {
     }
 }
 
-/// Apply a `jev_triage` classification. `trivial` unlocks writes from
+/// Apply a `witness_triage` classification. `trivial` unlocks writes from
 /// `idle`, `requirements`, or `plan`; `staged` demands requirements and a
 /// plan; `read_only` leaves the stage unchanged. A re-triage must never roll
 /// an executing session back.
@@ -349,7 +349,7 @@ pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &st
     }
 }
 
-/// Apply a `jev_course_check` answer. Aligned resets the stop counter; a
+/// Apply a `witness_course_check` answer. Aligned resets the stop counter; a
 /// misaligned answer counts like one raw stop signal so an unanswered
 /// drift escalates on its own.
 pub fn note_course(state: &mut Workflow, aligned: bool) {
@@ -669,7 +669,7 @@ pub fn note_check_post(
 }
 
 /// After `course_check_interval_turns` tool steps in `execute` without a
-/// `jev_course_check`, remind the worker to run one. Purely a nudge: it
+/// `witness_course_check`, remind the worker to run one. Purely a nudge: it
 /// mutates no progress, no plan alignment, and no stop counter beyond the
 /// clock it resets.
 fn course_check_nudge(state: &mut Workflow, settings: &Settings) -> Option<String> {
@@ -690,12 +690,12 @@ fn course_check_nudge(state: &mut Workflow, settings: &Settings) -> Option<Strin
     if settings.adaptive_course_checks {
         state.failed_checks = 0;
         return Some(
-            "Two verification runs failed. Compare their first failing assertions. If the cause remains unclear, call jev_course_check with the failure and the next hypothesis before retrying."
+            "Two verification runs failed. Compare their first failing assertions. If the cause remains unclear, call witness_course_check with the failure and the next hypothesis before retrying."
                 .into(),
         );
     }
     Some(
-        "Course check due: call jev_course_check with your current step and recent files so the supervisor can confirm you are still on the approved plan.".to_string(),
+        "Course check due: call witness_course_check with your current step and recent files so the supervisor can confirm you are still on the approved plan.".to_string(),
     )
 }
 
@@ -846,8 +846,8 @@ fn usage_metrics(route: &str, body: &Value) -> Value {
 }
 
 fn log_eval_usage(route: &str, body: &Value) {
-    if std::env::var("JEV_EVAL_USAGE").as_deref() == Ok("1") {
-        eprintln!("JEV_EVAL_USAGE {}", usage_metrics(route, body));
+    if std::env::var("WITNESS_EVAL_USAGE").as_deref() == Ok("1") {
+        eprintln!("WITNESS_EVAL_USAGE {}", usage_metrics(route, body));
     }
 }
 
@@ -1018,9 +1018,9 @@ pub async fn judge_approved(
 
 fn submit_tool(kind: &str) -> &'static str {
     if kind == "requirements" {
-        "jev_requirements"
+        "witness_requirements"
     } else {
-        "jev_plan_review"
+        "witness_plan_review"
     }
 }
 
@@ -1108,10 +1108,10 @@ async fn independent_readiness(
 fn rejection_checklist(kind: &str) -> String {
     match kind {
         "requirements" => {
-            "Rejected without a recorded reason. Check the submission against the pinned prompt: functional items (is every requested behavior listed?), constraints (are limits and scope boundaries explicit?), forbidden actions (are disallowed approaches named?), verification criteria (how will each item be proven?). Resubmit jev_requirements with the gaps closed.".to_string()
+            "Rejected without a recorded reason. Check the submission against the pinned prompt: functional items (is every requested behavior listed?), constraints (are limits and scope boundaries explicit?), forbidden actions (are disallowed approaches named?), verification criteria (how will each item be proven?). Resubmit witness_requirements with the gaps closed.".to_string()
         }
         _ => {
-            "Rejected without a recorded reason. Check the plan against the approved requirements: every functional item needs a concrete step, every constraint and forbidden action must be respected, verification must be planned for each item, and no step may contradict a requirement. Resubmit jev_plan_review with the gaps closed.".to_string()
+            "Rejected without a recorded reason. Check the plan against the approved requirements: every functional item needs a concrete step, every constraint and forbidden action must be respected, verification must be planned for each item, and no step may contradict a requirement. Resubmit witness_plan_review with the gaps closed.".to_string()
         }
     }
 }
@@ -1281,7 +1281,7 @@ pub(crate) fn triage_payload(
     })
 }
 
-/// `jev_triage`: classify the task as read-only, trivial, or staged. An
+/// `witness_triage`: classify the task as read-only, trivial, or staged. An
 /// unknown or missing choice falls back to `staged` so writes stay locked.
 pub async fn judge_triage(
     egress: &Egress,
@@ -1305,7 +1305,7 @@ pub async fn judge_triage(
     Ok((classification, feedback))
 }
 
-/// `jev_course_check`: is the current step still on the approved plan, or is
+/// `witness_course_check`: is the current step still on the approved plan, or is
 /// the worker drifting/spinning? Returns `(aligned, feedback)`.
 pub async fn judge_course(
     egress: &Egress,
@@ -1359,7 +1359,7 @@ pub async fn judge_course(
     Ok((aligned, feedback))
 }
 
-/// `jev_text_review` and `jev_anti_slop`: a bounded document excerpt checked
+/// `witness_text_review` and `witness_anti_slop`: a bounded document excerpt checked
 /// by the worker model with no session context. This is the only stateless
 /// review left; diffs are no longer reviewed.
 pub async fn review_text(
@@ -1639,7 +1639,7 @@ fn prepare_review_payload(mut payload: Value, route: ReviewRoute, model: &str) -
 fn review_session_header(session: &str) -> &str {
     let session = session.trim();
     if session.is_empty() {
-        "jev-proxy-review"
+        "witness-proxy-review"
     } else {
         session
     }
@@ -1922,7 +1922,7 @@ pub fn is_mutating(tool: &str, command: &str) -> bool {
 
 fn mutating_in_workspace(tool: &str, command: &str, workspace: &str) -> bool {
     let name = tool.to_ascii_lowercase();
-    if name.starts_with("jev_") {
+    if name.starts_with("witness_") {
         return false;
     }
     if is_edit_tool(&name) {
@@ -1988,7 +1988,7 @@ fn scratch_cleanup_roots(
 }
 
 fn scratch_cleanup(command: &str, workspace: &str) -> bool {
-    let run_tmp = std::env::var_os("DSH_JEV_RUN_TMP").map(std::path::PathBuf::from);
+    let run_tmp = std::env::var_os("DSH_WITNESS_RUN_TMP").map(std::path::PathBuf::from);
     scratch_cleanup_with_env(command, workspace, run_tmp.as_deref())
 }
 
@@ -3321,7 +3321,7 @@ mod tests {
         assert!(update
             .steer
             .as_deref()
-            .is_some_and(|text| text.contains("jev_course_check")));
+            .is_some_and(|text| text.contains("witness_course_check")));
     }
 
     #[test]
@@ -3363,7 +3363,7 @@ mod tests {
             third
                 .steer
                 .as_deref()
-                .is_some_and(|text| text.contains("jev_course_check")),
+                .is_some_and(|text| text.contains("witness_course_check")),
             "nudge missing: {:?}",
             third.steer
         );
@@ -3802,7 +3802,7 @@ mod tests {
             "{feedback}"
         );
         assert!(
-            feedback.contains("Next: resubmit jev_plan_review."),
+            feedback.contains("Next: resubmit witness_plan_review."),
             "{feedback}"
         );
         assert!(!feedback.contains("some_model_tool"), "{feedback}");
@@ -3923,17 +3923,20 @@ mod tests {
     fn write_lock_reason_names_the_stage_next_step() {
         let mut state = Workflow::default();
         let idle = write_lock_reason(&state);
-        assert!(idle.contains("jev_triage"), "{idle}");
+        assert!(idle.contains("witness_triage"), "{idle}");
 
         state.stage = Stage::Requirements;
         let requirements = write_lock_reason(&state);
-        assert!(requirements.contains("jev_requirements"), "{requirements}");
-        assert!(!requirements.contains("jev_triage"), "{requirements}");
+        assert!(
+            requirements.contains("witness_requirements"),
+            "{requirements}"
+        );
+        assert!(!requirements.contains("witness_triage"), "{requirements}");
 
         state.stage = Stage::Plan;
         let plan = write_lock_reason(&state);
-        assert!(plan.contains("jev_plan_review"), "{plan}");
-        assert!(!plan.contains("jev_triage"), "{plan}");
+        assert!(plan.contains("witness_plan_review"), "{plan}");
+        assert!(!plan.contains("witness_triage"), "{plan}");
 
         assert_ne!(idle, requirements);
         assert_ne!(requirements, plan);
@@ -4066,7 +4069,7 @@ still thinking";
             "{feedback}"
         );
         assert!(feedback.contains("functional items"), "{feedback}");
-        assert!(feedback.contains("jev_requirements"), "{feedback}");
+        assert!(feedback.contains("witness_requirements"), "{feedback}");
 
         let preamble = json!({
             "choices": [{
@@ -4345,7 +4348,7 @@ still thinking";
             assert!(!value.is_empty(), "x-opencode-session from {session:?}");
             assert!(!value.chars().any(char::is_whitespace));
         }
-        assert_eq!(review_session_header(""), "jev-proxy-review");
+        assert_eq!(review_session_header(""), "witness-proxy-review");
         assert_eq!(
             review_session_header("  sess-review-42  "),
             "sess-review-42"
@@ -4569,7 +4572,7 @@ still thinking";
 
         for command in [
             "cargo fmt --check && cargo test",
-            "node --test tests/jev.test.mjs",
+            "node --test tests/witness.test.mjs",
         ] {
             state.dirty_since_last_verification = true;
             note_post(
@@ -5216,7 +5219,7 @@ still thinking";
         } else {
             sys_tmp
         };
-        let base = scratch_root.join(format!("jev-wf-scratch-{}", std::process::id()));
+        let base = scratch_root.join(format!("witness-wf-scratch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let run_scratch = base.join("run-1").join("scratch");
         let run_tmp = run_scratch.join("tmp");

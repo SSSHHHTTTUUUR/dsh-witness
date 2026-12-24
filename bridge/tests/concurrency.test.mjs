@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { apply } from "../jev-bridge.mjs";
-import { createProgressDetector } from "../jev-progress.mjs";
+import { apply } from "../witness-bridge.mjs";
+import { createProgressDetector } from "../witness-progress.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -84,8 +84,8 @@ async function createBridge(t, options = {}) {
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const pathname = new URL(String(url)).pathname;
     const body = init?.body ? JSON.parse(init.body) : null;
-    if (pathname === "/jev/config") return Response.json(flags);
-    if (pathname === "/jev/pre-execute") {
+    if (pathname === "/witness/config") return Response.json(flags);
+    if (pathname === "/witness/pre-execute") {
       calls.pre.push({ body, headers: init?.headers });
       if (typeof options.preExecute === "function") {
         const reply = await options.preExecute(body);
@@ -93,27 +93,27 @@ async function createBridge(t, options = {}) {
       }
       return Response.json({ action: "allow", reason: "" });
     }
-    if (pathname === "/jev/post-execute") {
+    if (pathname === "/witness/post-execute") {
       calls.post.push({ body, headers: init?.headers });
       const reply = typeof options.postExecute === "function" ? await options.postExecute(body) : null;
       return Response.json(reply || { steer: null, stage: "execute", consecutive_stop_signals: 0 });
     }
-    if (pathname === "/jev/diagnose") {
+    if (pathname === "/witness/diagnose") {
       calls.diagnose.push({ body, headers: init?.headers });
       const reply = typeof options.respond === "function"
         ? await options.respond(body)
         : defaultDiagnose(body);
       return Response.json(reply);
     }
-    if (pathname === "/jev/diagnostic-event") return new Response(null, { status: 204 });
-    if (pathname === "/jev/deny-log") return new Response(null, { status: 204 });
-    if (pathname === "/jev/release") return Response.json({ released: true });
-    if (pathname === "/jev/approval-assess") {
+    if (pathname === "/witness/diagnostic-event") return new Response(null, { status: 204 });
+    if (pathname === "/witness/deny-log") return new Response(null, { status: 204 });
+    if (pathname === "/witness/release") return Response.json({ released: true });
+    if (pathname === "/witness/approval-assess") {
       calls.approvalAssess.push({ body, headers: init?.headers });
       const reply = typeof options.assess === "function" ? await options.assess(body) : { match: false };
       return Response.json(reply);
     }
-    if (pathname === "/jev/control") {
+    if (pathname === "/witness/control") {
       calls.control.push({ body, headers: init?.headers });
       const reply = typeof options.control === "function" ? await options.control(body) : null;
       return Response.json(reply || {
@@ -129,7 +129,7 @@ async function createBridge(t, options = {}) {
     controlToken: "fixture",
     verificationReminders: options.reminders !== false,
     metadata: {
-      bridge_version: "0.2.2",
+      bridge_version: "0.3.0",
       model: "deepseek-v4.1-flash",
       compaction: { thresholdRatio: 0.25, retainTokens: 36000 },
       profile: "headless",
@@ -170,7 +170,7 @@ async function createBridge(t, options = {}) {
     for (let i = 0; i < 5; i += 1) await flush();
   };
   const status = async (agent) =>
-    (await ctx.commandsMap.get("jev").handler({ rawInput: "status", agent })).text;
+    (await ctx.commandsMap.get("witness").handler({ rawInput: "status", agent })).text;
   const event = (agent, type, seq, data) => hook("session/event", agent.session, { type, seq, data });
   const compact = (agent, id, baseSeq = 100) => {
     event(agent, "compaction/prune", baseSeq, {
@@ -194,7 +194,7 @@ async function createBridge(t, options = {}) {
     const next = await step(agent, "", number, 1);
     assert.equal(next?.kind, "enter");
     const anchor = (next.messages || []).find(
-      (message) => message?.source?.kind === "jev-bridge" && message.source.form === "compaction-anchor",
+      (message) => message?.source?.kind === "witness-bridge" && message.source.form === "compaction-anchor",
     );
     return anchor?.content?.[0]?.text || "";
   };
@@ -623,13 +623,13 @@ test("concurrent post-execute calls keep their own stashed notices without loss 
     })));
   const texts = results.map((result) => result.additionalContexts.map((note) => note.content[0].text));
   assert.deepEqual(texts, [
-    ["[jev] warn:echo A", "[jev] steer:echo A"],
-    ["[jev] warn:echo B", "[jev] steer:echo B"],
-    ["[jev] warn:echo C", "[jev] steer:echo C"],
+    ["[witness] warn:echo A", "[witness] steer:echo A"],
+    ["[witness] warn:echo B", "[witness] steer:echo B"],
+    ["[witness] warn:echo C", "[witness] steer:echo C"],
   ]);
   // A repeated post-execute for the same call has no stashed duplicate.
   const again = await bridge.postOnly(execs[0], shellResult("ok", { exitCode: 0 }));
-  assert.deepEqual(again.additionalContexts.map((note) => note.content[0].text), ["[jev] steer:echo A"]);
+  assert.deepEqual(again.additionalContexts.map((note) => note.content[0].text), ["[witness] steer:echo A"]);
 });
 
 test("concurrent todo_write and exit_plan_mode serialize plan review on the newest plan", async (t) => {
@@ -698,7 +698,7 @@ test("concurrent todo_write and exit_plan_mode serialize plan review on the newe
 
 test("concurrent approval asks cannot exceed the grant cap and release rejected slots", async (t) => {
   const workspace = join(process.cwd(), "bridge");
-  const scratch = mkdtempSync(join(process.cwd(), ".jev-approval-concurrency-"));
+  const scratch = mkdtempSync(join(process.cwd(), ".witness-approval-concurrency-"));
   const previous = process.env.DSH_TUI_WORKSPACE_TARGET;
   process.env.DSH_TUI_WORKSPACE_TARGET = workspace;
   t.after(() => {

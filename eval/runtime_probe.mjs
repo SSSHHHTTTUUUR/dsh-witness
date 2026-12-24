@@ -21,7 +21,7 @@ const printMode = dst && process.argv[7] === "-p";
 const baseline = process.argv[5] === "--baseline";
 const offline = diagnostics || baseline || process.argv[5] === "--offline";
 if (!proxyBin || !bridgePath || !dshBin || (process.argv[5] && !offline)) {
-  console.error("usage: runtime_probe.mjs <jev-proxy> <jev-bridge.mjs> <dsh> [--offline|--baseline|--course|--diagnostics|--outage|--resume|--missing-evidence] [dst [-p]]");
+  console.error("usage: runtime_probe.mjs <witness-proxy> <witness-bridge.mjs> <dsh> [--offline|--baseline|--course|--diagnostics|--outage|--resume|--missing-evidence] [dst [-p]]");
   process.exit(2);
 }
 
@@ -33,7 +33,7 @@ if (!key || /\s/.test(key)) {
 }
 const redact = (text) => String(text || "").split(key).join("<redacted>");
 
-const root = mkdtempSync(join(tmpdir(), "jev-probe-"));
+const root = mkdtempSync(join(tmpdir(), "witness-probe-"));
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 const checkpoints = join(root, "diagnostics");
 const state = join(root, "state");
@@ -214,16 +214,16 @@ async function post(url, path, body, headers) {
   return { status: response.status, json };
 }
 
-const scope = (id) => ({ "x-jev-session": id, "x-jev-agent": id });
-const control = (id) => ({ ...scope(id), "x-jev-control-token": token });
+const scope = (id) => ({ "x-witness-session": id, "x-witness-agent": id });
+const control = (id) => ({ ...scope(id), "x-witness-control-token": token });
 
-const legacy = await post(proxyUrl, "/jev/release", {}, {});
+const legacy = await post(proxyUrl, "/witness/release", {}, {});
 report.protocol.legacyRelease = legacy.json;
 
-const dirty = await post(proxyUrl, "/jev/post-execute", { tool: "edit", mutated: true, raw: "" }, scope("dirty-a"));
-const sibling = await post(proxyUrl, "/jev/control", { command: "status" }, control("dirty-b"));
-const dirtyStatus = await post(proxyUrl, "/jev/control", { command: "status" }, control("dirty-a"));
-const dirtyRelease = await post(proxyUrl, "/jev/release", {}, scope("dirty-a"));
+const dirty = await post(proxyUrl, "/witness/post-execute", { tool: "edit", mutated: true, raw: "" }, scope("dirty-a"));
+const sibling = await post(proxyUrl, "/witness/control", { command: "status" }, control("dirty-b"));
+const dirtyStatus = await post(proxyUrl, "/witness/control", { command: "status" }, control("dirty-a"));
+const dirtyRelease = await post(proxyUrl, "/witness/release", {}, scope("dirty-a"));
 report.protocol.isolation = {
   siblingDirty: sibling.json?.dirty === true,
   scopeDirty: dirtyStatus.json?.dirty === true,
@@ -231,9 +231,9 @@ report.protocol.isolation = {
   post: dirty.status,
 };
 
-const idleOff = await post(proxyUrl, "/jev/control", { command: "off" }, control("idle-a"));
-const idleRelease = await post(proxyUrl, "/jev/release", {}, scope("idle-a"));
-const idleAgain = await post(proxyUrl, "/jev/control", { command: "status" }, control("idle-a"));
+const idleOff = await post(proxyUrl, "/witness/control", { command: "off" }, control("idle-a"));
+const idleRelease = await post(proxyUrl, "/witness/release", {}, scope("idle-a"));
+const idleAgain = await post(proxyUrl, "/witness/control", { command: "status" }, control("idle-a"));
 report.protocol.idleRelease = {
   offBypass: idleOff.json?.bypass === true,
   release: idleRelease.json,
@@ -311,14 +311,14 @@ const worker = hooks.get("llm-pi-ai/request-headers")(
   workerHeaders,
   () => workerHeaders,
 );
-report.protocol.compactionUnscoped = !titled?.get?.("x-jev-session");
-report.protocol.workerScoped = worker?.get?.("x-jev-session") === "compact-a" && worker?.get?.("x-jev-agent") === "compact-a";
+report.protocol.compactionUnscoped = !titled?.get?.("x-witness-session");
+report.protocol.workerScoped = worker?.get?.("x-witness-session") === "compact-a" && worker?.get?.("x-witness-agent") === "compact-a";
 const unrelated = hooks.get("llm-pi-ai/request-headers")(
   { sessionId: "compact-a", provider: "openrouter", baseURL: "http://unrelated.invalid" },
   new Headers(),
   (headers) => headers ?? new Headers(),
 );
-report.protocol.unrelatedUnscoped = !unrelated?.get?.("x-jev-session") && !unrelated?.get?.("x-jev-agent");
+report.protocol.unrelatedUnscoped = !unrelated?.get?.("x-witness-session") && !unrelated?.get?.("x-witness-agent");
 
 const compactAgent = agent("compact-a");
 await hooks.get("tools/post-execute")(
@@ -326,7 +326,7 @@ await hooks.get("tools/post-execute")(
   { isError: false, value: {} },
   async () => ({}),
 );
-const compactStatus = await post(proxyUrl, "/jev/control", { command: "status" }, control("compact-a"));
+const compactStatus = await post(proxyUrl, "/witness/control", { command: "status" }, control("compact-a"));
 report.protocol.compactionKeepsDirty = compactStatus.json?.dirty === true;
 
 const expectedAcceptance = missing ? "unverified" : "verified";
@@ -338,9 +338,9 @@ if (diagnostics) {
   await hooks.get("tools/execute")(read, () => undefined);
   hooks.get("tools/result")(read, {content:[{type:"text", text:probeText}], isError:false});
   await hooks.get("agent/turn-stopping")({agent:subject});
-  const status = await commands.get("jev").handler({agent:subject,rawInput:"status"});
+  const status = await commands.get("witness").handler({agent:subject,rawInput:"status"});
   report.protocol.status = status.text;
-  if (!status.text.split(/\s+/).includes("acceptance=" + expectedAcceptance)) fail("unexpected /jev status: " + status.text);
+  if (!status.text.split(/\s+/).includes("acceptance=" + expectedAcceptance)) fail("unexpected /witness status: " + status.text);
 }
 
 let sessionId;
@@ -357,16 +357,16 @@ const logger = createServer((request, response) => {
       body: request.method === "GET" || request.method === "HEAD" ? undefined : Buffer.concat(chunks),
     });
     const body = Buffer.from(await forwarded.arrayBuffer());
-    if (request.url === "/jev/diagnose") sessionId ||= request.headers["x-jev-session"];
+    if (request.url === "/witness/diagnose") sessionId ||= request.headers["x-witness-session"];
     calls.push({
-      ...(request.url === "/jev/diagnose" ? {kind: JSON.parse(Buffer.concat(chunks)).kind,
+      ...(request.url === "/witness/diagnose" ? {kind: JSON.parse(Buffer.concat(chunks)).kind,
         verdict: forwarded.ok ? JSON.parse(body).status : "error"} : {}),
       method: request.method,
       path: request.url,
-      session: Boolean(request.headers["x-jev-session"]),
-      agent: Boolean(request.headers["x-jev-agent"]),
+      session: Boolean(request.headers["x-witness-session"]),
+      agent: Boolean(request.headers["x-witness-agent"]),
       status: forwarded.status,
-      tool: request.url === "/jev/post-execute" ? JSON.parse(Buffer.concat(chunks)).tool : undefined,
+      tool: request.url === "/witness/post-execute" ? JSON.parse(Buffer.concat(chunks)).tool : undefined,
     });
     response.writeHead(forwarded.status, { "content-type": forwarded.headers.get("content-type") || "application/json" });
     response.end(body);
@@ -375,7 +375,7 @@ const logger = createServer((request, response) => {
 await new Promise((resolve) => logger.listen(0, "127.0.0.1", resolve));
 const loggerUrl = `http://127.0.0.1:${logger.address().port}`;
 const patch = join(root, "patch.json");
-const configResponse = await fetch(`${proxyUrl}/jev/config`);
+const configResponse = await fetch(`${proxyUrl}/witness/config`);
 if (!configResponse.ok) fail("could not read proxy tool configuration");
 const toolConfig = await configResponse.json();
 writeFileSync(
@@ -410,11 +410,11 @@ async function runHeadless(restore) {
         PATH: process.env.PATH,
         HOME: root,
         DSH_HOME: dshHome,
-        DSH_JEV_DIAGNOSTIC_DIR: checkpoints,
+        DSH_WITNESS_DIAGNOSTIC_DIR: checkpoints,
         ...(dst ? { DSH_TUI_CLI_DSH_BIN: realpathSync(dshBin) } : {}),
         XDG_STATE_HOME: state,
         NO_PROXY: "localhost,127.0.0.1,::1",
-        OPENCODE_API_KEY: "jev-proxy-local",
+        OPENCODE_API_KEY: "witness-proxy-local",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -434,7 +434,7 @@ const elapsedMs = Math.round(performance.now() - started);
 await new Promise((resolve) => logger.close(resolve));
 if (upstream) upstream.close();
 
-const verdictPath = join(state, "jev-proxy/verdicts.jsonl");
+const verdictPath = join(state, "witness-proxy/verdicts.jsonl");
 let scoped = 0;
 let unscoped = 0;
 let efforts = [];
@@ -466,10 +466,10 @@ const scopedCall = (path, tool) => calls.some((call) => call.path === path && ca
 report.ok = dshExit === 0
   && unexpectedUpstream === 0
   && scopedCall("/chat/completions")
-  && scopedCall("/jev/pre-execute")
-  && scopedCall("/jev/post-execute", "read")
-  && scopedCall("/jev/release")
-  && !calls.some((call) => call.path === "/jev/post-execute" && !call.tool)
+  && scopedCall("/witness/pre-execute")
+  && scopedCall("/witness/post-execute", "read")
+  && scopedCall("/witness/release")
+  && !calls.some((call) => call.path === "/witness/post-execute" && !call.tool)
   && legacy.json?.reason === "legacy"
   && report.protocol.isolation.scopeDirty === true
   && report.protocol.isolation.siblingDirty === false
@@ -500,7 +500,7 @@ if (diagnostics) {
   report.ok &&= ["triage", "plan_review", "acceptance"].every(kind =>
     calls.filter(c => c.kind === kind && c.session && c.agent && c.verdict === (kind === "triage" ? "ready" : kind === "acceptance" ? expected : "verified")).length === 1)
     && (course ? wire.some(w => w.notice) && calls.filter(c => c.kind === "course_check" && c.verdict === "advise").length === 1 : wire.length === (resume ? 3 : 2))
-    && wire.every(w => ["acceptance", "review", "context", "fact_check", "search_relevance"].every(name => w.tools.includes("jev_" + name)));
+    && wire.every(w => ["acceptance", "review", "context", "fact_check", "search_relevance"].every(name => w.tools.includes("witness_" + name)));
 }
 proxy.kill("SIGKILL");
 console.log(JSON.stringify(report));

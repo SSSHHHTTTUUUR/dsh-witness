@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Smoke test for scripts/dsh-jev-launcher.py.
+"""Smoke test for scripts/dsh-witness-launcher.py.
 
 Runs the candidate launcher against a stub worker binary, a copied real proxy
 binary, a stub upstream, and synthetic credentials inside a throwaway HOME.
@@ -20,7 +20,7 @@ import threading
 from pathlib import Path
 from unittest.mock import patch as patch_env
 
-LAUNCHER = Path(__file__).with_name("dsh-jev-launcher.py")
+LAUNCHER = Path(__file__).with_name("dsh-witness-launcher.py")
 AK = "api" + chr(45) + "key"
 GOVAR = "OPENCODE" + "_GO" + "_API" + "_KEY"
 ORVAR = "OPENROUTER" + "_API" + "_KEY"
@@ -55,16 +55,16 @@ def build_home(base):
     example = example.replace("http://127.0.0.1:1080", os.environ["STUB_UPSTREAM"])
     example = example.replace('worker_model = "deepseek-v4.1-flash"', 'worker_model = "alternate-model"')
     example = example.replace('reasoning_effort = "high"', 'reasoning_effort = "low"')
-    (config / "jev.toml").write_text(example)
-    runtime = home / ".local" / "lib" / "dsh-jev"
+    (config / "witness.toml").write_text(example)
+    runtime = home / ".local" / "lib" / "dsh-witness"
     runtime.mkdir(parents=True)
-    shutil.copy2(os.environ["REAL_PROXY"], runtime / "jev-proxy")
-    shutil.copy2(os.environ["REAL_BRIDGE"], runtime / "jev-bridge.mjs")
-    for name in ("jev-progress.mjs", "jev-evidence.mjs", "jev-verifier.mjs", "jev-check.mjs"):
+    shutil.copy2(os.environ["REAL_PROXY"], runtime / "witness-proxy")
+    shutil.copy2(os.environ["REAL_BRIDGE"], runtime / "witness-bridge.mjs")
+    for name in ("witness-progress.mjs", "witness-evidence.mjs", "witness-verifier.mjs", "witness-check.mjs"):
         shutil.copy2(Path(os.environ["REAL_BRIDGE"]).with_name(name), runtime / name)
         os.chmod(runtime / name, 0o600)
-    os.chmod(runtime / "jev-proxy", 0o700)
-    os.chmod(runtime / "jev-bridge.mjs", 0o600)
+    os.chmod(runtime / "witness-proxy", 0o700)
+    os.chmod(runtime / "witness-bridge.mjs", 0o600)
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
     dsh = bin_dir / "dsh"
@@ -223,7 +223,7 @@ def pruner_errors(config):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="dsh-jev-test-") as td, patch_env.dict(os.environ, HOME=td):
+    with tempfile.TemporaryDirectory(prefix="dsh-witness-test-") as td, patch_env.dict(os.environ, HOME=td):
         return run_tests(Path(td))
 
 
@@ -256,13 +256,13 @@ def run_tests(root):
           [p["config"] for p in headless if p.get("id") == "tool-result-pruner"] == [expected_pruner])
     headless_metadata = [item.get("config", {}).get("metadata", {})
                          for patch in headless for item in patch.get("insert", [])
-                         if item.get("id") == "jev-bridge"]
+                         if item.get("id") == "witness-bridge"]
     check("headless metadata logs compaction and pruner",
           len(headless_metadata) == 1
           and headless_metadata[0].get("compaction") == expected_compaction
           and headless_metadata[0].get("pruner") == expected_pruner,
           repr(headless_metadata))
-    modules = root / ".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui/node_modules"
+    modules = root / ".local/state/dsh-witness/tui-home/.dsh/profiles/dsh-tui/node_modules"
     agent = modules / "@deepseek-harness-tui/dsh-tui/presets/liangshen/agent.cordis.yml"
     agent.parent.mkdir(parents=True)
     agent.write_text("name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'")
@@ -278,7 +278,7 @@ def run_tests(root):
     check("TUI model and effort", tui_config["model"] == "alternate-model" and tui_config["effort"] == tui_config["effortDefault"] == "low")
     presets = {item["config"]["preset"]: item["config"]["config"]
                for patch in tui for item in patch.get("insert", [])
-               if item["id"].startswith("jev-compaction-")}
+               if item["id"].startswith("witness-compaction-")}
     preset_names = ("standard", "ptc", "minimal", "cordis", "liangshen")
     check("tui presets covered", set(presets) == set(preset_names))
     role = "You are a coding agent powered by the {{model}} model."
@@ -286,7 +286,7 @@ def run_tests(root):
     block = prompt["personaSuffix"]
     encoded = block.encode("utf-8")
     check("exact static brief", hashlib.sha256(encoded).hexdigest() ==
-          "0223046fe1863971294ba340b702315093be1dee27f22044fcdf08175aa1d3e1")
+          "3d03d31fd807f5f7c085b04122d8961e822e03297a747991451071ca9abf5dca")
     check("prompt budget and no template variables", len(encoded) <= 2000 and "{{" not in block)
     check("headless keeps deployment role", prompt == {"personaPrefix": role, "personaSuffix": block})
     for name, cfg in presets.items():
@@ -308,7 +308,7 @@ def run_tests(root):
                   [p["config"] for p in fresh if p.get("id") == "system-prompt"] == [prompt])
         else:
             check("all preset prompts stable", [item["config"]["config"] for patch in fresh
-                  for item in patch.get("insert", []) if item["id"].startswith("jev-compaction-")]
+                  for item in patch.get("insert", []) if item["id"].startswith("witness-compaction-")]
                   == list(presets.values()))
     control.write_text('{"exports": {".": "./index.js"}}')
     compat = [item for p in overlay("http://localhost", "stub", "dsh-tui") for item in p.get("insert", [])]
@@ -334,10 +334,10 @@ def run_tests(root):
     check("validator rejects unknown pruner field",
           bool(pruner_errors({**expected_pruner, "enabled": False})))
 
-    with tempfile.TemporaryDirectory(prefix="dsh-jev-test-") as td:
+    with tempfile.TemporaryDirectory(prefix="dsh-witness-test-") as td:
         base = Path(td)
         home = build_home(base)
-        tui_home = home / ".local" / "state" / "dsh-jev" / "tui-home"
+        tui_home = home / ".local" / "state" / "dsh-witness" / "tui-home"
 
         real = home / ".dsh"
         isolated = tui_home / ".dsh"
@@ -352,16 +352,16 @@ def run_tests(root):
         env = read_env(record)
         check("headless HOME substituted", env.get("HOME") == str(tui_home))
         check("headless DSH_HOME isolated", env.get("DSH_HOME") == str(tui_home / ".dsh"))
-        check("persistent diagnostics outside scratch", env.get("DSH_JEV_DIAGNOSTIC_DIR") == str(tui_home.parent / "diagnostics"))
-        check("synthetic worker token present", env.get(LOCALVAR) == "jev-proxy-local")
+        check("persistent diagnostics outside scratch", env.get("DSH_WITNESS_DIAGNOSTIC_DIR") == str(tui_home.parent / "diagnostics"))
+        check("synthetic worker token present", env.get(LOCALVAR) == "witness-proxy-local")
         check("real worker key absent", GOVAR not in env)
         check("XDG cache redirected", env.get("XDG_CACHE_HOME", "").endswith("/scratch/cache"))
         check("cargo home redirected", env.get("CARGO_HOME", "").endswith("/scratch/cargo"))
         check("git config redirected", env.get("GIT_CONFIG_GLOBAL", "").endswith("/scratch/gitconfig"))
         check("npm cache redirected", env.get("npm_config_cache", "").endswith("/scratch/npm-cache"))
         check("rustup passed through read-only", env.get("RUSTUP_HOME") == str(home / ".rustup"))
-        check("disk scratch", env["TMPDIR"].startswith("/var/tmp/dsh-jev-"))
-        check_log_dir = Path(env.get("DSH_JEV_CHECK_LOG_DIR", "/nonexistent"))
+        check("disk scratch", env["TMPDIR"].startswith("/var/tmp/dsh-witness-"))
+        check_log_dir = Path(env.get("DSH_WITNESS_CHECK_LOG_DIR", "/nonexistent"))
         scratch_dir = Path(env.get("TMPDIR", "/nonexistent")).parent
         check("check log dir private outside scratch",
               check_log_dir.is_dir()
@@ -450,32 +450,32 @@ def run_tests(root):
         result = run_launcher(home, ["tui", "--inherit-home", "probe"])
         check("tui rejects --inherit-home", result.returncode != 0 and "--inherit-home" in result.stderr)
 
-        bridge = home / ".local" / "lib" / "dsh-jev" / "jev-bridge.mjs"
+        bridge = home / ".local" / "lib" / "dsh-witness" / "witness-bridge.mjs"
         mode = bridge.stat().st_mode
         bridge.chmod(mode | stat.S_IWOTH)
         result = run_launcher(home, ["--profile", "headless", "probe"])
         check("hardening rejects other-writable bridge", result.returncode != 0 and "writable beyond its owner" in result.stderr)
         bridge.chmod(mode)
 
-        detector = bridge.with_name("jev-progress.mjs")
+        detector = bridge.with_name("witness-progress.mjs")
         detector.chmod(mode | stat.S_IWGRP)
         result = run_launcher(home, ["--check"])
         check("rejects group-writable detector", result.returncode != 0 and "progress detector" in result.stderr)
         detector.chmod(mode)
 
-        evidence = bridge.with_name("jev-evidence.mjs")
+        evidence = bridge.with_name("witness-evidence.mjs")
         evidence.chmod(mode | stat.S_IWGRP)
         result = run_launcher(home, ["--check"])
         check("rejects group-writable evidence manager", result.returncode != 0 and "evidence manager" in result.stderr)
         evidence.chmod(mode)
 
-        verifier = bridge.with_name("jev-verifier.mjs")
+        verifier = bridge.with_name("witness-verifier.mjs")
         verifier.chmod(mode | stat.S_IWGRP)
         result = run_launcher(home, ["--check"])
         check("rejects group-writable verifier", result.returncode != 0 and "verifier" in result.stderr)
         verifier.chmod(mode)
 
-        check_engine = bridge.with_name("jev-check.mjs")
+        check_engine = bridge.with_name("witness-check.mjs")
         check_engine.chmod(mode | stat.S_IWGRP)
         result = run_launcher(home, ["--check"])
         check("rejects group-writable check engine", result.returncode != 0 and "check engine" in result.stderr)
@@ -490,7 +490,7 @@ def run_tests(root):
             check(f"SIG{sig} removes scratch", not Path(read_env(record)["TMPDIR"]).exists())
         link = base / "scratch-link"
         link.symlink_to(home)
-        result = run_launcher(home, ["probe"], DSH_JEV_SCRATCH_DIR=str(link))
+        result = run_launcher(home, ["probe"], DSH_WITNESS_SCRATCH_DIR=str(link))
         check("scratch rejects symlinks", result.returncode != 0 and "symlinks" in result.stderr)
         checks_root = base / "checks-scratch"
         checks_root.mkdir(mode=0o700)
@@ -498,11 +498,11 @@ def run_tests(root):
         checks_link = base / "checks-link"
         checks_link.mkdir(mode=0o700)
         (checks_root / "checks").symlink_to(checks_link)
-        result = run_launcher(home, ["probe"], DSH_JEV_SCRATCH_DIR=str(checks_root))
+        result = run_launcher(home, ["probe"], DSH_WITNESS_SCRATCH_DIR=str(checks_root))
         check("checks rejects symlinks", result.returncode != 0 and "check log root" in result.stderr)
 
-        rev_file = home / ".local" / "lib" / "dsh-jev" / "revision"
-        installed_launcher = home / ".local" / "bin" / "dsh-jev"
+        rev_file = home / ".local" / "lib" / "dsh-witness" / "revision"
+        installed_launcher = home / ".local" / "bin" / "dsh-witness"
         shutil.copy2(LAUNCHER, installed_launcher)
         installed_launcher.chmod(0o755)
         rev_file.write_text("deadbeef\n")
@@ -514,7 +514,7 @@ def run_tests(root):
               result.returncode == 0 and "bridge=deadbeef" in result.stdout and "proxy=" in result.stdout,
               result.stdout + result.stderr)
         result = subprocess.run([sys.executable, str(installed_launcher), "--check"],
-                                env=dict(base_env, DSH_JEV_BRIDGE_REVISION="override1"),
+                                env=dict(base_env, DSH_WITNESS_BRIDGE_REVISION="override1"),
                                 capture_output=True, text=True, timeout=60)
         check("env overrides revision file", result.returncode == 0 and "bridge=override1" in result.stdout,
               result.stdout + result.stderr)

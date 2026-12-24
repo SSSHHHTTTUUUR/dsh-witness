@@ -14,18 +14,18 @@ use axum::routing::{any, post};
 use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use jev_proxy::{
-    ApprovalAssist, ApprovalAssistScope, Cli, FileConfig, Mode, ModelPin, ProxyApp, Settings,
-    TuiField, TuiNotice, WorkflowMode,
-};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use witness_proxy::{
+    ApprovalAssist, ApprovalAssistScope, Cli, FileConfig, Mode, ModelPin, ProxyApp, Settings,
+    TuiField, TuiNotice, WorkflowMode,
+};
 
 #[tokio::test]
 async fn probe_refuses_a_closed_proxy() {
     let port = closed_port().await;
-    let egress = jev_proxy::Egress::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    let egress = witness_proxy::Egress::new(&format!("http://127.0.0.1:{port}")).unwrap();
     let err = egress.probe().await.unwrap_err().to_string();
     assert!(
         err.contains("refusing direct egress"),
@@ -172,7 +172,7 @@ async fn enforce_blocks_a_loop_without_dialing_the_origin() {
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
     assert!(text.contains("data: "), "{text}");
-    assert!(text.contains("[jev]"), "{text}");
+    assert!(text.contains("[witness]"), "{text}");
     assert!(text.contains("blocked a loop"), "{text}");
     assert!(text.contains("[DONE]"), "{text}");
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -380,7 +380,7 @@ async fn auto_notice_preserves_shadow_stream() {
     let second = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&second);
     assert!(
-        !second.contains("[jev:"),
+        !second.contains("[witness:"),
         "continue was badged in stop mode: {second}"
     );
 }
@@ -406,7 +406,7 @@ async fn all_tui_notice_badges_continue_as_well() {
     assert!(
         delta_text(&text, "content")
             .iter()
-            .any(|text| text.contains("[jev: continue (raw=continue)")),
+            .any(|text| text.contains("[witness: continue (raw=continue)")),
         "all mode skipped a continue verdict: {text}"
     );
 }
@@ -525,7 +525,7 @@ async fn enforce_verdict_replaces_only_the_next_turn() {
     assert!(
         content
             .first()
-            .is_some_and(|text| text.starts_with("[jev: enforce (raw=local)")),
+            .is_some_and(|text| text.starts_with("[witness: enforce (raw=local)")),
         "synthetic content has no enforce header: {second}"
     );
     assert!(
@@ -565,7 +565,7 @@ async fn legacy_reasoning_setting_preserves_reasoning_and_enforcement() {
     assert!(
         delta_text(&second, "content")
             .first()
-            .is_some_and(|text| text.starts_with("[jev: enforce (raw=local)")),
+            .is_some_and(|text| text.starts_with("[witness: enforce (raw=local)")),
         "synthetic content header is missing: {second}"
     );
 }
@@ -611,7 +611,7 @@ async fn default_go_route_approves_requirements_with_system_one() {
     let result = post_json(
         &direct_client(),
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "Add the requested verification."}),
     )
     .await;
@@ -637,7 +637,7 @@ async fn approved_plan_finishes_without_an_acceptance_gate() {
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
@@ -645,7 +645,7 @@ async fn approved_plan_finishes_without_an_acceptance_gate() {
     let plan = post_json(
         &client,
         &app,
-        "/jev/plan-review",
+        "/witness/plan-review",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
@@ -657,14 +657,14 @@ async fn approved_plan_finishes_without_an_acceptance_gate() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool": "edit", "mutated": true}),
     )
     .await;
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "bash",
             "command": "cargo test",
@@ -683,28 +683,28 @@ async fn approved_plan_finishes_without_an_acceptance_gate() {
     .await;
     assert!(answer.contains("worker-ok"), "{answer}");
     assert!(
-        !answer.contains("jev_acceptance"),
+        !answer.contains("witness_acceptance"),
         "acceptance gate intercepts a staged turn again: {answer}"
     );
 }
 
 #[tokio::test]
-async fn unknown_jev_endpoints_never_contact_the_upstream() {
+async fn unknown_witness_endpoints_never_contact_the_upstream() {
     let proxy_hits = Arc::new(AtomicUsize::new(0));
     let proxy = count_accepts(Arc::clone(&proxy_hits)).await;
     let settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Enforce);
     let app = serve(settings).await;
     let client = direct_client();
     for path in [
-        "/jev",
-        "/jev/guard",
-        "/jev/progress?legacy=1",
-        "/jev/check",
-        "/jev/finish",
-        "/jev/audit",
-        "/jev/review",
-        "/jev/acceptance",
-        "/jev/accept",
+        "/witness",
+        "/witness/guard",
+        "/witness/progress?legacy=1",
+        "/witness/check",
+        "/witness/finish",
+        "/witness/audit",
+        "/witness/review",
+        "/witness/acceptance",
+        "/witness/accept",
     ] {
         let response = client
             .post(format!("{app}{path}"))
@@ -737,7 +737,7 @@ async fn enforce_staged_final_stop_after_unverified_edits_streams_through() {
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
@@ -745,7 +745,7 @@ async fn enforce_staged_final_stop_after_unverified_edits_streams_through() {
     let plan = post_json(
         &client,
         &app,
-        "/jev/plan-review",
+        "/witness/plan-review",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
@@ -757,7 +757,7 @@ async fn enforce_staged_final_stop_after_unverified_edits_streams_through() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool": "edit", "mutated": true}),
     )
     .await;
@@ -768,7 +768,7 @@ async fn enforce_staged_final_stop_after_unverified_edits_streams_through() {
         "{answer}"
     );
     assert!(!answer.contains("cargo test"), "{answer}");
-    assert!(!answer.contains("[jev: enforce"), "{answer}");
+    assert!(!answer.contains("[witness: enforce"), "{answer}");
     // Only the two approval decisions reached the judge; the final turn did
     // not call it and no synthetic replacement was produced.
     assert_eq!(
@@ -869,7 +869,7 @@ async fn pin_warning_header_is_one_shot_per_model() {
         assert_eq!(
             response
                 .headers()
-                .get("x-jev-model-pin")
+                .get("x-witness-model-pin")
                 .and_then(|v| v.to_str().ok()),
             expected
         );
@@ -889,7 +889,7 @@ async fn pin_warning_header_is_one_shot_per_model() {
     assert_eq!(
         response
             .headers()
-            .get("x-jev-model-pin")
+            .get("x-witness-model-pin")
             .and_then(|v| v.to_str().ok()),
         Some("warn")
     );
@@ -1206,7 +1206,7 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let denied = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({
             "tool": "edit", "command": ""
         }),
@@ -1218,14 +1218,14 @@ async fn staged_plan_gates_writes_until_both_approvals() {
         denied["reason"]
             .as_str()
             .unwrap_or("")
-            .contains("jev_triage"),
+            .contains("witness_triage"),
         "{denied}"
     );
 
     let rejected = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({
             "requirements": "functional: add a helper"
         }),
@@ -1236,20 +1236,20 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let still = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "write"}),
     )
     .await;
     assert_eq!(still["action"], "deny");
     assert_eq!(still["stage"], "requirements");
     let still_reason = still["reason"].as_str().unwrap_or("");
-    assert!(still_reason.contains("jev_requirements"), "{still}");
-    assert!(!still_reason.contains("jev_triage"), "{still}");
+    assert!(still_reason.contains("witness_requirements"), "{still}");
+    assert!(!still_reason.contains("witness_triage"), "{still}");
 
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({
             "requirements": "functional: add a helper. constraint: no stubs"
         }),
@@ -1260,20 +1260,20 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let plan_locked = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
     assert_eq!(plan_locked["action"], "deny");
     assert_eq!(plan_locked["stage"], "plan");
     let plan_reason = plan_locked["reason"].as_str().unwrap_or("");
-    assert!(plan_reason.contains("jev_plan_review"), "{plan_locked}");
-    assert!(!plan_reason.contains("jev_triage"), "{plan_locked}");
+    assert!(plan_reason.contains("witness_plan_review"), "{plan_locked}");
+    assert!(!plan_reason.contains("witness_triage"), "{plan_locked}");
 
     let plan_no = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({
             "plan": "edit the file"
         }),
@@ -1285,7 +1285,7 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let plan_yes = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({
             "plan": "1. edit src/lib.rs for the edge case. 2. cargo test"
         }),
@@ -1296,7 +1296,7 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let allowed = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -1304,7 +1304,7 @@ async fn staged_plan_gates_writes_until_both_approvals() {
     let read = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "read"}),
     )
     .await;
@@ -1339,7 +1339,7 @@ async fn approvals_send_separate_bounded_state_fields() {
     let rejected = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": requirements.clone()}),
     )
     .await;
@@ -1349,7 +1349,7 @@ async fn approvals_send_separate_bounded_state_fields() {
     let approved = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({"plan": plan.clone()}),
     )
     .await;
@@ -1444,7 +1444,7 @@ async fn runtime_notice_is_not_pinned_as_the_requirements_goal() {
         let approved = post_json(
             &client,
             &app,
-            "/jev/requirements",
+            "/witness/requirements",
             &serde_json::json!({"requirements": "functional: fix it"}),
         )
         .await;
@@ -1487,7 +1487,7 @@ async fn session_title_generation_request_is_not_pinned() {
     let approved = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: change the page title"}),
     )
     .await;
@@ -1558,7 +1558,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
     let rejected = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1574,7 +1574,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
         "{rejected}"
     );
     assert!(
-        feedback.contains("Next: resubmit jev_requirements."),
+        feedback.contains("Next: resubmit witness_requirements."),
         "{rejected}"
     );
     assert!(!feedback.contains("some_model_tool"), "{rejected}");
@@ -1585,7 +1585,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
     let approved = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper. constraint: no stubs"}),
     )
     .await;
@@ -1595,7 +1595,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
     let plan_rejected = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({"plan": "edit src/lib.rs"}),
     )
     .await;
@@ -1610,7 +1610,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
         "{plan_rejected}"
     );
     assert!(
-        plan_feedback.contains("Next: resubmit jev_plan_review."),
+        plan_feedback.contains("Next: resubmit witness_plan_review."),
         "{plan_rejected}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -1620,7 +1620,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
     let explained = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1650,7 +1650,7 @@ async fn rejection_feedback_falls_back_when_the_model_hangs() {
     let rejected = post_json(
         &direct_client(),
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1661,7 +1661,7 @@ async fn rejection_feedback_falls_back_when_the_model_hangs() {
         "{rejected}"
     );
     assert!(feedback.contains("functional items"), "{rejected}");
-    assert!(feedback.contains("jev_requirements"), "{rejected}");
+    assert!(feedback.contains("witness_requirements"), "{rejected}");
 }
 
 #[tokio::test]
@@ -1697,7 +1697,7 @@ async fn review_posts_forward_the_worker_session_header() {
     let rejected = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1748,7 +1748,7 @@ async fn rejection_feedback_falls_back_to_the_router_route() {
     let rejected = post_json(
         &direct_client(),
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1785,7 +1785,7 @@ async fn bare_no_readiness_check_can_confirm_readiness() {
     let approved = post_json(
         &direct_client(),
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({
             "requirements": "functional: add a helper. verification: cargo test"
         }),
@@ -1823,7 +1823,7 @@ async fn invalid_approval_choice_is_unavailable() {
     let rejected = post_json(
         &direct_client(),
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1863,7 +1863,7 @@ async fn bare_no_uncertain_and_low_confidence_never_approve() {
     let uncertain = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1879,7 +1879,7 @@ async fn bare_no_uncertain_and_low_confidence_never_approve() {
     let low = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add a helper"}),
     )
     .await;
@@ -1906,7 +1906,7 @@ async fn control_requires_the_configured_session_token() {
     let body = serde_json::json!({"command": "off"});
 
     let missing = client
-        .post(format!("{app}/jev/control"))
+        .post(format!("{app}/witness/control"))
         .json(&body)
         .send()
         .await
@@ -1914,8 +1914,8 @@ async fn control_requires_the_configured_session_token() {
     assert_eq!(missing.status(), StatusCode::FORBIDDEN);
 
     let wrong = client
-        .post(format!("{app}/jev/control"))
-        .header("x-jev-control-token", "not-the-token")
+        .post(format!("{app}/witness/control"))
+        .header("x-witness-control-token", "not-the-token")
         .json(&body)
         .send()
         .await
@@ -1923,8 +1923,8 @@ async fn control_requires_the_configured_session_token() {
     assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
 
     let allowed = client
-        .post(format!("{app}/jev/control"))
-        .header("x-jev-control-token", "test-control-token")
+        .post(format!("{app}/witness/control"))
+        .header("x-witness-control-token", "test-control-token")
         .json(&body)
         .send()
         .await
@@ -1934,7 +1934,7 @@ async fn control_requires_the_configured_session_token() {
     assert_eq!(control["bypass"], true, "{control}");
 
     let bearer = client
-        .post(format!("{app}/jev/control"))
+        .post(format!("{app}/witness/control"))
         .header("authorization", "Bearer test-control-token")
         .json(&serde_json::json!({"command": "on"}))
         .send()
@@ -1962,14 +1962,14 @@ async fn deny_log_validates_and_dedups() {
         "fingerprint": "1f".repeat(32),
         "argument_bytes": 42,
     });
-    let url = format!("{app}/jev/deny-log");
+    let url = format!("{app}/witness/deny-log");
 
-    // The route is control-token protected like /jev/control.
+    // The route is control-token protected like /witness/control.
     let missing = client.post(&url).json(&body).send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::FORBIDDEN);
     let wrong = client
         .post(&url)
-        .header("x-jev-control-token", "not-the-token")
+        .header("x-witness-control-token", "not-the-token")
         .json(&body)
         .send()
         .await
@@ -1984,7 +1984,7 @@ async fn deny_log_validates_and_dedups() {
         async move {
             client
                 .post(&url)
-                .header("x-jev-control-token", "test-control-token")
+                .header("x-witness-control-token", "test-control-token")
                 .json(&body)
                 .send()
                 .await
@@ -2011,7 +2011,7 @@ async fn deny_log_validates_and_dedups() {
     unknown_rule["rule"] = serde_json::json!("not-a-rule");
     let response = client
         .post(&url)
-        .header("x-jev-control-token", "test-control-token")
+        .header("x-witness-control-token", "test-control-token")
         .json(&unknown_rule)
         .send()
         .await
@@ -2022,7 +2022,7 @@ async fn deny_log_validates_and_dedups() {
     short_print["fingerprint"] = serde_json::json!("abc");
     let response = client
         .post(&url)
-        .header("x-jev-control-token", "test-control-token")
+        .header("x-witness-control-token", "test-control-token")
         .json(&short_print)
         .send()
         .await
@@ -2033,7 +2033,7 @@ async fn deny_log_validates_and_dedups() {
     huge["argument_bytes"] = serde_json::json!(48 * 1024 * 1024 + 1);
     let response = client
         .post(&url)
-        .header("x-jev-control-token", "test-control-token")
+        .header("x-witness-control-token", "test-control-token")
         .json(&huge)
         .send()
         .await
@@ -2046,7 +2046,7 @@ async fn deny_log_validates_and_dedups() {
     with_argument["argument"] = serde_json::json!("secret-argument-value");
     let response = client
         .post(&url)
-        .header("x-jev-control-token", "test-control-token")
+        .header("x-witness-control-token", "test-control-token")
         .json(&with_argument)
         .send()
         .await
@@ -2084,7 +2084,7 @@ async fn approval_assist_off_refuses_the_endpoint() {
         "scope_roots": ["/home/worker/proj"],
     });
     let response = client
-        .post(format!("{app}/jev/approval-assess"))
+        .post(format!("{app}/witness/approval-assess"))
         .json(&body)
         .send()
         .await
@@ -2120,7 +2120,7 @@ async fn approval_assist_scope_match_never_calls_the_judge() {
         "scope_roots": ["/home/worker/proj"],
     });
     let response = client
-        .post(format!("{app}/jev/approval-assess"))
+        .post(format!("{app}/witness/approval-assess"))
         .json(&body)
         .send()
         .await
@@ -2138,7 +2138,7 @@ async fn approval_assist_scope_match_never_calls_the_judge() {
         "scope_roots": ["/home/worker/proj"],
     });
     let response = client
-        .post(format!("{app}/jev/approval-assess"))
+        .post(format!("{app}/witness/approval-assess"))
         .json(&del)
         .send()
         .await
@@ -2153,7 +2153,7 @@ async fn approval_assist_scope_match_never_calls_the_judge() {
     assert_eq!(assessed.len(), 2, "{lines:?}");
     assert_eq!(assessed[0]["policy"], "scope-match", "{lines:?}");
     assert_eq!(assessed[0]["authorization_source"], "approval-assist");
-    assert_eq!(assessed[1]["policy"], "jev-assess", "{lines:?}");
+    assert_eq!(assessed[1]["policy"], "witness-assess", "{lines:?}");
     assert_eq!(assessed[1]["authorization_source"], "jev");
     assert_eq!(assessed[1]["fallback"], "next-on-unavailable");
 }
@@ -2187,7 +2187,7 @@ async fn approval_assist_escalates_to_a_typed_boolean_question() {
         "scope_roots": ["/home/worker/proj"],
     });
     let response = client
-        .post(format!("{app}/jev/approval-assess"))
+        .post(format!("{app}/witness/approval-assess"))
         .json(&body)
         .send()
         .await
@@ -2213,7 +2213,7 @@ async fn approval_assist_escalates_to_a_typed_boolean_question() {
 
     // The judge declines the second request: the bridge falls back.
     let response = client
-        .post(format!("{app}/jev/approval-assess"))
+        .post(format!("{app}/witness/approval-assess"))
         .json(&body)
         .send()
         .await
@@ -2254,7 +2254,7 @@ async fn concurrent_approval_assess_at_grant_cap_boundary() {
     let client = direct_client();
 
     let response = client
-        .get(format!("{app}/jev/config"))
+        .get(format!("{app}/witness/config"))
         .send()
         .await
         .unwrap();
@@ -2305,7 +2305,7 @@ async fn concurrent_approval_assess_at_grant_cap_boundary() {
                 scoped(
                     &client,
                     &app,
-                    "/jev/approval-assess",
+                    "/witness/approval-assess",
                     &body,
                     Some("approval-concurrent"),
                     Some("worker"),
@@ -2338,7 +2338,7 @@ async fn concurrent_approval_assess_at_grant_cap_boundary() {
     assert_eq!(
         assessed
             .iter()
-            .filter(|line| line["policy"] == "jev-assess")
+            .filter(|line| line["policy"] == "witness-assess")
             .count(),
         2,
         "{lines:?}"
@@ -2348,17 +2348,17 @@ async fn concurrent_approval_assess_at_grant_cap_boundary() {
 }
 
 #[tokio::test]
-async fn safety_block_holds_after_jev_off() {
+async fn safety_block_holds_after_witness_off() {
     let proxy = spawn_forward_proxy().await;
     let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
     settings.workflow_mode = WorkflowMode::Staged;
-    settings.verdicts_path = verdict_path("jev-off");
+    settings.verdicts_path = verdict_path("witness-off");
     let app = serve(settings).await;
     let client = direct_client();
     let off = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "off"}),
     )
     .await;
@@ -2366,7 +2366,7 @@ async fn safety_block_holds_after_jev_off() {
     let edit = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2374,7 +2374,7 @@ async fn safety_block_holds_after_jev_off() {
     let push = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({
             "tool": "bash",
             "command": "git push --force origin main"
@@ -2407,7 +2407,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
@@ -2415,7 +2415,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     let plan = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
@@ -2424,7 +2424,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
         let completion = post_json(
             &client,
             &app,
-            "/jev/post-execute",
+            "/witness/post-execute",
             &serde_json::json!({"tool": "", "command": "", "raw": "stop"}),
         )
         .await;
@@ -2435,7 +2435,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
         let step = post_json(
             &client,
             &app,
-            "/jev/post-execute",
+            "/witness/post-execute",
             &serde_json::json!({
                 "tool": "read", "raw": "stop"
             }),
@@ -2446,7 +2446,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     let third = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "read", "raw": "stop"
         }),
@@ -2458,7 +2458,7 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     let completion = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"raw": "stop"}),
     )
     .await;
@@ -2517,7 +2517,7 @@ async fn triage_unlocks_trivial_edits_and_locks_staged_ones() {
     let triage = post_json(
         &client,
         &trivial_app,
-        "/jev/triage",
+        "/witness/triage",
         &serde_json::json!({
             "task_summary": "fix the README typo",
             "proposed_path": "trivial",
@@ -2538,7 +2538,7 @@ async fn triage_unlocks_trivial_edits_and_locks_staged_ones() {
     let edit = post_json(
         &client,
         &trivial_app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2550,7 +2550,7 @@ async fn triage_unlocks_trivial_edits_and_locks_staged_ones() {
     let staged = post_json(
         &client,
         &staged_app,
-        "/jev/triage",
+        "/witness/triage",
         &serde_json::json!({"task_summary": "migrate the config layer"}),
     )
     .await;
@@ -2559,19 +2559,19 @@ async fn triage_unlocks_trivial_edits_and_locks_staged_ones() {
     let locked = post_json(
         &client,
         &staged_app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
     assert_eq!(locked["action"], "deny", "{locked}");
     let locked_reason = locked["reason"].as_str().unwrap_or("");
-    assert!(locked_reason.contains("jev_requirements"), "{locked}");
-    assert!(!locked_reason.contains("jev_triage"), "{locked}");
+    assert!(locked_reason.contains("witness_requirements"), "{locked}");
+    assert!(!locked_reason.contains("witness_triage"), "{locked}");
 
     let read_only = post_json(
         &client,
         &read_only_app,
-        "/jev/triage",
+        "/witness/triage",
         &serde_json::json!({"task_summary": "audit the parser"}),
     )
     .await;
@@ -2580,7 +2580,7 @@ async fn triage_unlocks_trivial_edits_and_locks_staged_ones() {
     let idle_edit = post_json(
         &client,
         &read_only_app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2601,7 +2601,7 @@ async fn triage_unavailable_fails_safe_to_staged() {
     let triage = post_json(
         &client,
         &app,
-        "/jev/triage",
+        "/witness/triage",
         &serde_json::json!({"task_summary": "refactor the judge gate"}),
     )
     .await;
@@ -2617,7 +2617,7 @@ async fn triage_unavailable_fails_safe_to_staged() {
     let edit = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2644,14 +2644,14 @@ async fn course_check_steers_and_tracks_the_stop_counter() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
     let plan = post_json(
         &client,
         &app,
-        "/jev/plan-review",
+        "/witness/plan-review",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
@@ -2663,7 +2663,7 @@ async fn course_check_steers_and_tracks_the_stop_counter() {
     let misaligned = post_json(
         &client,
         &app,
-        "/jev/course-check",
+        "/witness/course-check",
         &serde_json::json!({
             "current_step": "reading unrelated files again",
             "recent_files": ["src/other.rs"]
@@ -2682,7 +2682,7 @@ async fn course_check_steers_and_tracks_the_stop_counter() {
     let aligned = post_json(
         &client,
         &app,
-        "/jev/course-check",
+        "/witness/course-check",
         &serde_json::json!({"current_step": "editing src/lib.rs per the plan"}),
     )
     .await;
@@ -2694,7 +2694,7 @@ async fn course_check_steers_and_tracks_the_stop_counter() {
     let stop = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool": "read", "raw": "stop"}),
     )
     .await;
@@ -2719,21 +2719,21 @@ async fn reaim_regoals_and_relocks_writes() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
     let _ = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
     let edit = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2742,7 +2742,7 @@ async fn reaim_regoals_and_relocks_writes() {
     let reaim = post_json(
         &client,
         &app,
-        "/jev/reaim",
+        "/witness/reaim",
         &serde_json::json!({
             "new_goal": "pivot to the exporter migration",
             "reason": "the user changed the scope"
@@ -2758,7 +2758,7 @@ async fn reaim_regoals_and_relocks_writes() {
     let locked = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({"tool": "edit"}),
     )
     .await;
@@ -2769,7 +2769,7 @@ async fn reaim_regoals_and_relocks_writes() {
     let status = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -2799,7 +2799,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     let choice = post_json(
         &client,
         &app,
-        "/jev/consult",
+        "/witness/consult",
         &serde_json::json!({
             "question": "rebase now or stash first?",
             "kind": "choice",
@@ -2814,7 +2814,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     let score = post_json(
         &client,
         &app,
-        "/jev/consult",
+        "/witness/consult",
         &serde_json::json!({"question": "is the draft ready?", "kind": "score"}),
     )
     .await;
@@ -2823,7 +2823,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     let boolean = post_json(
         &client,
         &app,
-        "/jev/consult",
+        "/witness/consult",
         &serde_json::json!({"question": "should the lockfile be committed?", "kind": "boolean"}),
     )
     .await;
@@ -2839,7 +2839,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     let unavailable = post_json(
         &client,
         &slow_app,
-        "/jev/consult",
+        "/witness/consult",
         &serde_json::json!({"question": "anything", "kind": "boolean"}),
     )
     .await;
@@ -2858,7 +2858,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     disabled.verdicts_path = verdict_path("consult-off");
     let off_app = serve(disabled).await;
     let forbidden = client
-        .post(format!("{off_app}/jev/consult"))
+        .post(format!("{off_app}/witness/consult"))
         .json(&serde_json::json!({"question": "x", "kind": "boolean"}))
         .send()
         .await
@@ -2866,7 +2866,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
     let no_options = client
-        .post(format!("{app}/jev/consult"))
+        .post(format!("{app}/witness/consult"))
         .json(&serde_json::json!({"question": "which?", "kind": "choice"}))
         .send()
         .await
@@ -2874,7 +2874,7 @@ async fn consult_answers_each_kind_and_fails_open() {
     assert_eq!(no_options.status(), StatusCode::BAD_REQUEST);
 
     let huge = client
-        .post(format!("{app}/jev/consult"))
+        .post(format!("{app}/witness/consult"))
         .json(&serde_json::json!({
             "question": "x".repeat(5000),
             "kind": "boolean"
@@ -2893,7 +2893,7 @@ async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
     off.verdicts_path = verdict_path("doc-off");
     let off_app = serve(off).await;
     let client = direct_client();
-    for path in ["/jev/text-review", "/jev/anti-slop"] {
+    for path in ["/witness/text-review", "/witness/anti-slop"] {
         let response = client
             .post(format!("{off_app}{path}"))
             .json(&serde_json::json!({"excerpt": "text"}))
@@ -2919,7 +2919,7 @@ async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
     let text = post_json(
         &client,
         &app,
-        "/jev/text-review",
+        "/witness/text-review",
         &serde_json::json!({
             "excerpt": excerpt,
             "audience": "thesis committee",
@@ -2940,7 +2940,7 @@ async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
     let slop = post_json(
         &client,
         &app,
-        "/jev/anti-slop",
+        "/witness/anti-slop",
         &serde_json::json!({"excerpt": excerpt}),
     )
     .await;
@@ -2948,7 +2948,7 @@ async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
 
     // Bounded input.
     let huge = client
-        .post(format!("{app}/jev/text-review"))
+        .post(format!("{app}/witness/text-review"))
         .json(&serde_json::json!({"excerpt": "x".repeat(8193)}))
         .send()
         .await
@@ -2965,7 +2965,7 @@ async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
     let skipped = post_json(
         &client,
         &hang_app,
-        "/jev/anti-slop",
+        "/witness/anti-slop",
         &serde_json::json!({"excerpt": excerpt}),
     )
     .await;
@@ -3014,7 +3014,7 @@ async fn malformed_document_rejection_cannot_become_pass() {
     let body = post_json(
         &direct_client(),
         &app,
-        "/jev/text-review",
+        "/witness/text-review",
         &serde_json::json!({"excerpt": "See the reference."}),
     )
     .await;
@@ -3046,7 +3046,7 @@ async fn unusable_document_completion_tries_configured_fallback() {
     let body = post_json(
         &direct_client(),
         &app,
-        "/jev/anti-slop",
+        "/witness/anti-slop",
         &serde_json::json!({"excerpt": "See the reference."}),
     )
     .await;
@@ -3057,12 +3057,12 @@ async fn unusable_document_completion_tries_configured_fallback() {
 }
 
 #[tokio::test]
-async fn jev_config_reports_the_tool_flags() {
+async fn witness_config_reports_the_tool_flags() {
     let proxy = spawn_forward_proxy().await;
     let settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
     let app = serve(settings).await;
     let response = direct_client()
-        .get(format!("{app}/jev/config"))
+        .get(format!("{app}/witness/config"))
         .send()
         .await
         .unwrap();
@@ -3111,7 +3111,7 @@ async fn host_settings_reach_the_bridge_and_pre_execute() {
     let app = serve(settings).await;
     let client = direct_client();
     let config: serde_json::Value = client
-        .get(format!("{app}/jev/config"))
+        .get(format!("{app}/witness/config"))
         .send()
         .await
         .unwrap()
@@ -3159,7 +3159,7 @@ async fn host_settings_reach_the_bridge_and_pre_execute() {
             "deny",
         ),
     ] {
-        let gate = post_json(&client, &app, "/jev/pre-execute", &request).await;
+        let gate = post_json(&client, &app, "/witness/pre-execute", &request).await;
         assert_eq!(gate["action"], expected, "{request} -> {gate}");
     }
 }
@@ -3184,7 +3184,7 @@ async fn staged_workflow_requires_opt_in_and_policy_remains_active() {
         let settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
         let app = serve(settings).await;
         let response = client
-            .get(format!("{app}/jev/config"))
+            .get(format!("{app}/witness/config"))
             .send()
             .await
             .unwrap();
@@ -3208,7 +3208,7 @@ async fn staged_workflow_requires_opt_in_and_policy_remains_active() {
                 "deny",
             ),
         ] {
-            let gate = post_json(&client, &app, "/jev/pre-execute", &request).await;
+            let gate = post_json(&client, &app, "/witness/pre-execute", &request).await;
             assert_eq!(gate["action"], expected, "{mode}: {request} -> {gate}");
         }
     }
@@ -3233,17 +3233,17 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let dirty = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
     assert_eq!(dirty["dirty"], true, "{dirty}");
 
-    // Passing verifier via /jev/post-execute clears the unified dirty flag.
+    // Passing verifier via /witness/post-execute clears the unified dirty flag.
     let verified = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "bash",
             "command": "cargo test",
@@ -3257,7 +3257,7 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let status = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -3270,7 +3270,7 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let done = post_stream(&client, &app, &edit_msg).await;
     assert_eq!(done, chat_sse_body(), "stream was rewritten: {done}");
 
-    // New edit dirties again, and /jev reset clears it even when append-only
+    // New edit dirties again, and /witness reset clears it even when append-only
     // chat continues.
     edit_msg["messages"]
         .as_array_mut()
@@ -3293,7 +3293,7 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let status = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -3302,7 +3302,7 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let reset = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "reset"}),
     )
     .await;
@@ -3334,14 +3334,14 @@ async fn posted_mutation_outcomes_survive_tool_transcript_replay() {
         .to_string();
     let status = serde_json::json!({"command": "status"});
     let clean = async |dirty: bool| {
-        let value = post_json(&client, &app, "/jev/control", &status).await;
+        let value = post_json(&client, &app, "/witness/control", &status).await;
         assert_eq!(value["dirty"], dirty, "{value}");
     };
 
     post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool":"edit", "call_id":baseline_call_id, "mutation":"unchanged"}),
     )
     .await;
@@ -3363,7 +3363,7 @@ async fn posted_mutation_outcomes_survive_tool_transcript_replay() {
             false,
         ),
     ] {
-        post_json(&client, &app, "/jev/post-execute", &result).await;
+        post_json(&client, &app, "/witness/post-execute", &result).await;
         clean(dirty).await;
     }
 
@@ -3373,11 +3373,11 @@ async fn posted_mutation_outcomes_survive_tool_transcript_replay() {
     clean(false).await;
 
     let partial = serde_json::json!({"tool":"bash", "command":"printf x > output.txt && false", "exit_code":1, "mutation":"unknown"});
-    post_json(&client, &app, "/jev/post-execute", &partial).await;
+    post_json(&client, &app, "/witness/post-execute", &partial).await;
     clean(true).await;
 
     let inspection = serde_json::json!({"tool":"bash", "command":"git status", "exit_code":0, "mutation":"unchanged"});
-    post_json(&client, &app, "/jev/post-execute", &inspection).await;
+    post_json(&client, &app, "/witness/post-execute", &inspection).await;
     clean(true).await;
 }
 
@@ -3420,10 +3420,10 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
         "call_id": "stale-check", "workspace": ""
     });
     let tasks = vec![
-        request("/jev/pre-execute", edit_pre),
-        request("/jev/pre-execute", check_pre),
-        request("/jev/post-execute", edit_post),
-        request("/jev/post-execute", stale_check_post.clone()),
+        request("/witness/pre-execute", edit_pre),
+        request("/witness/pre-execute", check_pre),
+        request("/witness/post-execute", edit_post),
+        request("/witness/post-execute", stale_check_post.clone()),
     ];
     for task in tasks {
         let (status, text) = task.await.unwrap();
@@ -3433,7 +3433,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &status_body,
         Some(session),
         Some(agent),
@@ -3452,7 +3452,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "bash", "command": "cargo test", "mutated": false,
             "exit_code": 0, "stale": true, "workspace": ""
@@ -3465,7 +3465,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (_, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &status_body,
         Some(clean_session),
         Some(agent),
@@ -3482,7 +3482,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &reset,
         Some(session),
         Some(agent),
@@ -3491,7 +3491,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "edit", "mutated": true, "mutation": "changed", "workspace": ""
         }),
@@ -3503,7 +3503,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &stale_check_post,
         Some(session),
         Some(agent),
@@ -3513,7 +3513,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (_, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &status_body,
         Some(session),
         Some(agent),
@@ -3529,7 +3529,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &fresh_check_post,
         Some(session),
         Some(agent),
@@ -3539,7 +3539,7 @@ async fn concurrent_pre_and_post_execute_keep_dirty_for_stale_verifier() {
     let (_, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &status_body,
         Some(session),
         Some(agent),
@@ -3582,7 +3582,7 @@ async fn advisory_without_per_turn_judge_streams_dirty_turn_without_buffering() 
 }
 
 #[tokio::test]
-async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_jev_off() {
+async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_witness_off() {
     let proxy = spawn_forward_proxy().await;
     let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
     settings.workflow_mode = WorkflowMode::Staged;
@@ -3593,7 +3593,7 @@ async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_jev_off() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "off"}),
     )
     .await;
@@ -3607,14 +3607,14 @@ async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_jev_off() {
         serde_json::json!({"tool": "glob", "args": {"glob": "~/.ssh/*"}}),
         serde_json::json!({"tool": "read_image", "paths": ["/etc/ssl/private/ca.png"]}),
     ] {
-        let gate = post_json(&client, &app, "/jev/pre-execute", &body).await;
+        let gate = post_json(&client, &app, "/witness/pre-execute", &body).await;
         assert_eq!(gate["action"], "deny", "missed secret FS block for {body}");
     }
 
     let safe_grep = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &serde_json::json!({
             "tool": "grep",
             "paths": ["src/"],
@@ -3680,7 +3680,7 @@ async fn verdicts_log_is_0600_and_redacts_signals_and_tools() {
 }
 
 #[tokio::test]
-async fn jev_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_prompt() {
+async fn witness_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_prompt() {
     let proxy = spawn_forward_proxy().await;
     let (decisions, bodies) = spawn_decisions_recording(vec![
         approved_choice(false, "missing stuff"),
@@ -3696,15 +3696,18 @@ async fn jev_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_promp
 
     for (path, payload) in [
         (
-            "/jev/requirements",
+            "/witness/requirements",
             serde_json::json!({"requirements": "   "}),
         ),
         (
-            "/jev/requirements",
+            "/witness/requirements",
             serde_json::json!({"requirements": "x".repeat(16385)}),
         ),
-        ("/jev/plan", serde_json::json!({"plan": ""})),
-        ("/jev/plan", serde_json::json!({"plan": "x".repeat(16385)})),
+        ("/witness/plan", serde_json::json!({"plan": ""})),
+        (
+            "/witness/plan",
+            serde_json::json!({"plan": "x".repeat(16385)}),
+        ),
     ] {
         let resp = client
             .post(format!("{app}{path}"))
@@ -3718,7 +3721,7 @@ async fn jev_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_promp
     let req = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "my submitted requirements"}),
     )
     .await;
@@ -3726,7 +3729,7 @@ async fn jev_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_promp
     let _ = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "approved requirements"}),
     )
     .await;
@@ -3774,7 +3777,7 @@ async fn epoch_discards_stale_inflight_triage_on_reaim_and_reset() {
         post_json(
             &client_clone,
             &app_clone,
-            "/jev/triage",
+            "/witness/triage",
             &serde_json::json!({"task_summary": "old goal"}),
         )
         .await
@@ -3784,7 +3787,7 @@ async fn epoch_discards_stale_inflight_triage_on_reaim_and_reset() {
     let reaim = post_json(
         &client,
         &app,
-        "/jev/reaim",
+        "/witness/reaim",
         &serde_json::json!({"new_goal": "pivoted goal"}),
     )
     .await;
@@ -3795,7 +3798,7 @@ async fn epoch_discards_stale_inflight_triage_on_reaim_and_reset() {
     let status = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -3805,14 +3808,14 @@ async fn epoch_discards_stale_inflight_triage_on_reaim_and_reset() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool": "bash", "command": "ls 2>/dev/null", "mutated": true}),
     )
     .await;
     let status2 = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -3835,7 +3838,7 @@ async fn plan_requires_plan_stage_and_approved_requirements() {
     let client = direct_client();
 
     let refused = client
-        .post(format!("{app}/jev/plan"))
+        .post(format!("{app}/witness/plan"))
         .json(&serde_json::json!({"plan": "edit src/lib.rs"}))
         .send()
         .await
@@ -3852,7 +3855,7 @@ async fn plan_requires_plan_stage_and_approved_requirements() {
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
@@ -3862,7 +3865,7 @@ async fn plan_requires_plan_stage_and_approved_requirements() {
     let plan = post_json(
         &client,
         &app,
-        "/jev/plan",
+        "/witness/plan",
         &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
     )
     .await;
@@ -3895,7 +3898,7 @@ async fn concurrent_plan_review_result_is_superseded() {
     let requirements = post_json(
         &client,
         &app,
-        "/jev/requirements",
+        "/witness/requirements",
         &serde_json::json!({"requirements": "functional: add the helper"}),
     )
     .await;
@@ -3907,7 +3910,7 @@ async fn concurrent_plan_review_result_is_superseded() {
         post_json(
             &first_client,
             &first_app,
-            "/jev/plan",
+            "/witness/plan",
             &serde_json::json!({"plan": "plan A"}),
         )
         .await
@@ -3920,7 +3923,7 @@ async fn concurrent_plan_review_result_is_superseded() {
         post_json(
             &second_client,
             &second_app,
-            "/jev/plan",
+            "/witness/plan",
             &serde_json::json!({"plan": "plan B"}),
         )
         .await
@@ -3949,7 +3952,7 @@ async fn concurrent_plan_review_result_is_superseded() {
     let status = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -3988,7 +3991,7 @@ async fn background_verdict_after_reset_is_not_applied() {
     let reset = post_json(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "reset"}),
     )
     .await;
@@ -4032,7 +4035,7 @@ async fn pending_enforce_verdict_is_consumed_once() {
 
     let second = post_stream(&client, &app, &body).await;
     assert!(
-        second.contains("[jev: enforce"),
+        second.contains("[witness: enforce"),
         "the pending verdict did not rewrite the next turn: {second}"
     );
     assert_valid_openai_sse(&second);
@@ -4244,7 +4247,8 @@ async fn post_stream(client: &reqwest::Client, base: &str, body: &serde_json::Va
 }
 
 fn verdict_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jev-proxy-test-{}-{name}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("witness-proxy-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("verdicts.jsonl")
@@ -4469,7 +4473,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &edit,
         Some("sess-a"),
         Some("worker"),
@@ -4479,7 +4483,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, body) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("sess-a"),
         Some("worker"),
@@ -4492,7 +4496,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, body) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("sess-b"),
         Some("worker"),
@@ -4505,7 +4509,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, body) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         None,
         None,
@@ -4521,7 +4525,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "reset"}),
         Some("sess-a"),
         Some("worker"),
@@ -4531,7 +4535,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, body) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("sess-a"),
         Some("worker"),
@@ -4544,7 +4548,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &edit,
         Some("sess-a/child"),
         None,
@@ -4554,7 +4558,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         None,
         Some("worker"),
@@ -4593,7 +4597,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
         let (status, _) = scoped(
             &client,
             &app,
-            "/jev/control",
+            "/witness/control",
             &serde_json::json!({"command": "status"}),
             Some(&id),
             None,
@@ -4604,7 +4608,7 @@ async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
     let (status, _) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("cap-overflow"),
         None,
@@ -4627,7 +4631,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/release",
+        "/witness/release",
         &serde_json::json!({}),
         None,
         None,
@@ -4640,7 +4644,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "off"}),
         Some("idle-1"),
         Some("idle-1"),
@@ -4651,7 +4655,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/release",
+        "/witness/release",
         &serde_json::json!({}),
         Some("idle-1"),
         Some("idle-1"),
@@ -4662,7 +4666,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("idle-1"),
         Some("idle-1"),
@@ -4674,7 +4678,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({"tool": "edit", "mutated": true, "raw": ""}),
         Some("dirty-1"),
         Some("dirty-1"),
@@ -4684,7 +4688,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/release",
+        "/witness/release",
         &serde_json::json!({}),
         Some("dirty-1"),
         Some("dirty-1"),
@@ -4696,7 +4700,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("dirty-1"),
         Some("dirty-1"),
@@ -4709,7 +4713,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/triage",
+        "/witness/triage",
         &serde_json::json!({"task_summary": "change the file", "proposed_path": "staged"}),
         Some("plan-1"),
         Some("plan-1"),
@@ -4719,7 +4723,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/release",
+        "/witness/release",
         &serde_json::json!({}),
         Some("plan-1"),
         Some("plan-1"),
@@ -4731,7 +4735,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("plan-1"),
         Some("plan-1"),
@@ -4744,7 +4748,7 @@ async fn release_drops_only_idle_clean_scopes() {
     let (status, text) = scoped(
         &client,
         &app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
         Some("dirty-1"),
         Some("dirty-1"),
@@ -4764,10 +4768,10 @@ async fn scoped(
 ) -> (StatusCode, String) {
     let mut request = client.post(format!("{base}{path}")).json(body);
     if let Some(session) = session {
-        request = request.header("x-jev-session", session);
+        request = request.header("x-witness-session", session);
     }
     if let Some(agent) = agent {
-        request = request.header("x-jev-agent", agent);
+        request = request.header("x-witness-agent", agent);
     }
     let response = request.send().await.unwrap();
     let status = response.status();
@@ -4847,7 +4851,7 @@ async fn origin_handler(
     {
         let mut seen = seen.lock().await;
         seen.hits += 1;
-        if header_is(&headers, "x-via", "jev-test") {
+        if header_is(&headers, "x-via", "witness-test") {
             seen.via += 1;
         }
         seen.path = path;
@@ -4970,7 +4974,7 @@ async fn forward_one(mut client: tokio::net::TcpStream) -> std::io::Result<()> {
     }
     body.truncate(content_length);
     let mut origin = tokio::net::TcpStream::connect((host, port)).await?;
-    let rewritten = format!("{method} {path} {version}\r\n{extra}X-Via: jev-test\r\n\r\n");
+    let rewritten = format!("{method} {path} {version}\r\n{extra}X-Via: witness-test\r\n\r\n");
     origin.write_all(rewritten.as_bytes()).await?;
     origin.write_all(&body).await?;
     let _ = tokio::io::copy(&mut origin, &mut client).await?;
@@ -4988,10 +4992,10 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     let task = serde_json::json!({"kind":"triage","goal":"private observation","diagnostic_id":"diag-test-1"});
     let scoped = |base: &str, path: &str| {
         client
-            .post(format!("{base}/jev/{path}"))
-            .header("x-jev-session", "session")
-            .header("x-jev-agent", "main")
-            .header("x-jev-control-token", "fixture")
+            .post(format!("{base}/witness/{path}"))
+            .header("x-witness-session", "session")
+            .header("x-witness-agent", "main")
+            .header("x-witness-control-token", "fixture")
     };
     let legacy = serve(settings.clone()).await;
     assert_eq!(
@@ -5007,9 +5011,9 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     settings.automatic_diagnostics = true;
     let app = serve(settings).await;
     let config: serde_json::Value = client
-        .get(format!("{app}/jev/config"))
+        .get(format!("{app}/witness/config"))
         .header(
-            "x-jev-bridge-meta",
+            "x-witness-bridge-meta",
             r#"{"bridge_version":"0.2.1","bridge_revision":"817f040","model":"deepseek-v4.1-flash","reasoning_effort":"high","compaction":{"thresholdRatio":0.25},"pruner":{"thresholdChars":1000000000,"headChars":4096,"tailChars":1024},"profile":"headless"}"#,
         )
         .send()
@@ -5022,7 +5026,7 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     assert_eq!(config["per_turn_judge"], false);
     assert_eq!(config["experimental_review"], false);
     assert_eq!(config["workflow_mode"], "advisory");
-    let url = format!("{app}/jev/diagnose");
+    let url = format!("{app}/witness/diagnose");
     assert_eq!(
         client.post(&url).json(&task).send().await.unwrap().status(),
         StatusCode::FORBIDDEN
@@ -5030,7 +5034,7 @@ async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
     assert_eq!(
         client
             .post(&url)
-            .header("x-jev-control-token", "fixture")
+            .header("x-witness-control-token", "fixture")
             .json(&task)
             .send()
             .await
@@ -5151,10 +5155,10 @@ async fn experimental_triage_keeps_extraction_when_classification_fails() {
     settings.verdicts_path = verdict_path("experimental-triage");
     let app = serve(settings).await;
     let result: serde_json::Value = direct_client()
-        .post(format!("{app}/jev/diagnose"))
-        .header("x-jev-session", "session")
-        .header("x-jev-agent", "main")
-        .header("x-jev-control-token", "fixture")
+        .post(format!("{app}/witness/diagnose"))
+        .header("x-witness-session", "session")
+        .header("x-witness-agent", "main")
+        .header("x-witness-control-token", "fixture")
         .json(&serde_json::json!({
             "kind":"triage","goal":"Add the feature and run tests",
             "diagnostic_id":"exp-triage-1","experimental_review":true,
@@ -5204,10 +5208,10 @@ async fn experimental_triage_keeps_extraction_when_classification_times_out() {
     let app = serve(settings).await;
     let started = std::time::Instant::now();
     let result: serde_json::Value = direct_client()
-        .post(format!("{app}/jev/diagnose"))
-        .header("x-jev-session", "session")
-        .header("x-jev-agent", "main")
-        .header("x-jev-control-token", "fixture")
+        .post(format!("{app}/witness/diagnose"))
+        .header("x-witness-session", "session")
+        .header("x-witness-agent", "main")
+        .header("x-witness-control-token", "fixture")
         .json(&serde_json::json!({
             "kind":"triage","goal":"Add the feature",
             "diagnostic_id":"exp-timeout-1","experimental_review":true,
@@ -5266,10 +5270,10 @@ async fn diagnostic_route_accepts_the_bounded_maximum_body() {
             .collect::<Vec<_>>(),
     });
     let response = direct_client()
-        .post(format!("{app}/jev/diagnose"))
-        .header("x-jev-session", "session")
-        .header("x-jev-agent", "main")
-        .header("x-jev-control-token", "fixture")
+        .post(format!("{app}/witness/diagnose"))
+        .header("x-witness-session", "session")
+        .header("x-witness-agent", "main")
+        .header("x-witness-control-token", "fixture")
         .json(&task)
         .send()
         .await
@@ -5312,7 +5316,7 @@ async fn run_check_is_dirty(client: &reqwest::Client, app: &str) -> bool {
     let status = post_json(
         client,
         app,
-        "/jev/control",
+        "/witness/control",
         &serde_json::json!({"command": "status"}),
     )
     .await;
@@ -5325,7 +5329,7 @@ async fn run_check_seed_dirty(client: &reqwest::Client, app: &str) {
     let _ = post_json(
         client,
         app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &serde_json::json!({
             "tool": "edit",
             "mutated": true,
@@ -5351,14 +5355,14 @@ async fn run_check_pre_execute_enforces_structured_argument_safety() {
             "secret manifest",
             run_check_pre_body(
                 "cargo",
-                &["test", "--manifest-path", "/home/tea/.ssh/id_rsa"],
+                &["test", "--manifest-path", "/home/user/.ssh/id_rsa"],
                 "/work/repo",
             ),
             ".ssh",
         ),
         (
             "secret workdir",
-            run_check_pre_body("cargo", &["test"], "/home/tea/.ssh"),
+            run_check_pre_body("cargo", &["test"], "/home/user/.ssh"),
             ".ssh",
         ),
         (
@@ -5387,7 +5391,7 @@ async fn run_check_pre_execute_enforces_structured_argument_safety() {
         ),
     ];
     for (label, body, expected_reason) in cases {
-        let denied = post_json(&client, &app, "/jev/pre-execute", &body).await;
+        let denied = post_json(&client, &app, "/witness/pre-execute", &body).await;
         assert_eq!(denied["action"], "deny", "{label}: {denied}");
         let reason = denied["reason"].as_str().unwrap_or("");
         assert!(reason.contains(expected_reason), "{label}: {denied}");
@@ -5428,7 +5432,7 @@ async fn run_check_pre_execute_enforces_structured_argument_safety() {
         }),
     ];
     for body in malformed {
-        let denied = post_json(&client, &app, "/jev/pre-execute", &body).await;
+        let denied = post_json(&client, &app, "/witness/pre-execute", &body).await;
         assert_eq!(denied["action"], "deny", "{body} -> {denied}");
         let reason = denied["reason"].as_str().unwrap_or("");
         assert!(
@@ -5449,7 +5453,7 @@ async fn run_check_pre_execute_respects_the_staged_lock() {
     let allowed = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &run_check_pre_body("cargo", &["test"], "/work/repo"),
     )
     .await;
@@ -5457,7 +5461,7 @@ async fn run_check_pre_execute_respects_the_staged_lock() {
     let external = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &run_check_pre_body("cargo", &["test"], "/tmp/other"),
     )
     .await;
@@ -5472,7 +5476,7 @@ async fn run_check_pre_execute_respects_the_staged_lock() {
     let clippy = post_json(
         &client,
         &app,
-        "/jev/pre-execute",
+        "/witness/pre-execute",
         &run_check_pre_body("cargo", &["clippy"], "/work/repo"),
     )
     .await;
@@ -5493,7 +5497,7 @@ async fn run_check_pre_execute_respects_the_staged_lock() {
         ),
     ];
     for (label, body) in blocked {
-        let denied = post_json(&client, &app, "/jev/pre-execute", &body).await;
+        let denied = post_json(&client, &app, "/witness/pre-execute", &body).await;
         assert_eq!(denied["action"], "deny", "{label}: {denied}");
         let reason = denied["reason"].as_str().unwrap_or("");
         assert!(reason.contains("Writes are locked"), "{label}: {denied}");
@@ -5512,7 +5516,7 @@ async fn run_check_post_execute_clears_dirty_only_for_eligible_full_checks() {
     let cleared = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &run_check_post_body("clear-1"),
     )
     .await;
@@ -5600,7 +5604,7 @@ async fn run_check_post_execute_clears_dirty_only_for_eligible_full_checks() {
         for (key, value) in overrides.as_object().expect("override object") {
             body[key] = value.clone();
         }
-        let _ = post_json(&client, &app, "/jev/post-execute", &body).await;
+        let _ = post_json(&client, &app, "/witness/post-execute", &body).await;
         assert!(
             run_check_is_dirty(&client, &app).await,
             "{label} must not clear dirty"
@@ -5618,14 +5622,14 @@ async fn run_check_duplicate_ids_are_strict_no_ops() {
     let body = run_check_post_body("dup-1");
 
     run_check_seed_dirty(&client, &app).await;
-    let _ = post_json(&client, &app, "/jev/post-execute", &body).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &body).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "first passing check should clear dirty"
     );
 
     run_check_seed_dirty(&client, &app).await;
-    let replay = post_json(&client, &app, "/jev/post-execute", &body).await;
+    let replay = post_json(&client, &app, "/witness/post-execute", &body).await;
     assert_eq!(replay["steer"], serde_json::Value::Null, "{replay}");
     assert!(
         run_check_is_dirty(&client, &app).await,
@@ -5646,12 +5650,12 @@ async fn run_check_out_of_order_pass_cannot_clear_a_newer_failure() {
     failed["check_status"] = serde_json::json!("failed");
     failed["exit_code"] = serde_json::json!(1);
     failed["check_seq"] = serde_json::json!(10);
-    let _ = post_json(&client, &app, "/jev/post-execute", &failed).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &failed).await;
     assert!(run_check_is_dirty(&client, &app).await);
 
     let mut older = run_check_post_body("order-old-5");
     older["check_seq"] = serde_json::json!(5);
-    let _ = post_json(&client, &app, "/jev/post-execute", &older).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &older).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "an older passing check must not clear a newer failure"
@@ -5659,7 +5663,7 @@ async fn run_check_out_of_order_pass_cannot_clear_a_newer_failure() {
 
     let mut newer = run_check_post_body("order-new-11");
     newer["check_seq"] = serde_json::json!(11);
-    let _ = post_json(&client, &app, "/jev/post-execute", &newer).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &newer).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "a passing check newer than the failure should clear dirty"
@@ -5677,7 +5681,7 @@ async fn run_check_zero_tests_is_required_for_test_runner_only() {
     run_check_seed_dirty(&client, &app).await;
     let mut missing = run_check_post_body("zero-missing");
     missing["zero_tests"] = serde_json::Value::Null;
-    let _ = post_json(&client, &app, "/jev/post-execute", &missing).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &missing).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "cargo test without zero_tests=false must not clear dirty"
@@ -5687,7 +5691,7 @@ async fn run_check_zero_tests_is_required_for_test_runner_only() {
     compile["program"] = serde_json::json!("cargo");
     compile["args"] = serde_json::json!(["check"]);
     compile["zero_tests"] = serde_json::Value::Null;
-    let _ = post_json(&client, &app, "/jev/post-execute", &compile).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &compile).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "a verifier without a test runner does not require zero_tests"
@@ -5734,7 +5738,7 @@ async fn run_check_post_spawned_state_controls_prelaunch_mutation() {
         "cancelled",
         serde_json::json!({"process_spawned": false}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_prelaunch).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &cancelled_prelaunch).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "cancelled before spawn must not dirty"
@@ -5745,40 +5749,52 @@ async fn run_check_post_spawned_state_controls_prelaunch_mutation() {
         "cancelled",
         serde_json::json!({"process_spawned": false, "cleanup_incomplete": true}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_cleanup).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &cancelled_cleanup).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "incomplete cleanup must treat a mutating command as mutating"
     );
 
-    let _ = post_json(&client, &app, "/jev/post-execute", &clear("spawn-clear-1")).await;
+    let _ = post_json(
+        &client,
+        &app,
+        "/witness/post-execute",
+        &clear("spawn-clear-1"),
+    )
+    .await;
     assert!(!run_check_is_dirty(&client, &app).await);
     let cancelled_unknown = body(
         "spawn-cancelled-unknown",
         "cancelled",
         serde_json::json!({}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_unknown).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &cancelled_unknown).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "cancelled without process_spawned=false must fail closed and dirty"
     );
 
-    let _ = post_json(&client, &app, "/jev/post-execute", &clear("spawn-clear-2")).await;
+    let _ = post_json(
+        &client,
+        &app,
+        "/witness/post-execute",
+        &clear("spawn-clear-2"),
+    )
+    .await;
     assert!(!run_check_is_dirty(&client, &app).await);
     let infra_prelaunch = body(
         "spawn-infra-prelaunch",
         "infrastructure_error",
         serde_json::json!({"process_spawned": false, "cleanup_incomplete": false}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &infra_prelaunch).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &infra_prelaunch).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "pre-launch infrastructure error must not dirty"
     );
 
     let denied_unknown = body("spawn-denied-default", "denied", serde_json::json!({}));
-    let _ = post_json(&client, &app, "/jev/post-execute", &denied_unknown).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &denied_unknown).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "denied without process_spawned=true remains pre-launch"
@@ -5788,7 +5804,7 @@ async fn run_check_post_spawned_state_controls_prelaunch_mutation() {
         "spawn_error",
         serde_json::json!({"process_spawned": true}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &spawned_error).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &spawned_error).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "spawn_error after spawn=true must dirty a mutating command"
@@ -5815,7 +5831,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
         "cleanup-incomplete-pass",
         serde_json::json!({"cleanup_incomplete": true}),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &cleanup_pass).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &cleanup_pass).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "a passed cargo test with cleanup_incomplete=true must set dirty and not clear it"
@@ -5824,7 +5840,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &run_check_post_body("clear-after-cleanup"),
     )
     .await;
@@ -5841,7 +5857,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
             "cleanup_incomplete": false,
         }),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &post_spawn_cancel).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &post_spawn_cancel).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "a post-spawn cancellation must dirty even when may_mutate is false"
@@ -5850,7 +5866,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &run_check_post_body("clear-after-post-spawn"),
     )
     .await;
@@ -5867,7 +5883,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
             "cleanup_incomplete": true,
         }),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &cleanup_cancel).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &cleanup_cancel).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "incomplete cleanup must dirty even before spawn when may_mutate is false"
@@ -5876,7 +5892,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &run_check_post_body("clear-after-cleanup-cancel"),
     )
     .await;
@@ -5894,7 +5910,7 @@ async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
             "process_spawned": false,
         }),
     );
-    let _ = post_json(&client, &app, "/jev/post-execute", &spawn_error).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &spawn_error).await;
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "spawn_error with process_spawned=false stays pre-launch and must not dirty"
@@ -5913,13 +5929,13 @@ async fn run_check_non_test_pass_does_not_clear_unresolved_test_failure() {
     let mut failed = run_check_post_body("failure-test");
     failed["check_status"] = serde_json::json!("failed");
     failed["exit_code"] = serde_json::json!(1);
-    let _ = post_json(&client, &app, "/jev/post-execute", &failed).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &failed).await;
     assert!(run_check_is_dirty(&client, &app).await);
 
     let mut lint = run_check_post_body("failure-lint");
     lint["program"] = serde_json::json!("cargo");
     lint["args"] = serde_json::json!(["clippy"]);
-    let _ = post_json(&client, &app, "/jev/post-execute", &lint).await;
+    let _ = post_json(&client, &app, "/witness/post-execute", &lint).await;
     assert!(
         run_check_is_dirty(&client, &app).await,
         "a passing lint must not clear dirty while a test failure is unresolved"
@@ -5928,7 +5944,7 @@ async fn run_check_non_test_pass_does_not_clear_unresolved_test_failure() {
     let _ = post_json(
         &client,
         &app,
-        "/jev/post-execute",
+        "/witness/post-execute",
         &run_check_post_body("failure-test-pass"),
     )
     .await;

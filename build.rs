@@ -32,11 +32,11 @@ fn resolve_git_path(manifest: &str, raw: &str) -> PathBuf {
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=JEV_PROXY_REVISION");
-    if let Ok(value) = std::env::var("JEV_PROXY_REVISION") {
+    println!("cargo:rerun-if-env-changed=WITNESS_PROXY_REVISION");
+    if let Ok(value) = std::env::var("WITNESS_PROXY_REVISION") {
         let trimmed = value.trim().lines().next().unwrap_or("").trim();
         if !trimmed.is_empty() {
-            println!("cargo:rustc-env=JEV_PROXY_REVISION={trimmed}");
+            println!("cargo:rustc-env=WITNESS_PROXY_REVISION={trimmed}");
             return;
         }
     }
@@ -70,10 +70,10 @@ fn main() {
                 .filter(|output| output.status.success())
                 .is_some_and(|output| !String::from_utf8_lossy(&output.stdout).trim().is_empty());
             let revision = if dirty { format!("{head}-dirty") } else { head };
-            println!("cargo:rustc-env=JEV_PROXY_REVISION={revision}");
+            println!("cargo:rustc-env=WITNESS_PROXY_REVISION={revision}");
             return;
         }
     }
 
-    println!("cargo:rustc-env=JEV_PROXY_REVISION=unknown");
+    println!("cargo:rustc-env=WITNESS_PROXY_REVISION=unknown");
 }

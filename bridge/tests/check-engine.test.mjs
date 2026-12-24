@@ -31,9 +31,9 @@ import {
   safeUtf8Slice,
   safeUtf8Tail,
   validatePrivateDir,
-} from "../jev-check.mjs";
+} from "../witness-check.mjs";
 
-function makeTempDir(t, prefix = "jev-check-test-") {
+function makeTempDir(t, prefix = "witness-check-test-") {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   t.after(() => {
     try {
@@ -103,7 +103,7 @@ function makeRealSpawn(calls, onSpawn) {
 }
 
 function makeHarness(t, options = {}) {
-  const root = makeTempDir(t, "jev-check-rt-");
+  const root = makeTempDir(t, "witness-check-rt-");
   const workspace = makePrivateSubdir(root, "workspace");
   const logRoot = options.logRoot !== undefined ? options.logRoot : join(root, "logs");
   const policy = {
@@ -330,26 +330,26 @@ test("validatePrivateDir enforces absolute, NUL-free, symlink-free private direc
 test("resolveCheckLogRoot validates explicit env strictly and falls back only when unset", (t) => {
   const base = makeTempDir(t);
   const configured = join(base, "explicit");
-  const good = resolveCheckLogRoot({ DSH_JEV_CHECK_LOG_DIR: configured });
+  const good = resolveCheckLogRoot({ DSH_WITNESS_CHECK_LOG_DIR: configured });
   assert.equal(good.root, configured);
   assert.equal(good.error, null);
   assert.equal(statSync(configured).mode & 0o777, 0o700);
-  const relative = resolveCheckLogRoot({ DSH_JEV_CHECK_LOG_DIR: "relative/logs" });
+  const relative = resolveCheckLogRoot({ DSH_WITNESS_CHECK_LOG_DIR: "relative/logs" });
   assert.equal(relative.root, null);
   assert.equal(typeof relative.error, "string");
   assert.ok(relative.error.length > 0);
-  const nul = resolveCheckLogRoot({ DSH_JEV_CHECK_LOG_DIR: `${configured}\0bad` });
+  const nul = resolveCheckLogRoot({ DSH_WITNESS_CHECK_LOG_DIR: `${configured}\0bad` });
   assert.equal(nul.root, null);
   assert.equal(typeof nul.error, "string");
   const badMode = join(base, "bad-mode");
   mkdirSync(badMode, { mode: 0o755 });
   chmodSync(badMode, 0o755);
-  const bad = resolveCheckLogRoot({ DSH_JEV_CHECK_LOG_DIR: badMode });
+  const bad = resolveCheckLogRoot({ DSH_WITNESS_CHECK_LOG_DIR: badMode });
   assert.equal(bad.root, null);
   assert.equal(typeof bad.error, "string");
   const link = join(base, "root-link");
   symlinkSync(configured, link);
-  const linked = resolveCheckLogRoot({ DSH_JEV_CHECK_LOG_DIR: link });
+  const linked = resolveCheckLogRoot({ DSH_WITNESS_CHECK_LOG_DIR: link });
   assert.equal(linked.root, null);
 });
 
@@ -1379,7 +1379,7 @@ test("run_check resolves workdir against workingDirectory and policy workspaceRo
   assert.equal(h.calls.spawn.at(-1).cwd, sub);
   assert.equal(relative.output_tail.trim(), sub);
 
-  const wdRoot = makeTempDir(t, "jev-check-wd-");
+  const wdRoot = makeTempDir(t, "witness-check-wd-");
   const ensureCalls = [];
   const h2 = makeHarness(t, {
     limits: { graceMs: 100 },
@@ -2199,7 +2199,7 @@ test("run_check passes workspace and canonical paths to classifier and authorize
 });
 
 test("run_check falls back to policy.workspace_root and canonicalizes symlink escapes", async (t) => {
-  const root = makeTempDir(t, "jev-check-ws-root-");
+  const root = makeTempDir(t, "witness-check-ws-root-");
   const workspace = makePrivateSubdir(root, "workspace");
   const outside = makePrivateSubdir(root, "outside");
   const classified = [];
@@ -2241,7 +2241,7 @@ test("run_check falls back to policy.workspace_root and canonicalizes symlink es
   assert.equal(result.workdir, ext);
 });
 
-test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => {
+test("run_check scrubs secret and DSH_WITNESS env vars from shellEnv", async (t) => {
   const h = makeHarness(t, {
     limits: { graceMs: 100 },
     shellEnv: {
@@ -2251,8 +2251,8 @@ test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => 
           HOME: "/home/tester",
           LANG: "C.UTF-8",
           TEST_FLAG: "keep",
-          DSH_JEV_CHECK_LOG_DIR: "/secret/log/dir",
-          DSH_JEV_SESSION_TOKEN: "internal",
+          DSH_WITNESS_CHECK_LOG_DIR: "/secret/log/dir",
+          DSH_WITNESS_SESSION_TOKEN: "internal",
           OPENCODE_GO_API_KEY: "k",
           OPENROUTER_API_KEY: "k",
           OPENCODE_API_KEY: "k",
@@ -2293,7 +2293,7 @@ test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => 
   assert.equal(childEnv.LANG, "C.UTF-8");
   assert.equal(childEnv.TEST_FLAG, "keep");
   for (const key of [
-    "DSH_JEV_CHECK_LOG_DIR", "DSH_JEV_SESSION_TOKEN", "OPENCODE_GO_API_KEY",
+    "DSH_WITNESS_CHECK_LOG_DIR", "DSH_WITNESS_SESSION_TOKEN", "OPENCODE_GO_API_KEY",
     "OPENROUTER_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
     "DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "CUSTOM_API_KEY",

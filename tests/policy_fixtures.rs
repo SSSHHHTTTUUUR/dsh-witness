@@ -7,9 +7,9 @@
 //! parts. Expectation corrections versus the original audit are documented
 //! inside the file (`expectation_corrections`).
 
-use jev_proxy::{pre_execute_with_paths, Gate, Settings, Workflow};
 use serde::Deserialize;
 use std::path::PathBuf;
+use witness_proxy::{pre_execute_with_paths, Gate, Settings, Workflow};
 
 #[derive(Deserialize)]
 struct Expected {
@@ -57,7 +57,7 @@ fn load() -> Fixtures {
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let fixtures: Fixtures = serde_json::from_str(&text).expect("parse policy fixtures");
-    assert_eq!(fixtures.schema, "jev-policy-fixtures/2");
+    assert_eq!(fixtures.schema, "witness-policy-fixtures/2");
     fixtures
 }
 
@@ -108,7 +108,7 @@ fn shell_fixtures_match_the_rust_policy() {
             case.id,
             case.note
         );
-        let mutating = jev_proxy::is_mutating("bash", &command);
+        let mutating = witness_proxy::is_mutating("bash", &command);
         assert_eq!(
             mutating, case.expected.mutating_rust,
             "case {}: mutating classification (note: {})",

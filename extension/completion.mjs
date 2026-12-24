@@ -3,12 +3,12 @@
 // `agent/turn-stopping`, and `dsh-tools` dispatches `tools/pre-execute` and
 // `tools/post-execute`. `agent/pre-step` runs before the model call, so it
 // cannot continue a turn that has already stopped. The live reminder is in
-// jev-bridge, which calls `agent.steer` from `agent/turn-stopping`. Loading
+// witness-bridge, which calls `agent.steer` from `agent/turn-stopping`. Loading
 // this file as a plugin still installs no gate.
 
 import { createHash } from 'node:crypto';
 
-export const recordType = 'plugin:jev/completion';
+export const recordType = 'plugin:witness/completion';
 export const initial = (inherited = 0) => ({
   inherited, turn: 0, revision: 0, dirty: false, reminded: false, evidence: [],
 });

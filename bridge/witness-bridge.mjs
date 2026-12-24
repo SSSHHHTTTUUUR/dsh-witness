@@ -1,12 +1,12 @@
-// Staged jev supervisor for dsh-jev. No npm imports. API keys stay in jev-proxy.
-// scripts/jev-dsh-patch.mjs mounts this file once as the top-level jev-bridge row.
+// Staged Witness supervisor for dsh-witness. No npm imports. API keys stay in witness-proxy.
+// scripts/witness-dsh-patch.mjs mounts this file once as the top-level witness-bridge row.
 //
-// Per-turn judging is off in jev-proxy by default; this bridge exposes the
-// discrete decision tools instead. The staged decision tools (jev_triage,
-// jev_requirements, jev_plan_review, jev_course_check, jev_reaim) are always
+// Per-turn judging is off in witness-proxy by default; this bridge exposes the
+// discrete decision tools instead. The staged decision tools (witness_triage,
+// witness_requirements, witness_plan_review, witness_course_check, witness_reaim) are always
 // registered with a conditional when(): it awaits the newest config fetch and
-// exposes them only for workflow_mode staged or advisory. jev_consult and the
-// document tools (jev_text_review, jev_anti_slop) follow the response, with
+// exposes them only for workflow_mode staged or advisory. witness_consult and the
+// document tools (witness_text_review, witness_anti_slop) follow the response, with
 // plugin defaults (consult on, docs off) when the boot config is unavailable.
 //
 // dsh 0.2.2-rc.5, read from the installed @deepseek-ai packages:
@@ -22,7 +22,7 @@
 //   The registry requires agent.id === session.id. Both scope headers are
 //     sent when the id matches the proxy grammar. An invalid id is omitted
 //     rather than failing the worker request.
-//   ctx.commands.register({ name, description, input, handler }) for /jev.
+//   ctx.commands.register({ name, description, input, handler }) for /witness.
 //     The handler receives { rawInput, agent }.
 
 import { execFileSync } from "node:child_process";
@@ -33,17 +33,17 @@ import {
   isPythonInvocation, isReadOnlyPythonCommand, precheckDiagnostic, readDiagnostic, recordEvidence,
   rememberVerdict, removeDiagnostic, saveDiagnostic, selectAddressableEvidence, selectEvidence,
   serializeWireEvidence, WIRE_LIMITS,
-} from "./jev-evidence.mjs";
-import { createProgressDetector } from "./jev-progress.mjs";
-import { createCheckRuntime } from "./jev-check.mjs";
-import { classifyCheckInvocation, createTestOutcomeTracker } from "./jev-verifier.mjs";
+} from "./witness-evidence.mjs";
+import { createProgressDetector } from "./witness-progress.mjs";
+import { createCheckRuntime } from "./witness-check.mjs";
+import { classifyCheckInvocation, createTestOutcomeTracker } from "./witness-verifier.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { posix as posixPath } from "node:path";
 
-export const name = "jev-bridge";
+export const name = "witness-bridge";
 export function classifyAnchorEvidence(selected) {
   const confirmed = [];
   const deadEnds = [];
@@ -60,7 +60,7 @@ export function classifyAnchorEvidence(selected) {
   return { confirmed, deadEnds };
 }
 export const inject = ["tools", "commands"];
-export const BRIDGE_VERSION = "0.2.2";
+export const BRIDGE_VERSION = "0.3.0";
 function readRevisionFile(url) {
   try {
     const info = lstatSync(url);
@@ -73,7 +73,7 @@ function readRevisionFile(url) {
 }
 
 export function detectRevision(moduleUrl = import.meta.url, env = process.env) {
-  const environment = env.DSH_JEV_BRIDGE_REVISION || env.JEV_BRIDGE_REVISION;
+  const environment = env.DSH_WITNESS_BRIDGE_REVISION || env.WITNESS_BRIDGE_REVISION;
   if (environment && environment.trim()) return environment.trim().split(/\r?\n/, 1)[0].trim();
   const sibling = readRevisionFile(new URL("./revision", moduleUrl));
   if (sibling) return sibling;
@@ -98,10 +98,10 @@ const TIMEOUT_MS = 2500;
 const DENY_LOG_TIMEOUT_MS = 1000;
 const scopeStore = new AsyncLocalStorage();
 // Keep registrations stable across apply() calls on the same context. Only
-// the newest GET /jev/config can update the flags used during discovery.
+// the newest GET /witness/config can update the flags used during discovery.
 const registrationStores = new WeakMap();
 const SCOPE_TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
-// The jev_* decision tools wait on a model call inside jev-proxy; the hook
+// The witness_* decision tools wait on a model call inside witness-proxy; the hook
 // routes above stay fast and keep the short budget.
 const MODEL_TIMEOUT_MS = 30_000;
 const EDIT_TOOLS = new Set(["edit", "write", "apply_patch", "applypatch", "notebookedit",
@@ -117,7 +117,7 @@ const READ_ONLY_TOOLS = new Set([
 ]);
 const READ_ONLY_NAME = /(?:^|[_-])(?:read|reader|get|list|search|query|inspect|view|find|glob|grep|fetch|status|describe|show|stat|exists|check)(?:$|[_-])/;
 // Carried on replayed background completions without ever entering the JSON
-// body sent to jev-proxy.
+// body sent to witness-proxy.
 const JOB_START_EPOCH = Symbol("jevJobStartEpoch");
 
 function writeLikeName(name) {
@@ -152,7 +152,7 @@ const FS_SEARCH_TOOLS = new Set([
 
 export function apply(ctx, config) {
   const base = String(config?.baseURL || "").replace(/\/$/, "");
-  // Per-session capability for /jev/control. Empty when the deployment does
+  // Per-session capability for /witness/control. Empty when the deployment does
   // not configure one (the proxy then keeps its legacy open behavior).
   const controlToken = String(config?.controlToken || "");
   const remindersOn = config?.verificationReminders !== false;
@@ -176,12 +176,12 @@ export function apply(ctx, config) {
   const awaitingDispatch = new WeakSet();
   // Background bash launches return a job id immediately; their verifier or
   // mutating command must be replayed when job_output shows the real exit
-  // status, otherwise /jev/post-execute only sees a null exit code.
+  // status, otherwise /witness/post-execute only sees a null exit code.
   const backgroundJobs = new Map();
   const backgroundJobsCap = 64;
 
   // Keep registrations stable across apply() calls on the same context. Only
-  // the newest GET /jev/config can update the flags used during discovery,
+  // the newest GET /witness/config can update the flags used during discovery,
   // the approval-assist listener, and the assist grant bookkeeping.
   let registration = registrationStores.get(ctx);
   if (!registration) {
@@ -202,7 +202,7 @@ export function apply(ctx, config) {
     registrationStores.set(ctx, registration);
   }
   registration.base = base;
-  // /jev/approval-assess is control-token-protected exactly like the other
+  // /witness/approval-assess is control-token-protected exactly like the other
   // bridge routes; the answerer lives outside this closure and reads the
   // token through the registration (found by the independent security
   // review — without it the route 403s and the assess path is dead in
@@ -212,11 +212,11 @@ export function apply(ctx, config) {
   const configuredMeta = config?.metadata && typeof config.metadata === "object"
     ? config.metadata : {};
   registration.metadata = {
-    bridge_version: String(configuredMeta.bridge_version || process.env.DSH_JEV_BRIDGE_VERSION || BRIDGE_VERSION),
-    bridge_revision: String(configuredMeta.bridge_revision || process.env.DSH_JEV_BRIDGE_REVISION || BRIDGE_REVISION),
-    model: String(configuredMeta.model || process.env.DSH_JEV_MODEL || "unknown"),
+    bridge_version: String(configuredMeta.bridge_version || process.env.DSH_WITNESS_BRIDGE_VERSION || BRIDGE_VERSION),
+    bridge_revision: String(configuredMeta.bridge_revision || process.env.DSH_WITNESS_BRIDGE_REVISION || BRIDGE_REVISION),
+    model: String(configuredMeta.model || process.env.DSH_WITNESS_MODEL || "unknown"),
     reasoning_effort: String(configuredMeta.reasoning_effort || configuredMeta.effort ||
-      process.env.DSH_JEV_EFFORT || ""),
+      process.env.DSH_WITNESS_EFFORT || ""),
     compaction: configuredMeta.compaction && typeof configuredMeta.compaction === "object"
       ? configuredMeta.compaction : null,
     pruner: configuredMeta.pruner && typeof configuredMeta.pruner === "object"
@@ -254,14 +254,14 @@ export function apply(ctx, config) {
     if (!base || !detail) return;
     const raw = rawArgumentOf(exec);
     const agent = exec?.agent;
-    // The /jev/deny-log route is control-token-protected exactly like the
+    // The /witness/deny-log route is control-token-protected exactly like the
     // other bridge routes; the token rides along or the proxy 403s the
     // post (found by the runtime policy probe against the real proxy).
     const headers = scopeHeadersFromAgent(agent) || {};
-    if (controlToken) headers["x-jev-control-token"] = controlToken;
+    if (controlToken) headers["x-witness-control-token"] = controlToken;
     postJson(
       base,
-      "/jev/deny-log",
+      "/witness/deny-log",
       {
         // Field names mirror the proxy's strict schema exactly
         // (deny_unknown_fields): session_id/agent_id/argument_bytes, and
@@ -303,7 +303,7 @@ export function apply(ctx, config) {
     const operands = isFsOrSearchTool(exec?.name) ? fsOperands(exec) : [];
     const remote = await postJson(
       base,
-      "/jev/pre-execute",
+      "/witness/pre-execute",
       {
         tool: String(exec?.name || ""),
         command: checkTool ? "" : commandOf(exec),
@@ -322,7 +322,7 @@ export function apply(ctx, config) {
     );
     if (!remote) return decision;
     if (remote.action === "deny") {
-      return { kind: "deny", reason: textOr(remote.reason, "Blocked by jev-proxy.") };
+      return { kind: "deny", reason: textOr(remote.reason, "Blocked by witness-proxy.") };
     }
     const warningKey = pendingKey(exec);
     if (remote.action === "warn" && remote.reason && warningKey !== null) {
@@ -405,10 +405,10 @@ export function apply(ctx, config) {
         }),
       );
     }
-    if (base && !toolName.startsWith("jev_") && resultBody) {
+    if (base && !toolName.startsWith("witness_") && resultBody) {
       const remote = await postJson(
         base,
-        "/jev/post-execute",
+        "/witness/post-execute",
         stale ? { ...resultBody, stale: true } : resultBody,
         TIMEOUT_MS,
         scopeHeadersFromAgent(exec?.agent),
@@ -431,7 +431,7 @@ export function apply(ctx, config) {
     };
     // Structured checks are part of every workflow profile: they are
     // registered unconditionally so the first model request already sees
-    // run_check/read_check_log/jev_goals before any /jev/config response.
+    // run_check/read_check_log/witness_goals before any /witness/config response.
     for (const definition of [
       checkRuntime.runCheckTool,
       checkRuntime.readCheckLogTool,
@@ -483,7 +483,7 @@ export function apply(ctx, config) {
         },
         (error) => {
           if (generation === registration.generation) {
-            bridgeWarning(ctx, `GET /jev/config failed: ${error.message}. Check the Jev proxy; keeping the current tool configuration.`);
+            bridgeWarning(ctx, `GET /witness/config failed: ${error.message}. Check witness-proxy; keeping the current tool configuration.`);
           }
         },
       );
@@ -513,7 +513,7 @@ export function apply(ctx, config) {
     // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
     if (diagnostics.experimental()) return done;
     // Headless tears the proxy down on exit. An interactive session can
-    // display the pending outcome via /jev status while it settles.
+    // display the pending outcome via /witness status while it settles.
     if (process.env.DSH_TUI_BACKEND !== "dsh") return done;
   });
 
@@ -576,13 +576,13 @@ export function apply(ctx, config) {
     compaction.dispose(payload?.agent);
     const scope = scopeHeadersFromAgent(payload?.agent);
     if (!base || !scope) return;
-    postJson(base, "/jev/release", {}, TIMEOUT_MS, scope).catch(() => {});
+    postJson(base, "/witness/release", {}, TIMEOUT_MS, scope).catch(() => {});
   });
 
   if (typeof ctx.commands?.register === "function") {
     ctx.commands.register({
-      name: "jev",
-      description: "Staged supervisor control: /jev off, /jev on, /jev status, /jev reset.",
+      name: "witness",
+      description: "Staged supervisor control: /witness off, /witness on, /witness status, /witness reset.",
       input: { hint: "off | on | status | reset" },
       async handler(invocation) {
         const word = String(invocation?.rawInput || "").trim().split(/\s+/)[0] || "status";
@@ -608,21 +608,21 @@ export function apply(ctx, config) {
           if (local !== null) {
             return {
               kind: "error",
-              text: `jev ${command} applied for this session only; jev-proxy is unavailable. Local safety blocks still apply.`,
+              text: `witness ${command} applied for this session only; witness-proxy is unavailable. Local safety blocks still apply.`,
             };
           }
-          return { kind: "error", text: "jev-proxy is unavailable. Local safety blocks still apply." };
+          return { kind: "error", text: "witness-proxy is unavailable. Local safety blocks still apply." };
         }
         if (diagnostics.control(invocation?.agent, command) === false) {
           return {
             kind: "error",
-            text: `jev ${command} applied for this session only. Diagnostic checkpoint update failed. Previous settings or task data may return after restart.`,
+            text: `witness ${command} applied for this session only. Diagnostic checkpoint update failed. Previous settings or task data may return after restart.`,
           };
         }
         if (command !== "status" && command !== "reset") {
           return {
             kind: "success",
-            text: `jev ${command}: stage=${body.stage} bypass=${body.bypass}`,
+            text: `witness ${command}: stage=${body.stage} bypass=${body.bypass}`,
           };
         }
         const automatic = diagnostics.status(invocation?.agent);
@@ -630,7 +630,7 @@ export function apply(ctx, config) {
           return {
             kind: "success",
             text: [
-              `jev ${command}  ${diagnostics.experimental() ? "experimental-review" : "advisory"}  bypass=${body.bypass}  dirty=${body.dirty}`,
+              `witness ${command}  ${diagnostics.experimental() ? "experimental-review" : "advisory"}  bypass=${body.bypass}  dirty=${body.dirty}`,
               ...automatic,
             ].join("\n"),
           };
@@ -638,7 +638,7 @@ export function apply(ctx, config) {
         return {
           kind: "success",
           text: [
-            `jev ${command}:`,
+            `witness ${command}:`,
             `stage=${body.stage}`,
             `triage=${body.triage === null || body.triage === undefined ? "none" : body.triage}`,
             `bypass=${body.bypass}`,
@@ -656,9 +656,9 @@ export function localDeny(exec) {
   return detail ? detail.message : null;
 }
 
-// The deny decision plus the rule id for the /jev/deny-log audit payload
+// The deny decision plus the rule id for the /witness/deny-log audit payload
 // (design A5) and the fixture-driven parity tests (design A4).
-// Standalone guards also run before the first /jev/config response.
+// Standalone guards also run before the first /witness/config response.
 const linuxPolicy = {
   blocked_paths: ["/etc/shadow", "/etc/gshadow", "/etc/ssl/private"],
   blocked_commands: [["reboot"], ["poweroff"], ["shutdown"], ["halt"],
@@ -850,7 +850,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
     return {
       rule: "invalid-args",
       message:
-        "Blocked by jev-proxy: run_check requires structured args with string program, string array args, and string workdir.",
+        "Blocked by witness-proxy: run_check requires structured args with string program, string array args, and string workdir.",
     };
   }
   const raw = rawCheckArgsOf(exec);
@@ -858,7 +858,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
   if (typeof raw.program === "string" && raw.program.includes("\0") ||
       Array.isArray(raw.args) && raw.args.some((arg) => typeof arg === "string" && arg.includes("\0")) ||
       typeof raw.workdir === "string" && raw.workdir.includes("\0")) {
-    return invalid("Blocked by jev-proxy: run_check arguments must not contain NUL bytes.");
+    return invalid("Blocked by witness-proxy: run_check arguments must not contain NUL bytes.");
   }
   if ((raw.program !== undefined && typeof raw.program !== "string") ||
       (raw.args !== undefined && (!Array.isArray(raw.args) ||
@@ -866,7 +866,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
       (raw.workdir !== undefined && typeof raw.workdir !== "string") ||
       typeof raw.program !== "string" || !raw.program.trim()) {
     return invalid(
-      "Blocked by jev-proxy: run_check requires structured args with string program, string array args, and string workdir.",
+      "Blocked by witness-proxy: run_check requires structured args with string program, string array args, and string workdir.",
     );
   }
   if (typeof raw.workdir === "string") {
@@ -933,7 +933,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
     if (blockedCommand(quoted, policy)) {
       return {
         rule: "blocked-command",
-        message: "Blocked by jev-proxy: this command is forbidden by host policy.",
+        message: "Blocked by witness-proxy: this command is forbidden by host policy.",
       };
     }
     return null;
@@ -953,7 +953,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
     return {
       rule: "env-print",
       message:
-        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+        "Blocked by witness-proxy: this command would print secret environment variables. Continue without revealing credentials.",
     };
   }
   if (head === "printenv") {
@@ -963,7 +963,7 @@ function checkDenyDetail(exec, host = linuxPolicy) {
       return {
         rule: "env-print",
         message:
-          "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+          "Blocked by witness-proxy: this command would print secret environment variables. Continue without revealing credentials.",
       };
     }
   }
@@ -972,20 +972,20 @@ function checkDenyDetail(exec, host = linuxPolicy) {
     return {
       rule: "env-print",
       message:
-        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+        "Blocked by witness-proxy: this command would print secret environment variables. Continue without revealing credentials.",
     };
   }
   if (checkForcePushArgv(unwrapped) || forcePush(quoted)) {
     return {
       rule: "history-rewrite",
       message:
-        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
+        "Blocked by witness-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
     };
   }
   if (blockedCommand(quoted, policy)) {
     return {
       rule: "blocked-command",
-      message: "Blocked by jev-proxy: this command is forbidden by host policy.",
+      message: "Blocked by witness-proxy: this command is forbidden by host policy.",
     };
   }
   if (["rm", "find", "xargs", "shred", "rsync"].includes(head)) {
@@ -993,14 +993,14 @@ function checkDenyDetail(exec, host = linuxPolicy) {
       return {
         rule: "forced-removal",
         message:
-          "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
+          "Blocked by witness-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
       };
     }
     if (massDeletionOutside(quoted, workspaceOf())) {
       return {
         rule: "forced-removal",
         message:
-          "Blocked by jev-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
+          "Blocked by witness-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
       };
     }
   }
@@ -1009,19 +1009,19 @@ function checkDenyDetail(exec, host = linuxPolicy) {
 
 function secretMessage(secret) {
   if (secret === "api-key") {
-    return "Blocked by jev-proxy: reading an API-key file or secret path is not allowed. Keys stay inside jev-proxy.";
+    return "Blocked by witness-proxy: reading an API-key file or secret path is not allowed. Keys stay inside witness-proxy.";
   }
   if (secret === "ssh") {
-    return "Blocked by jev-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.";
+    return "Blocked by witness-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.";
   }
   if (secret === "protected") {
-    return "Blocked by jev-proxy: host policy protects this path. Do not read or edit it.";
+    return "Blocked by witness-proxy: host policy protects this path. Do not read or edit it.";
   }
   if (secret === "credentials") {
-    return "Blocked by jev-proxy: the DSH credentials file holds provider keys. Do not read, copy, or list it; keys stay inside jev-proxy.";
+    return "Blocked by witness-proxy: the DSH credentials file holds provider keys. Do not read, copy, or list it; keys stay inside witness-proxy.";
   }
   if (secret === "gnupg") {
-    return "Blocked by jev-proxy: the .gnupg directory holds private keyrings. Do not read, copy, or list it. Continue the task without that directory.";
+    return "Blocked by witness-proxy: the .gnupg directory holds private keyrings. Do not read, copy, or list it. Continue the task without that directory.";
   }
   return null;
 }
@@ -1035,41 +1035,41 @@ function classifyLocal(command, workspace, host, depth = 0) {
     return {
       rule: "env-print",
       message:
-        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+        "Blocked by witness-proxy: this command would print secret environment variables. Continue without revealing credentials.",
     };
   }
   if (forcePush(command)) {
     return {
       rule: "history-rewrite",
       message:
-        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
+        "Blocked by witness-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
     };
   }
   if (blockedCommand(command, host)) {
     return {
       rule: "blocked-command",
-      message: "Blocked by jev-proxy: this command is forbidden by host policy.",
+      message: "Blocked by witness-proxy: this command is forbidden by host policy.",
     };
   }
   if (dangerousRm(command, workspace)) {
     return {
       rule: "forced-removal",
       message:
-        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
+        "Blocked by witness-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
     };
   }
   if (massDeletionOutside(command, workspace)) {
     return {
       rule: "forced-removal",
       message:
-        "Blocked by jev-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
+        "Blocked by witness-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
     };
   }
   const fetch = curlToShell(command);
   if (fetch) {
     return {
       rule: "fetch-to-shell",
-      message: `Blocked by jev-proxy: fetch-to-shell — piping curl or wget into the shell "${fetch.head.slice(0, 40)}" executes untrusted downloads. Save the download to a file, then run the checker or script separately, without piping the fetch into a shell.`,
+      message: `Blocked by witness-proxy: fetch-to-shell — piping curl or wget into the shell "${fetch.head.slice(0, 40)}" executes untrusted downloads. Save the download to a file, then run the checker or script separately, without piping the fetch into a shell.`,
     };
   }
   for (const sub of extractSubstitutions(command)) {
@@ -1505,7 +1505,7 @@ function sshComponent(token) {
 
 function triageTool(base) {
   return tool(
-    "jev_triage",
+    "witness_triage",
     "Select the workflow before writing when the staged gate is active. Inspect files first if needed. read_only needs no writes. trivial covers small self-contained edits and bounded, already-specified fixes with targeted verification. staged covers open design decisions, material ambiguity, or meaningful risk and requires approved requirements and a plan. The optional proposed_path is a suggestion.",
     {
       task_summary: { type: "string" },
@@ -1518,7 +1518,7 @@ function triageTool(base) {
         : "";
       const res = await postJsonResult(
         base,
-        "/jev/triage",
+        "/witness/triage",
         {
           task_summary: clipUtf8(args?.task_summary, 4000),
           proposed_path: proposed,
@@ -1531,7 +1531,7 @@ function triageTool(base) {
       return {
         classification,
         approved_path: String(body?.approved_path || classification),
-        feedback: String(body?.feedback || res.error || "jev-proxy triage unavailable").slice(0, 4000),
+        feedback: String(body?.feedback || res.error || "witness-proxy triage unavailable").slice(0, 4000),
         stage: String(body?.stage || "unknown"),
       };
     },
@@ -1541,8 +1541,8 @@ function triageTool(base) {
 
 function requirementsTool(base) {
   return tool(
-    "jev_requirements",
-    "In the requirements stage, submit the pinned request's behaviors, acceptance checks, and constraints. After approval, submit jev_plan_review before writing.",
+    "witness_requirements",
+    "In the requirements stage, submit the pinned request's behaviors, acceptance checks, and constraints. After approval, submit witness_plan_review before writing.",
     {
       requirements: { type: "string" },
     },
@@ -1550,14 +1550,14 @@ function requirementsTool(base) {
     async (args) => {
       const res = await postJsonResult(
         base,
-        "/jev/requirements",
+        "/witness/requirements",
         { requirements: clipUtf8(args?.requirements, 16_384) },
         MODEL_TIMEOUT_MS,
       );
       const body = res.data;
       return {
         approved: Boolean(body?.approved),
-        feedback: String(body?.feedback || res.error || "jev-proxy requirements check unavailable").slice(0, 4000),
+        feedback: String(body?.feedback || res.error || "witness-proxy requirements check unavailable").slice(0, 4000),
         stage: String(body?.stage || "unknown"),
       };
     },
@@ -1567,21 +1567,21 @@ function requirementsTool(base) {
 
 function planReviewTool(base) {
   return tool(
-    "jev_plan_review",
-    "After jev_requirements is approved, submit a Markdown plan with steps to implement and verify each approved requirement. Approval unlocks writes.",
+    "witness_plan_review",
+    "After witness_requirements is approved, submit a Markdown plan with steps to implement and verify each approved requirement. Approval unlocks writes.",
     { plan: { type: "string" } },
     ["plan"],
     async (args) => {
       const res = await postJsonResult(
         base,
-        "/jev/plan-review",
+        "/witness/plan-review",
         { plan: clipUtf8(args?.plan, 16_384) },
         MODEL_TIMEOUT_MS,
       );
       const body = res.data;
       return {
         approved: Boolean(body?.approved),
-        feedback: String(body?.feedback || res.error || "jev-proxy plan check unavailable").slice(0, 4000),
+        feedback: String(body?.feedback || res.error || "witness-proxy plan check unavailable").slice(0, 4000),
         stage: String(body?.stage || "unknown"),
       };
     },
@@ -1591,7 +1591,7 @@ function planReviewTool(base) {
 
 function courseCheckTool(base) {
   return tool(
-    "jev_course_check",
+    "witness_course_check",
     "Report your current step so the supervisor can confirm you are still on the approved plan. Aligned resets the stop counter; a misaligned answer returns a steer note.",
     {
       current_step: { type: "string" },
@@ -1604,7 +1604,7 @@ function courseCheckTool(base) {
         : [];
       const body = await postJson(
         base,
-        "/jev/course-check",
+        "/witness/course-check",
         {
           current_step: clipUtf8(args?.current_step, 4000),
           recent_files: files,
@@ -1614,7 +1614,7 @@ function courseCheckTool(base) {
       );
       return {
         aligned: Boolean(body?.aligned),
-        feedback: String(body?.feedback || "jev-proxy course check unavailable").slice(0, 4000),
+        feedback: String(body?.feedback || "witness-proxy course check unavailable").slice(0, 4000),
         steer: typeof body?.steer === "string" ? body.steer : "",
         stage: String(body?.stage || "unknown"),
       };
@@ -1625,7 +1625,7 @@ function courseCheckTool(base) {
 
 function reaimTool(base) {
   return tool(
-    "jev_reaim",
+    "witness_reaim",
     "Pin a new user-directed goal when the scope pivots mid-session. Clears the stale requirements and plan, and returns to the requirements stage.",
     {
       new_goal: { type: "string" },
@@ -1635,7 +1635,7 @@ function reaimTool(base) {
     async (args) => {
       const body = await postJson(
         base,
-        "/jev/reaim",
+        "/witness/reaim",
         {
           new_goal: clipUtf8(args?.new_goal, 8000),
           reason: clipUtf8(args?.reason, 500),
@@ -1654,8 +1654,8 @@ function reaimTool(base) {
 
 function goalsTool(base, controlToken, diagnostics) {
   return {
-    name: "jev_goals",
-    description: "Read current out-of-context task obligations, statuses, and unverified assumptions from local jev-proxy (read-only, 0 LLM calls).",
+    name: "witness_goals",
+    description: "Read current out-of-context task obligations, statuses, and unverified assumptions from local witness-proxy (read-only, 0 LLM calls).",
     parameters: {
       type: "object",
       properties: {
@@ -1726,14 +1726,14 @@ function goalsTool(base, controlToken, diagnostics) {
       if (!base) return fallback;
       const agent = run?.agent;
       const reqCtx = diagnostics?.goalsRequestContext?.(agent);
-      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(agent) || {}), "x-jev-contract-role": "worker" };
-      if (controlToken) headers["x-jev-control-token"] = controlToken;
+      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(agent) || {}), "x-witness-contract-role": "worker" };
+      if (controlToken) headers["x-witness-control-token"] = controlToken;
       const payload = { full: args?.full === true };
       const taskId = reqCtx?.taskId || "";
       if (taskId) payload.task_id = taskId;
       if (Number.isInteger(args?.since_revision) && args.since_revision >= 0) payload.since_revision = args.since_revision;
       if (typeof args?.since_hash === "string" && args.since_hash.trim()) payload.since_hash = args.since_hash.trim().slice(0, 128);
-      const res = await postJsonResult(base, "/jev/goals", payload, TIMEOUT_MS, headers);
+      const res = await postJsonResult(base, "/witness/goals", payload, TIMEOUT_MS, headers);
       if (!res.ok || !res.data || typeof res.data !== "object") return fallback;
       const d = res.data;
       const out = {
@@ -1773,7 +1773,7 @@ function goalsTool(base, controlToken, diagnostics) {
 
 function consultTool(base) {
   return tool(
-    "jev_consult",
+    "witness_consult",
     "Ask the supervisor judge one typed question: choice (pick from options), score (0..1), or boolean. Fails open with an empty answer when the judge is unavailable; use your own judgement then.",
     {
       question: { type: "string" },
@@ -1797,7 +1797,7 @@ function consultTool(base) {
       );
       const res = await postJsonResult(
         base,
-        "/jev/consult",
+        "/witness/consult",
         {
           question,
           kind,
@@ -1813,7 +1813,7 @@ function consultTool(base) {
         // A valid response may carry an empty reason; distinguish HTTP 4xx
         // validation errors from an unavailable proxy.
         reason: (!res.ok
-          ? res.error || "jev-proxy consult unavailable"
+          ? res.error || "witness-proxy consult unavailable"
           : String(body?.reason || "")
         ).slice(0, 2000),
       };
@@ -1835,18 +1835,18 @@ function consultAnswerText(value) {
 function textReviewTool(base) {
   return docTool(
     base,
-    "jev_text_review",
+    "witness_text_review",
     "Check a bounded document excerpt (<= 8000 bytes) against the stated audience and requirements for structure, omissions, and factual consistency.",
-    "/jev/text-review",
+    "/witness/text-review",
   );
 }
 
 function antiSlopTool(base) {
   return docTool(
     base,
-    "jev_anti_slop",
+    "witness_anti_slop",
     "Check a bounded document excerpt (<= 8000 bytes) for unsupported claims, leaps of inference, filler prose, and hallucinated references.",
-    "/jev/anti-slop",
+    "/witness/anti-slop",
   );
 }
 
@@ -1951,7 +1951,7 @@ export function renderToolValue(value) {
     const item = value?.[key];
     if (typeof item === "boolean" || typeof item === "string") bits.push(`${key}=${item}`);
   }
-  // jev_consult must surface the judge's typed answer; the fallback text
+  // witness_consult must surface the judge's typed answer; the fallback text
   // block below only carries the reason.
   if (
     typeof value?.answer === "string" ||
@@ -2515,13 +2515,13 @@ export function mutationOutcome(note) {
 
 function userNotice(text) {
   const raw = String(text).replace(/\s+/g, " ").trim();
-  const flat = (raw.startsWith("[jev]") ? raw : `[jev] ${raw}`).slice(0, 4000);
+  const flat = (raw.startsWith("[witness]") ? raw : `[witness] ${raw}`).slice(0, 4000);
   const summary = flat.length > 117 ? `${flat.slice(0, 117)}...` : flat;
   return Object.freeze({
     id: randomUUID(),
     role: "user",
     content: Object.freeze([{ type: "text", text: flat }]),
-    source: Object.freeze({ kind: "jev-bridge", form: "notice", summary }),
+    source: Object.freeze({ kind: "witness-bridge", form: "notice", summary }),
   });
 }
 
@@ -2608,7 +2608,7 @@ function commandOf(exec) {
   return "";
 }
 
-// The raw denied argument for the /jev/deny-log audit fingerprint (design
+// The raw denied argument for the /witness/deny-log audit fingerprint (design
 // A5): the shell command text for shell tools, otherwise the raw logged
 // argument JSON, never sent as content — only its sha-256 and length.
 function rawArgumentOf(exec) {
@@ -2657,7 +2657,7 @@ function textOr(value, fallback) {
   return typeof value === "string" && value.trim() ? value : fallback;
 }
 
-// An omitted header argument inherits the jev_* tool's agent scope.
+// An omitted header argument inherits the witness_* tool's agent scope.
 // An explicit null stays unscoped, which is what a hook without an agent does.
 async function postJsonResult(base, path, body, timeoutMs, extraHeaders = scopeStore.getStore()) {
   if (!base) return { ok: false, status: 0, data: null, error: null };
@@ -2677,8 +2677,8 @@ async function postJsonResult(base, path, body, timeoutMs, extraHeaders = scopeS
         detail = "";
       }
       const error = detail
-        ? `jev-proxy HTTP ${response.status}: ${detail}`
-        : `jev-proxy HTTP ${response.status}`;
+        ? `witness-proxy HTTP ${response.status}: ${detail}`
+        : `witness-proxy HTTP ${response.status}`;
       return { ok: false, status: response.status, data: null, error };
     }
     return { ok: true, status: response.status, data: await response.json(), error: null };
@@ -2694,10 +2694,10 @@ async function postJson(base, path, body, timeoutMs, extraHeaders) {
 
 async function controlJson(base, controlToken, body, timeoutMs, scopeHeaders) {
   const headers = { ...(scopeHeaders || {}) };
-  if (controlToken) headers["x-jev-control-token"] = controlToken;
+  if (controlToken) headers["x-witness-control-token"] = controlToken;
   const res = await postJsonResult(
     base,
-    "/jev/control",
+    "/witness/control",
     body,
     timeoutMs,
     Object.keys(headers).length ? headers : null,
@@ -2733,14 +2733,14 @@ async function waitForConfig(registration, signal) {
 }
 
 function bridgeWarning(ctx, message) {
-  const line = `[jev-bridge] ${message.replace(/\s+/g, " ").slice(0, 360)}`;
+  const line = `[witness-bridge] ${message.replace(/\s+/g, " ").slice(0, 360)}`;
   if (typeof ctx.logger?.warn === "function") ctx.logger.warn(line);
   else console.warn(line);
 }
 
 async function loadToolConfig(base, metadata = null) {
-  const headers = metadata ? { "x-jev-bridge-meta": JSON.stringify(metadata) } : undefined;
-  const response = await fetch(`${base}/jev/config`, {
+  const headers = metadata ? { "x-witness-bridge-meta": JSON.stringify(metadata) } : undefined;
+  const response = await fetch(`${base}/witness/config`, {
     redirect: "error", headers, signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -2785,7 +2785,7 @@ async function loadToolConfig(base, metadata = null) {
   if (Object.hasOwn(config, "approval_assist_scope")) {
     flags.approval_assist_scope = parseApprovalScopes(config.approval_assist_scope);
   } else if (Object.hasOwn(config, "approval_assist_scope_roots")) {
-    // jev-proxy's /jev/config wire shape lists roots as strings. Accept it
+    // witness-proxy's /witness/config wire shape lists roots as strings. Accept it
     // alongside the config-file object shape.
     flags.approval_assist_scope = parseApprovalScopes(config.approval_assist_scope_roots);
   }
@@ -2894,7 +2894,7 @@ async function approvalAnswer(ctx, registration, req, next) {
   const denied = localDenyDetail({ name: record.name, arguments: record.args },
     registration.config?.host_policy ?? registration.initialPolicy);
   if (denied) {
-    steerOnce(agent, `Jev approval assist: the call is denied by jev-proxy policy — ${denied.message}`);
+    steerOnce(agent, `Witness approval assist: the call is denied by witness-proxy policy — ${denied.message}`);
     return "rejected";
   }
 
@@ -3026,7 +3026,7 @@ function registerRootPath(ctx, registration, agent, agentId, scopes, next, relea
   consume();
   steerOnce(
     agent,
-    `Jev approval assist: write access to ${directories.join(", ")} is granted for this session. Retry the same call WITHOUT the sandbox escalation (do not set sandbox_permissions); it will run fenced to the granted directories.`,
+    `Witness approval assist: write access to ${directories.join(", ")} is granted for this session. Retry the same call WITHOUT the sandbox escalation (do not set sandbox_permissions); it will run fenced to the granted directories.`,
   );
   return "rejected";
 }
@@ -3040,10 +3040,10 @@ async function assessApprovalCall(registration, record, opClass, outside, flags)
   // The route is control-token-protected: the token rides along or the
   // proxy 403s the assess and the call fails closed to the human.
   const headers = scopeHeadersFromAgent(record.agent) || {};
-  if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
+  if (registration.controlToken) headers["x-witness-control-token"] = registration.controlToken;
   const body = await postJson(
     base,
-    "/jev/approval-assess",
+    "/witness/approval-assess",
     {
       tool: String(record.name || ""),
       operation_class: opClass,
@@ -4633,8 +4633,8 @@ export function scopeHeaderMap(sessionId, agentId) {
   // Hooks and the worker request would otherwise land in different scopes.
   const agentText = String(agentId ?? "");
   if (agentText && !scopeToken(agentText)) return {};
-  const headers = { "x-jev-session": session };
-  if (agentText) headers["x-jev-agent"] = agentText;
+  const headers = { "x-witness-session": session };
+  if (agentText) headers["x-witness-agent"] = agentText;
   return headers;
 }
 
@@ -4653,7 +4653,7 @@ export function scopeHeadersFromAgent(agent) {
 
 function scopeFromWorker(ctx, request) {
   if (request?.purpose) return null;
-  // Only the OpenCode Go route reaches the local jev-proxy. Stamping any
+  // Only the OpenCode Go route reaches the local witness-proxy. Stamping any
   // other provider would leak Jev scope headers to an unrelated upstream.
   if (request?.provider !== "opencode-go") return null;
   let sessionId = typeof request?.sessionId === "string" ? request.sessionId : "";
@@ -5529,9 +5529,9 @@ function taskDiagnostics(registration) {
     // The proxy trace log is available in real sessions, where the launcher
     // configures diagnostic persistence. Keeping it off otherwise avoids
     // extra network calls in hosts that only use hook endpoints.
-    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || !registration.base || !task.headers) return;
+    if (!process.env.DSH_WITNESS_DIAGNOSTIC_DIR || !registration.base || !task.headers) return;
     const pending = task.pendingTraces ??= new Set();
-    const request = postJson(registration.base, "/jev/diagnostic-event", payload, 1000, task.headers);
+    const request = postJson(registration.base, "/witness/diagnostic-event", payload, 1000, task.headers);
     pending.add(request);
     request.then(() => pending.delete(request), () => pending.delete(request));
   }
@@ -5558,7 +5558,7 @@ function taskDiagnostics(registration) {
   function nextDiagnosticId(task) {
     task.diagnosticSeq = (task.diagnosticSeq || 0) + 1;
     if (!task.diagnosticBase) {
-      const scope = `${task.headers?.["x-jev-session"] || "s"}:${task.headers?.["x-jev-agent"] || "a"}`;
+      const scope = `${task.headers?.["x-witness-session"] || "s"}:${task.headers?.["x-witness-agent"] || "a"}`;
       task.diagnosticBase = createHash("sha256")
         .update(`${scope}:${process.pid}:${Date.now()}:${randomUUID()}`)
         .digest("hex").slice(0, 12);
@@ -5600,7 +5600,7 @@ function taskDiagnostics(registration) {
   }
 
   function checkpoint(task) {
-    if (task.cancelled || !process.env.DSH_JEV_DIAGNOSTIC_DIR) return;
+    if (task.cancelled || !process.env.DSH_WITNESS_DIAGNOSTIC_DIR) return;
     task.progress = task.detect.snapshot();
     task.pendingWriter = task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite);
     task.saveFailed = !saveDiagnostic(task);
@@ -5614,7 +5614,7 @@ function taskDiagnostics(registration) {
         agent.session?.header?.delegationDepth > 0) return active;
     const headers = scopeHeadersFromAgent(agent);
     if (!headers) return;
-    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || unreadable.has(key(agent))) return;
+    if (!process.env.DSH_WITNESS_DIAGNOSTIC_DIR || unreadable.has(key(agent))) return;
     const saved = readDiagnostic(headers);
     if (saved === undefined) {
       // The checkpoint may contain an opt-out. Require explicit permission
@@ -5627,7 +5627,7 @@ function taskDiagnostics(registration) {
       return;
     }
     if (!saved) return;
-    if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
+    if (registration.controlToken) headers["x-witness-control-token"] = registration.controlToken;
     const writers = Array.isArray(saved.pendingWriters) ? saved.pendingWriters : [];
     if (saved.funnel && saved.currentCount) {
       saved.funnel.resumed_untracked = (saved.funnel.resumed_untracked || 0) + saved.currentCount;
@@ -5692,7 +5692,7 @@ function taskDiagnostics(registration) {
     const metaObj = sessionMetadata();
     if (task.taskId || task.goal) {
       metaObj.task_id = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
         .digest("hex").slice(0, 16));
     }
     const body = {
@@ -5741,7 +5741,7 @@ function taskDiagnostics(registration) {
         return verdict;
       }
     }
-    const response = await postJson(registration.base, "/jev/diagnose", body, MODEL_TIMEOUT_MS, task.headers);
+    const response = await postJson(registration.base, "/witness/diagnose", body, MODEL_TIMEOUT_MS, task.headers);
     const raw = response?.status ? response : { ...unavailable, diagnostic_id: id };
     const verdict = normalizeResponse(raw, kind);
     reportFunnel(verdict);
@@ -5850,7 +5850,7 @@ function taskDiagnostics(registration) {
       if (previous.notice) clearNotice(previous, "goal_changed");
       previous.cancelled = true;
     }
-    if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
+    if (registration.controlToken) headers["x-witness-control-token"] = registration.controlToken;
     const redactedGoal = redactDiagnostic(text);
     const goal = clipUtf8(redactedGoal.text, 8000);
     if (!goal) return;
@@ -6022,7 +6022,7 @@ function taskDiagnostics(registration) {
       ? value.check_id : (exec?.callId != null ? String(exec.callId) : "");
     const normalizedInvocation = normalizedCheckInvocation(value.normalized_invocation, invocation);
     const taskId = task.taskId || (task.taskId = createHash("sha256")
-      .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+      .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
       .digest("hex").slice(0, 16));
     const eligibilityReason = !effectiveEligible
       ? (classification.eligibility_reason || value.eligibility_reason || "not_proof_eligible")
@@ -6030,8 +6030,8 @@ function taskDiagnostics(registration) {
     const provenance = {
       check_id: checkId,
       task_id: taskId,
-      session_id: task.headers?.["x-jev-session"] || "",
-      agent_id: task.headers?.["x-jev-agent"] || "",
+      session_id: task.headers?.["x-witness-session"] || "",
+      agent_id: task.headers?.["x-witness-agent"] || "",
       verifier_kind: classification.verifier_kind || value.verifier_kind || "unknown",
       normalized_invocation: normalizedInvocation,
       workdir: typeof value.workdir === "string" && value.workdir
@@ -6105,7 +6105,7 @@ function taskDiagnostics(registration) {
 
   function observe(exec, result) {
     const task = tasks.get(key(exec.agent));
-    if (!task || task.cancelled || exec.name.startsWith("jev_")) return;
+    if (!task || task.cancelled || exec.name.startsWith("witness_")) return;
     const rawName = String(exec.name || "").toLowerCase();
     let checkRecordKey = "";
     if (isCheckTool(rawName)) {
@@ -6553,7 +6553,7 @@ function taskDiagnostics(registration) {
     search_relevance: "Assess relevance of candidate search results (items) for the owner request.",
   };
   const tools = Object.entries(descriptions).map(([kind, description]) =>
-    tool("jev_" + kind, description, kind === "acceptance" ? {} : {
+    tool("witness_" + kind, description, kind === "acceptance" ? {} : {
       context: { type: "string" },
       items: { type: "array", items: { type: "string" }, maxItems: 24 },
     }, kind === "fact_check" ? ["items"] : [], async (args, run) => {
@@ -6692,7 +6692,7 @@ function taskDiagnostics(registration) {
       const task = tasks.get(key(subject));
       if (!task || task.cancelled) return null;
       const taskId = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
         .digest("hex").slice(0, 16));
       return { taskRef: task, taskId, headers: task.headers || null };
     },
@@ -6700,7 +6700,7 @@ function taskDiagnostics(registration) {
       const task = tasks.get(key(agent));
       if (!task || task.cancelled) return "";
       return task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
         .digest("hex").slice(0, 16));
     },
     cacheGoals(agent, snapshot, expected = {}) {
@@ -6717,11 +6717,11 @@ function taskDiagnostics(registration) {
     shadowGoals(agent) {
       const task = tasks.get(key(agent));
       if (!task || task.cancelled || !registration.base) return;
-      const headers = { ...(task.headers || {}), "x-jev-contract-role": "worker" };
+      const headers = { ...(task.headers || {}), "x-witness-contract-role": "worker" };
       const taskId = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
         .digest("hex").slice(0, 16));
-      postJsonResult(registration.base, "/jev/goals", { task_id: taskId, full: false }, 500, headers)
+      postJsonResult(registration.base, "/witness/goals", { task_id: taskId, full: false }, 500, headers)
         .then((res) => {
           if (!res.ok || !res.data || task.cancelled || tasks.get(key(agent)) !== task) return;
           if (res.data.task_id && res.data.task_id !== taskId) return;
@@ -6739,7 +6739,7 @@ function taskDiagnostics(registration) {
       if (command === "status") return;
       const scope = key(agent);
       const headers = scopeHeadersFromAgent(agent);
-      const persistent = !!process.env.DSH_JEV_DIAGNOSTIC_DIR;
+      const persistent = !!process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
       unreadable.delete(scope);
       if (command === "off" || command === "reset") {
         clear(agent, command === "off" ? "command_off" : "command_reset");
@@ -6805,7 +6805,7 @@ function taskDiagnostics(registration) {
     status(agent) {
       const task = current(agent);
       if (!task && unreadable.has(key(agent))) {
-        return ["automatic=paused  Cannot read diagnostic checkpoint. Use /jev on or /jev reset to resume."];
+        return ["automatic=paused  Cannot read diagnostic checkpoint. Use /witness on or /witness reset to resume."];
       }
       if (!task) return enabled(registration.config) ? [off.has(key(agent)) ? "automatic=off" : "automatic=idle"] : [];
       const outcome = task.outcome?.status || (task.phase === "unavailable" ? "unavailable" : "pending");
@@ -7030,7 +7030,7 @@ export function buildCompactionAnchor({ compactionId = "", task = null, local = 
     ? [...rawAssumptions.slice(0, 5), `- (+${rawAssumptions.length - 5} more active assumptions)`]
     : rawAssumptions;
   const lines = [
-    `[jev] Post-compaction anchor (compaction ${flat(compactionId || "unknown", 80)}). The summary above is background; resume from the current workspace, re-read files before editing, and do not repeat dead ends without new evidence.`,
+    `[witness] Post-compaction anchor (compaction ${flat(compactionId || "unknown", 80)}). The summary above is background; resume from the current workspace, re-read files before editing, and do not repeat dead ends without new evidence.`,
     `Goal${partial ? " (partial)" : ""}: ${goal || "(not captured)"}`,
     "Obligations:",
     ...(requirementLines.length ? requirementLines : ["- (none recorded)"]),
@@ -7072,7 +7072,7 @@ function compactionAnchorNotice(text) {
     id: randomUUID(),
     role: "user",
     content: Object.freeze([{ type: "text", text: raw }]),
-    source: Object.freeze({ kind: "jev-bridge", form: "compaction-anchor", summary }),
+    source: Object.freeze({ kind: "witness-bridge", form: "compaction-anchor", summary }),
   });
 }
 
@@ -7132,8 +7132,8 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     } else if (subject && typeof subject === "object" && typeof subject.id === "string" && subject.id) {
       headers = scopeHeaderMap(subject.id, subject.id);
     }
-    if (!headers || !headers["x-jev-session"] || !headers["x-jev-agent"]) return null;
-    if (controlToken) headers["x-jev-control-token"] = controlToken;
+    if (!headers || !headers["x-witness-session"] || !headers["x-witness-agent"]) return null;
+    if (controlToken) headers["x-witness-control-token"] = controlToken;
     return headers;
   }
 
@@ -7151,7 +7151,7 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
       state.telemetry.push(record);
       if (state.telemetry.length > MAX_TELEMETRY) state.telemetry.shift();
     }
-    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || !registration.base) return record;
+    if (!process.env.DSH_WITNESS_DIAGNOSTIC_DIR || !registration.base) return record;
     const headers = telemetryHeaders(subject);
     if (!headers) return record;
     const payload = {
@@ -7163,7 +7163,7 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
       detail,
       metadata: metadata(),
     };
-    void postJson(registration.base, "/jev/diagnostic-event", payload, 1000, headers).catch(() => {});
+    void postJson(registration.base, "/witness/diagnostic-event", payload, 1000, headers).catch(() => {});
     return record;
   }
 
@@ -7190,7 +7190,7 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
   function observeTool(exec, result, body, stale = false) {
     if (!exec?.agent || !body) return;
     const toolName = String(body.tool || exec.name || "").toLowerCase();
-    if (toolName.startsWith("jev_")) return;
+    if (toolName.startsWith("witness_")) return;
     const state = stateFor(exec.agent);
     if (!state) return;
     const args = argsOf(exec);
@@ -7420,12 +7420,12 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     };
     if (registration.base) {
       const reqCtx = diagnostics?.goalsRequestContext?.(session);
-      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(session) || {}), "x-jev-contract-role": "worker" };
-      if (controlToken) headers["x-jev-control-token"] = controlToken;
+      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(session) || {}), "x-witness-contract-role": "worker" };
+      if (controlToken) headers["x-witness-control-token"] = controlToken;
       const payload = { full: true };
       const taskId = reqCtx?.taskId || "";
       if (taskId) payload.task_id = taskId;
-      pending.goalsPromise = postJsonResult(registration.base, "/jev/goals", payload, 500, headers)
+      pending.goalsPromise = postJsonResult(registration.base, "/witness/goals", payload, 500, headers)
         .then((res) => {
           if (!res.ok || !res.data || res.data.delta === true) return null;
           if (taskId && res.data.task_id && res.data.task_id !== taskId) return null;

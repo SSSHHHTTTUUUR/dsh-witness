@@ -3,11 +3,11 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { apply, enforceBodyByteCap, isReadOnlyDiagnosticGoal, wireEvidence } from "../jev-bridge.mjs";
+import { apply, enforceBodyByteCap, isReadOnlyDiagnosticGoal, wireEvidence } from "../witness-bridge.mjs";
 import {
   WIRE_LIMITS, applyAddressableMutation, classifyEvidenceScope, evaluateStructuredRequirements,
   normalizeEvidence, recordEvidence,
-} from "../jev-evidence.mjs";
+} from "../witness-evidence.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -41,32 +41,32 @@ async function stage1Fixture(t, respond = ({ kind }) => kind === "triage"
   const calls = [];
   const traces = [];
   const worker = makeAgent();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "jev-stage1-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "jev-stage1-diag-"));
-  const prevDiag = process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-stage1-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-stage1-diag-"));
+  const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = diagDir;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
   t.after(() => {
     process.chdir(ROOT_CWD);
-    if (prevDiag === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = prevDiag;
+    if (prevDiag === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = prevDiag;
     rmSync(workspace, { recursive: true, force: true });
     rmSync(diagDir, { recursive: true, force: true });
   });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({
         workflow_mode: "experimental-review",
         experimental_review: true,
         automatic_diagnostics: true,
       });
     }
-    if (path === "/jev/diagnostic-event") {
+    if (path === "/witness/diagnostic-event") {
       traces.push(JSON.parse(init.body));
       return Response.json({});
     }
-    if (path !== "/jev/diagnose") return Response.json({});
+    if (path !== "/witness/diagnose") return Response.json({});
     const body = JSON.parse(init.body);
     calls.push(body);
     return Response.json(await respond(body, calls));
@@ -77,7 +77,7 @@ async function stage1Fixture(t, respond = ({ kind }) => kind === "triage"
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.2.2", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = async (text, number = 1, turn = 1) => {
@@ -910,24 +910,24 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
   // Compaction anchor: run_check keeps only header line; read_check_log never enters deadEnds.
   const calls = [];
   const worker = makeAgent("anchor-worker");
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "jev-stage1-anchor-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "jev-stage1-anchor-diag-"));
-  const prevDiag = process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-stage1-anchor-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-stage1-anchor-diag-"));
+  const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = diagDir;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
   t.after(() => {
     process.chdir(ROOT_CWD);
-    if (prevDiag === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = prevDiag;
+    if (prevDiag === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = prevDiag;
     rmSync(workspace, { recursive: true, force: true });
     rmSync(diagDir, { recursive: true, force: true });
   });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({ workflow_mode: "experimental-review", experimental_review: true, automatic_diagnostics: true });
     }
-    if (path === "/jev/diagnose") calls.push(JSON.parse(init.body));
+    if (path === "/witness/diagnose") calls.push(JSON.parse(init.body));
     return Response.json({ status: "ready", requirements: ["Run tests"] });
   });
   const ctx = makeCtx();
@@ -936,7 +936,7 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.2.2", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {

@@ -38,7 +38,9 @@ pub(crate) fn upstream_failure_line(
         .unwrap_or_else(|| "none".to_string());
     let detail = redact(detail).replace(['\n', '\r', '\t'], " ");
     let detail = detail.chars().take(400).collect::<String>();
-    format!("jev-proxy: {operation} failed status={status} model={model} host={host} body={detail}")
+    format!(
+        "witness-proxy: {operation} failed status={status} model={model} host={host} body={detail}"
+    )
 }
 
 pub(crate) fn log_upstream_failure(
@@ -143,7 +145,7 @@ mod tests {
             Some(400),
             &detail,
         );
-        assert!(line.starts_with("jev-proxy: decisions failed status=400"));
+        assert!(line.starts_with("witness-proxy: decisions failed status=400"));
         assert!(line.contains("model=typesafe/jev-1.14"));
         assert!(line.contains("host=openrouter.ai"));
         assert!(!line.contains("sk-abcdefgh"));

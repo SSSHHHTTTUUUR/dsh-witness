@@ -2,7 +2,7 @@
 // the secret-env carve-out (A2), the removal/temp-root scope (A3), the
 // credentials/gnupg markers (C2), the deny-log audit client (A5), and the
 // approval assist answerer (C1). Commands come from the CANONICAL shared
-// fixtures file tests/policy-fixtures.json (schema jev-policy-fixtures/2,
+// fixtures file tests/policy-fixtures.json (schema witness-policy-fixtures/2,
 // pre-split fragment form, consumed identically by the Rust suite); they
 // are never written literally into this file.
 
@@ -18,7 +18,7 @@ import {
   apply,
   didMutate,
   localDenyDetail,
-} from "../jev-bridge.mjs";
+} from "../witness-bridge.mjs";
 
 const raw = JSON.parse(
   readFileSync(new URL("../../tests/policy-fixtures.json", import.meta.url), "utf8"),
@@ -192,10 +192,10 @@ test("temp-root mass-deletion parity holds under non-/tmp TMPDIR without weakeni
   const previousWs = process.env.DSH_TUI_WORKSPACE_TARGET;
   const previousTmp = process.env.TMPDIR;
   process.env.DSH_TUI_WORKSPACE_TARGET = "/work/repo";
-  process.env.TMPDIR = "/var/tmp/jev-tmpdir-check/scratch/tmp";
+  process.env.TMPDIR = "/var/tmp/witness-tmpdir-check/scratch/tmp";
   try {
     assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /tmp/scratch -delete" } }), null);
-    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/jev-tmpdir-check/scratch/tmp/sub -delete" } }), null);
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/witness-tmpdir-check/scratch/tmp/sub -delete" } }), null);
     assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/other -delete" } })?.rule, "forced-removal");
     assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /tmp/../var/lib/junk -delete" } })?.rule, "forced-removal");
     // Broad, relative, and parent-traversal TMPDIR values must not widen temp roots.
@@ -282,15 +282,15 @@ test("approval assist answers only live pre-execute sightings and fails closed",
   const scopedConfig = {
     approval_assist: "assist",
     approval_assist_max_grants: 2,
-    // The real /jev/config wire shape from jev-proxy lists roots as strings.
+    // The real /witness/config wire shape from witness-proxy lists roots as strings.
     approval_assist_scope_roots: [SCRATCH_DIR],
   };
   const preExecuteBodies = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify(scopedConfig), { status: 200 });
     }
-    if (String(url).endsWith("/jev/pre-execute")) {
+    if (String(url).endsWith("/witness/pre-execute")) {
       preExecuteBodies.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ action: "allow", reason: "" }), { status: 200 });
     }
@@ -338,7 +338,7 @@ test("approval assist answers only live pre-execute sightings and fails closed",
       "rejected",
     );
     assert.equal(two.steered.length, 1);
-    assert.match(two.steered[0].content[0].text, /denied by jev-proxy policy/);
+    assert.match(two.steered[0].content[0].text, /denied by witness-proxy policy/);
 
     // An aborted ask delegates immediately, even with a live sighting.
     const three = agent("sess-4");
@@ -454,7 +454,7 @@ test("approval assist ambiguous cases go through the judge with a strict binary 
   let assessBodies = [];
   let assessReply = { match: true };
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(
         JSON.stringify({
           approval_assist: "assist",
@@ -464,16 +464,16 @@ test("approval assist ambiguous cases go through the judge with a strict binary 
         { status: 200 },
       );
     }
-    if (String(url).endsWith("/jev/approval-assess")) {
-      if (init?.headers?.["x-jev-control-token"] !== "stub-control-token") {
-        return new Response("missing or invalid x-jev-control-token", { status: 403 });
+    if (String(url).endsWith("/witness/approval-assess")) {
+      if (init?.headers?.["x-witness-control-token"] !== "stub-control-token") {
+        return new Response("missing or invalid x-witness-control-token", { status: 403 });
       }
       assessBodies.push(JSON.parse(init.body));
       if (typeof assessReply === "number") return new Response("busy", { status: assessReply });
       if (assessReply === "malformed") return new Response("],not json", { status: 200 });
       return new Response(JSON.stringify(assessReply), { status: 200 });
     }
-    if (String(url).endsWith("/jev/pre-execute")) {
+    if (String(url).endsWith("/witness/pre-execute")) {
       return new Response(JSON.stringify({ action: "allow", reason: "" }), { status: 200 });
     }
     throw new Error("unexpected route");
@@ -668,20 +668,20 @@ async function waitFor(predicate, timeoutMs = 2000) {
   throw new Error("timed out waiting for the deny-log post");
 }
 
-test("bridge-local denies post a sanitized /jev/deny-log to a live stub server", async () => {
+test("bridge-local denies post a sanitized /witness/deny-log to a live stub server", async () => {
   const seen = [];
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
-      if (req.url === "/jev/config") {
+      if (req.url === "/witness/config") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ workflow_mode: "off" }));
         return;
       }
       // The real route is control-token-protected; a post without the
       // token is a 403 and never lands. The stub mirrors that contract.
-      if (req.url === "/jev/deny-log" && req.headers["x-jev-control-token"] !== "stub-control-token") {
+      if (req.url === "/witness/deny-log" && req.headers["x-witness-control-token"] !== "stub-control-token") {
         seen.push({ url: req.url, rejected: true });
         res.writeHead(403);
         res.end();
@@ -711,7 +711,7 @@ test("bridge-local denies post a sanitized /jev/deny-log to a live stub server",
       async () => ({ kind: "allow" }),
     );
     assert.equal(denied.kind, "deny");
-    const entry = await waitFor(() => seen.find((item) => item.url === "/jev/deny-log" && item.body));
+    const entry = await waitFor(() => seen.find((item) => item.url === "/witness/deny-log" && item.body));
     assert.equal(entry.body.tool, "read");
     assert.equal(entry.body.rule, "secret-path");
     assert.equal(entry.body.session_id, "deny-sess");
@@ -737,7 +737,7 @@ test("bridge-local denies post a sanitized /jev/deny-log to a live stub server",
     );
     assert.equal(shellDenied.kind, "deny");
     const shellEntry = await waitFor(() =>
-      seen.find((item) => item.url === "/jev/deny-log" && item.body && item.body.tool === "bash"),
+      seen.find((item) => item.url === "/witness/deny-log" && item.body && item.body.tool === "bash"),
     );
     assert.equal(shellEntry.body.rule, "env-print");
     assert.match(shellEntry.body.fingerprint, /^[0-9a-f]{64}$/);
@@ -751,15 +751,15 @@ test("bridge-local denies post a sanitized /jev/deny-log to a live stub server",
   }
 });
 
-test("proxy denials do not post /jev/deny-log, and an unreachable proxy never blocks the guard", async () => {
+test("proxy denials do not post /witness/deny-log, and an unreachable proxy never blocks the guard", async () => {
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
-    if (String(url).endsWith("/jev/pre-execute")) {
+    if (String(url).endsWith("/witness/pre-execute")) {
       return new Response(JSON.stringify({ action: "deny", reason: "staged-lock: writes before approval" }), {
         status: 200,
       });
@@ -778,7 +778,7 @@ test("proxy denials do not post /jev/deny-log, and an unreachable proxy never bl
     assert.equal(outcome.kind, "deny", "the proxy verdict stays authoritative");
     await new Promise((resolve) => setTimeout(resolve, 30));
     assert.equal(
-      posted.some((item) => item.url.endsWith("/jev/deny-log")),
+      posted.some((item) => item.url.endsWith("/witness/deny-log")),
       false,
       "a proxy-sourced deny must not double-log",
     );

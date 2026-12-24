@@ -77,13 +77,13 @@ function main() {
   ] = process.argv.slice(2);
   if (!profilePath || !yamlDir || !baseURL || !outPath || !presetDir) {
     console.error(
-      "usage: jev-dsh-patch.mjs <cordis.patch.yml> <yaml-module-dir> <baseURL> <out.yml> <preset-dir> [preset] [jev-bridge.mjs] [control-token-file]",
+      "usage: witness-dsh-patch.mjs <cordis.patch.yml> <yaml-module-dir> <baseURL> <out.yml> <preset-dir> [preset] [witness-bridge.mjs] [control-token-file]",
     );
     process.exit(1);
   }
   if (!/^[a-z0-9][a-z0-9-]*$/.test(presetId)) {
     console.error(
-      "jev-dsh-patch: preset must be a preset id (lowercase letters, digits, hyphens)",
+      "witness-dsh-patch: preset must be a preset id (lowercase letters, digits, hyphens)",
     );
     process.exit(1);
   }
@@ -92,7 +92,7 @@ function main() {
   try {
     parsed = new URL(baseURL);
   } catch (err) {
-    console.error(`jev-dsh-patch: baseURL is not a URL: ${err.message}`);
+    console.error(`witness-dsh-patch: baseURL is not a URL: ${err.message}`);
     process.exit(1);
   }
   const loopback =
@@ -100,7 +100,7 @@ function main() {
     (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
   if (!loopback || parsed.username || parsed.password || parsed.pathname !== "/") {
     console.error(
-      "jev-dsh-patch: baseURL must be http://127.0.0.1:<port> or http://localhost:<port> with no path",
+      "witness-dsh-patch: baseURL must be http://127.0.0.1:<port> or http://localhost:<port> with no path",
     );
     process.exit(1);
   }
@@ -111,12 +111,12 @@ function main() {
       controlToken = readFileSync(controlTokenFile, "utf8").trim();
     } catch (err) {
       console.error(
-        `jev-dsh-patch: cannot read control token file ${controlTokenFile}: ${err.message}`,
+        `witness-dsh-patch: cannot read control token file ${controlTokenFile}: ${err.message}`,
       );
       process.exit(1);
     }
     if (!/^[A-Za-z0-9_-]{16,}$/.test(controlToken)) {
-      console.error("jev-dsh-patch: control token must be at least 16 URL-safe characters");
+      console.error("witness-dsh-patch: control token must be at least 16 URL-safe characters");
       process.exit(1);
     }
   }
@@ -126,7 +126,7 @@ function main() {
     YAML = require(yamlDir);
   } catch (err) {
     console.error(
-      `jev-dsh-patch: cannot load the profile yaml package at ${yamlDir} (${err.message}). Refusing a partial overlay.`,
+      `witness-dsh-patch: cannot load the profile yaml package at ${yamlDir} (${err.message}). Refusing a partial overlay.`,
     );
     process.exit(1);
   }
@@ -139,18 +139,18 @@ function main() {
   try {
     rows = YAML.parse(readFileSync(profilePath, "utf8"), { customTags: [jsTag] });
   } catch (err) {
-    console.error(`jev-dsh-patch: cannot parse ${profilePath}: ${err.message}`);
+    console.error(`witness-dsh-patch: cannot parse ${profilePath}: ${err.message}`);
     process.exit(1);
   }
   if (!Array.isArray(rows)) {
-    console.error("jev-dsh-patch: profile patch is not a list");
+    console.error("witness-dsh-patch: profile patch is not a list");
     process.exit(1);
   }
 
   const row = rows.find((item) => item && item.id === "llm-pi-ai");
   if (!row || !row.config || typeof row.config !== "object") {
     console.error(
-      "jev-dsh-patch: llm-pi-ai row is missing; refusing a partial overlay that Cordis would apply in place of the existing config",
+      "witness-dsh-patch: llm-pi-ai row is missing; refusing a partial overlay that Cordis would apply in place of the existing config",
     );
     process.exit(1);
   }
@@ -176,7 +176,7 @@ function main() {
   const tui = rows.find((item) => item && item.id === "dsh-tui");
   if (!tui || !tui.config || typeof tui.config !== "object") {
     console.error(
-      "jev-dsh-patch: dsh-tui row is missing; refusing an overlay that would replace it with a preset-only config",
+      "witness-dsh-patch: dsh-tui row is missing; refusing an overlay that would replace it with a preset-only config",
     );
     process.exit(1);
   }
@@ -205,7 +205,7 @@ function main() {
   // sibling of the lean directory. agent.cordis.yml is not modified.
   const bridge = bridgeFile(presetDir, bridgePath);
   const bridgeRow = {
-    id: "jev-bridge",
+    id: "witness-bridge",
     name: pathToFileURL(bridge).href,
     config: controlToken ? { baseURL, controlToken } : { baseURL },
   };
@@ -245,9 +245,9 @@ function bridgeFile(dir, explicit) {
   const path =
     explicit && String(explicit).trim()
       ? resolve(String(explicit))
-      : resolve(dir, "..", "jev-bridge.mjs");
+      : resolve(dir, "..", "witness-bridge.mjs");
   if (!existsSync(path)) {
-    console.error(`jev-dsh-patch: jev-bridge missing at ${path}`);
+    console.error(`witness-dsh-patch: witness-bridge missing at ${path}`);
     process.exit(1);
   }
   return path;
@@ -280,26 +280,26 @@ function presetInsert(YAML, jsTag, dir, id) {
     plugins = YAML.parse(readFileSync(pluginsPath, "utf8"), { customTags: [jsTag] });
   } catch (err) {
     console.error(
-      `jev-dsh-patch: cannot read preset ${id} from ${dir}: ${err.message}`,
+      `witness-dsh-patch: cannot read preset ${id} from ${dir}: ${err.message}`,
     );
     process.exit(1);
   }
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
-    console.error(`jev-dsh-patch: ${metaPath} must be a mapping`);
+    console.error(`witness-dsh-patch: ${metaPath} must be a mapping`);
     process.exit(1);
   }
   for (const key of ["name", "description"]) {
     if (typeof meta[key] !== "string" || meta[key].length === 0) {
-      console.error(`jev-dsh-patch: ${metaPath} ${key} must be a non-empty string`);
+      console.error(`witness-dsh-patch: ${metaPath} ${key} must be a non-empty string`);
       process.exit(1);
     }
   }
   if (typeof meta.order !== "number" || !Number.isInteger(meta.order)) {
-    console.error(`jev-dsh-patch: ${metaPath} order must be an integer`);
+    console.error(`witness-dsh-patch: ${metaPath} order must be an integer`);
     process.exit(1);
   }
   if (!Array.isArray(plugins) || plugins.length === 0) {
-    console.error(`jev-dsh-patch: ${pluginsPath} must be a non-empty plugin list`);
+    console.error(`witness-dsh-patch: ${pluginsPath} must be a non-empty plugin list`);
     process.exit(1);
   }
   return {

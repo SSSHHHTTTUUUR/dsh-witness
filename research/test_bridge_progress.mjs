@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createProgressDetector } from "../bridge/jev-progress.mjs";
+import { createProgressDetector } from "../bridge/witness-progress.mjs";
 
 function probe(command, text, exitCode = 0) {
   return {

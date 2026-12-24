@@ -2,10 +2,10 @@
 
 replay and self-check are deterministic and do not call a model. live starts
 four arms on the same tasks, model, and time budget. When OPENCODE_GO_API_KEY
-is unset, live reads ~/.config/dsh/opencode-go-api-key the same way dsh-jev
+is unset, live reads ~/.config/dsh/opencode-go-api-key the same way dsh-witness
 does and never prints the token.
 
-- direct: dsh with no jev-proxy and no Jev bridge. The overlay supplies the
+- direct: dsh with no witness-proxy and no Jev bridge. The overlay supplies the
   OpenCode Go catalog base URL.
 - transparent: the candidate proxy in shadow mode, workflow off, pin off, and
   no bridge. The hop still observes the body. It does not rewrite it.
@@ -82,7 +82,7 @@ def usage_sum(usage, key):
 def telemetry(rows):
     calls, checks, usage, models = {}, [], [], set()
     counts = collections.Counter()
-    jev_calls = errors = repeats = 0
+    witness_calls = errors = repeats = 0
     last = None
     sequence = []
     for row in rows:
@@ -95,8 +95,8 @@ def telemetry(rows):
             name = data["name"]
             counts[name] += 1
             sequence.append(name)
-            if str(name).startswith("jev_"):
-                jev_calls += 1
+            if str(name).startswith("witness_"):
+                witness_calls += 1
             args = arguments(data.get("arguments"))
             signature = (name, json.dumps(args, sort_keys=True, default=str))
             if signature == last:
@@ -119,7 +119,7 @@ def telemetry(rows):
             "cache_write_tokens": usage_sum(usage, "cacheWriteTokens"),
             "reasoning_tokens": usage_sum(usage, "reasoningTokens"),
             "reported_check_success": any(checks), "routes": sorted(models),
-            "jev_calls": jev_calls, "error_results": errors, "repeated_actions": repeats}
+            "witness_calls": witness_calls, "error_results": errors, "repeated_actions": repeats}
 
 
 def seed(task, cwd):
@@ -324,7 +324,7 @@ def trial(args, arm, task, tmp, key):
         return sum(values) if values and all(value is not None for value in values) else None
     notices = 0
     for path in logs:
-        notices += path.read_bytes().count(b"[jev]")
+        notices += path.read_bytes().count(b"[witness]")
     oracle = grade(task, cwd, final.get("text", ""), originals)
     return {"time_s":elapsed, "timeout":timed_out, "exit":exit_code,
             "model_confirmed":route_ok, "worker_tokens":summed("worker_tokens"),
@@ -335,7 +335,7 @@ def trial(args, arm, task, tmp, key):
             "tool_calls":summed("tool_calls"), "error_results":summed("error_results"),
             "repeated_actions":summed("repeated_actions"),
             "tool_sequence":[name for item in metrics for name in item["tool_sequence"]],
-            "jev_calls":summed("jev_calls"), "jev_notices":notices,
+            "witness_calls":summed("witness_calls"), "witness_notices":notices,
             "verification_coverage":int(any(m["reported_check_success"] for m in metrics)) if expected_check and metrics else None,
             "completed":finished, "oracle_pass":oracle, "premature_completion":finished and not oracle,
             "task_success":finished and oracle and route_ok, "routes":sorted(routes)}
@@ -387,7 +387,7 @@ def summarize(rows, labels):
             "reasoning_tokens":total("reasoning_tokens", group),
             "error_results":total("error_results", group),
             "repeated_actions":total("repeated_actions", group),
-            "judge_calls":total("jev_calls", group), "jev_notices":total("jev_notices", group)}
+            "judge_calls":total("witness_calls", group), "witness_notices":total("witness_notices", group)}
     return report
 
 
@@ -474,7 +474,7 @@ def self_check():
 def provider_key():
     """Return the OpenCode Go token without printing it.
 
-    The environment wins. Otherwise the same file dsh-jev reads is used.
+    The environment wins. Otherwise the same file dsh-witness reads is used.
     A missing credential is an empty string. A malformed one aborts before a run.
     """
     value = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
@@ -565,7 +565,7 @@ def main():
                                           "cache_read_tokens": None, "cache_write_tokens": None,
                                           "reasoning_tokens": None, "tool_calls": None,
                                           "error_results": None, "repeated_actions": None,
-                                          "tool_sequence": [], "jev_calls": None, "jev_notices": 0,
+                                          "tool_sequence": [], "witness_calls": None, "witness_notices": 0,
                                           "verification_coverage": None, "completed": False,
                                           "oracle_pass": False, "premature_completion": False,
                                           "task_success": False, "routes": [], "error": text}

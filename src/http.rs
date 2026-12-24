@@ -73,7 +73,7 @@ fn scope_part<'a>(
                 && values.next().is_none()
         })
         .map(Some)
-        .ok_or((StatusCode::BAD_REQUEST, "invalid Jev scope header"))
+        .ok_or((StatusCode::BAD_REQUEST, "invalid Witness scope header"))
 }
 
 impl FromRequestParts<Sessions> for ProxyApp {
@@ -83,15 +83,15 @@ impl FromRequestParts<Sessions> for ProxyApp {
         parts: &mut Parts,
         sessions: &Sessions,
     ) -> Result<Self, Self::Rejection> {
-        let session = scope_part(&parts.headers, "x-jev-session")?;
-        let agent = scope_part(&parts.headers, "x-jev-agent")?;
+        let session = scope_part(&parts.headers, "x-witness-session")?;
+        let agent = scope_part(&parts.headers, "x-witness-agent")?;
         let Some(session) = session else {
             return if agent.is_none() {
                 Ok(sessions.legacy.clone())
             } else {
                 Err((
                     StatusCode::BAD_REQUEST,
-                    "x-jev-agent requires x-jev-session",
+                    "x-witness-agent requires x-witness-session",
                 ))
             };
         };
@@ -104,7 +104,7 @@ impl FromRequestParts<Sessions> for ProxyApp {
         if scoped.len() >= 256 {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Jev scope capacity reached",
+                "Witness scope capacity reached",
             ));
         }
         let base = &sessions.legacy.inner;
@@ -135,7 +135,7 @@ struct Inner {
     request_meta: Mutex<RequestMeta>,
     /// Sanitized bridge/session metadata for the verdict log (version,
     /// model, compaction, active mode). Shared across scopes created from the
-    /// same proxy so `/jev/config` metadata reaches every session. Never used
+    /// same proxy so `/witness/config` metadata reaches every session. Never used
     /// for authorization.
     diagnostic_meta: Arc<Mutex<Option<Value>>>,
     /// Set once this request's upstream body has been inspected for `model`.
@@ -155,7 +155,7 @@ struct Inner {
     fallback_session: String,
     /// Out-of-context contract and shadow acceptance state (Stage 2B).
     goals: Mutex<crate::goals::GoalStore>,
-    /// `x-jev-session` / `x-jev-agent` for this scope. Empty on the legacy app.
+    /// `x-witness-session` / `x-witness-agent` for this scope. Empty on the legacy app.
     session_id: String,
     agent_id: String,
 }
@@ -185,7 +185,7 @@ impl ProxyApp {
         let egress = Egress::new(&settings.upstream_proxy)?;
         let log = open_log(&settings.verdicts_path);
         let fallback_session = format!(
-            "jev-proxy-{}-{}",
+            "witness-proxy-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -248,39 +248,39 @@ impl ProxyApp {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/health", get(health))
-            .route("/jev/config", get(jev_config))
-            .route("/jev/pre-execute", post(jev_pre_execute))
-            .route("/jev/triage", post(jev_triage))
-            .route("/jev/requirements", post(jev_requirements))
-            .route("/jev/plan", post(jev_plan))
-            .route("/jev/plan-review", post(jev_plan))
-            .route("/jev/course-check", post(jev_course_check))
-            .route("/jev/reaim", post(jev_reaim))
-            .route("/jev/consult", post(jev_consult))
+            .route("/witness/config", get(witness_config))
+            .route("/witness/pre-execute", post(witness_pre_execute))
+            .route("/witness/triage", post(witness_triage))
+            .route("/witness/requirements", post(witness_requirements))
+            .route("/witness/plan", post(witness_plan))
+            .route("/witness/plan-review", post(witness_plan))
+            .route("/witness/course-check", post(witness_course_check))
+            .route("/witness/reaim", post(witness_reaim))
+            .route("/witness/consult", post(witness_consult))
             // The decoded schema cap is about 121 KiB. JSON escaping can
             // nearly double it, so keep a bounded guard above the schema.
             .route(
-                "/jev/diagnose",
-                post(jev_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+                "/witness/diagnose",
+                post(witness_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
             )
-            .route("/jev/diagnostic-event", post(jev_diagnostic_event))
+            .route("/witness/diagnostic-event", post(witness_diagnostic_event))
             .route(
-                "/jev/contracts",
-                post(jev_contracts).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+                "/witness/contracts",
+                post(witness_contracts).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
             )
             .route(
-                "/jev/goals",
-                get(jev_goals_get)
-                    .post(jev_goals_post)
+                "/witness/goals",
+                get(witness_goals_get)
+                    .post(witness_goals_post)
                     .layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
             )
-            .route("/jev/text-review", post(jev_text_review))
-            .route("/jev/anti-slop", post(jev_anti_slop))
-            .route("/jev/post-execute", post(jev_post_execute))
-            .route("/jev/control", post(jev_control))
-            .route("/jev/release", post(jev_release))
-            .route("/jev/deny-log", post(jev_deny_log))
-            .route("/jev/approval-assess", post(jev_approval_assess))
+            .route("/witness/text-review", post(witness_text_review))
+            .route("/witness/anti-slop", post(witness_anti_slop))
+            .route("/witness/post-execute", post(witness_post_execute))
+            .route("/witness/control", post(witness_control))
+            .route("/witness/release", post(witness_release))
+            .route("/witness/deny-log", post(witness_deny_log))
+            .route("/witness/approval-assess", post(witness_approval_assess))
             .fallback(proxy)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
             .with_state(Sessions {
@@ -329,8 +329,8 @@ impl IntoResponse for JsonBody {
 
 async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
     let request_path = req.uri().path();
-    if request_path == "/jev" || request_path.starts_with("/jev/") {
-        return plain(StatusCode::NOT_FOUND, "unknown Jev endpoint");
+    if request_path == "/witness" || request_path.starts_with("/witness/") {
+        return plain(StatusCode::NOT_FOUND, "unknown Witness endpoint");
     }
     let method = req.method().clone();
     let path = req
@@ -565,13 +565,13 @@ async fn forward_request(
     let mut response = axum::response::Response::builder().status(status);
     if let Some(headers) = response.headers_mut() {
         for (name, value) in upstream_headers.iter() {
-            if name != "x-jev-model-pin" && forward_response_header(name) {
+            if name != "x-witness-model-pin" && forward_response_header(name) {
                 headers.append(name, value.clone());
             }
         }
     }
     if pin_warning {
-        response = response.header("x-jev-model-pin", "warn");
+        response = response.header("x-witness-model-pin", "warn");
     }
     Ok(response.body(body)?)
 }
@@ -801,9 +801,9 @@ fn forward_request_header(name: &HeaderName) -> bool {
             | "trailer"
             | "upgrade"
             | "keep-alive"
-            | "x-jev-session"
-            | "x-jev-agent"
-            | "x-jev-control-token"
+            | "x-witness-session"
+            | "x-witness-agent"
+            | "x-witness-control-token"
             | "authorization"
     )
 }
@@ -903,7 +903,7 @@ fn reject_unpinned_model(
         return Ok(false);
     }
     let message = format!(
-        "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go {}", app.inner.settings.worker_model
+        "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-witness route is opencode-go {}", app.inner.settings.worker_model
     );
     // The warn used to fire once per worker request (256 identical lines in
     // one morning). Log the first warn per scope and stay silent while the
@@ -922,7 +922,7 @@ fn reject_unpinned_model(
         _ => "warn",
     };
     if fresh {
-        eprintln!("jev-proxy: {message}");
+        eprintln!("witness-proxy: {message}");
         log_hook(
             app,
             "turn",
@@ -1215,7 +1215,7 @@ struct LogLine<'a> {
     profile: Option<String>,
     /// Rule id of the deny (design E): fetch-to-shell, secret-path,
     /// forced-removal, env-print, history-rewrite, blocked-command,
-    /// staged-lock, scope-match, jev-assess. Serialized only when present.
+    /// staged-lock, scope-match, witness-assess. Serialized only when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<&'a str>,
     /// local | config | jev | approval-assist. Serialized only when present.
@@ -1227,7 +1227,7 @@ struct LogLine<'a> {
     /// End-to-end id linking trigger, request, verdict and delivery trace.
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_id: Option<&'a str>,
-    /// Shadow acceptance comparison computed by `attest-core` (Stage 2B).
+    /// Shadow acceptance comparison computed by `witness-core` (Stage 2B).
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
     /// Scrubbed adapter/evaluation error when shadow acceptance failed safely.
@@ -1252,8 +1252,8 @@ fn proxy_revision() -> &'static str {
     static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     REVISION
         .get_or_init(|| {
-            let runtime = std::env::var("JEV_PROXY_REVISION").ok();
-            resolve_proxy_revision(runtime.as_deref(), option_env!("JEV_PROXY_REVISION"))
+            let runtime = std::env::var("WITNESS_PROXY_REVISION").ok();
+            resolve_proxy_revision(runtime.as_deref(), option_env!("WITNESS_PROXY_REVISION"))
         })
         .as_str()
 }
@@ -1278,7 +1278,7 @@ fn store_diagnostic_meta(inner: &Inner, value: &Value) {
 }
 
 fn store_meta_header(inner: &Inner, headers: &HeaderMap) {
-    let Some(value) = headers.get("x-jev-bridge-meta") else {
+    let Some(value) = headers.get("x-witness-bridge-meta") else {
         return;
     };
     let Ok(text) = value.to_str() else {
@@ -1293,7 +1293,7 @@ fn store_meta_header(inner: &Inner, headers: &HeaderMap) {
 }
 
 // Diagnostic decisions never enter the authorization path or overwrite workflow approvals.
-async fn jev_diagnose(
+async fn witness_diagnose(
     app: ProxyApp,
     headers: HeaderMap,
     Json(input): Json<Value>,
@@ -1423,7 +1423,7 @@ async fn jev_diagnose(
     Json(result).into_response()
 }
 
-async fn jev_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse {
+async fn witness_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse {
     store_meta_header(&app.inner, &headers);
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
@@ -1477,7 +1477,7 @@ fn valid_event_token(value: &str, max: usize, colon: bool) -> bool {
         })
 }
 
-async fn jev_diagnostic_event(
+async fn witness_diagnostic_event(
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<DiagnosticEventBody>,
@@ -1596,7 +1596,7 @@ fn parse_run_check_args(args: &Value) -> Option<(String, Vec<String>, String)> {
     Some((program.to_string(), parsed, workdir.to_string()))
 }
 
-async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoResponse {
+async fn witness_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoResponse {
     let mut paths = req.paths;
     if !req.path.trim().is_empty() {
         paths.push(req.path.trim().to_string());
@@ -1683,7 +1683,7 @@ struct TriageBody {
     workspace: String,
 }
 
-async fn jev_triage(app: ProxyApp, Json(req): Json<TriageBody>) -> axum::response::Response {
+async fn witness_triage(app: ProxyApp, Json(req): Json<TriageBody>) -> axum::response::Response {
     if req.task_summary.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "task_summary must not be empty").into_response();
     }
@@ -1754,7 +1754,7 @@ async fn jev_triage(app: ProxyApp, Json(req): Json<TriageBody>) -> axum::respons
         "judge",
         &feedback,
         "",
-        "jev_triage",
+        "witness_triage",
         0.0,
         0.0,
         0.0,
@@ -1779,7 +1779,7 @@ struct CourseCheckBody {
     workspace: String,
 }
 
-async fn jev_course_check(
+async fn witness_course_check(
     app: ProxyApp,
     Json(req): Json<CourseCheckBody>,
 ) -> axum::response::Response {
@@ -1829,7 +1829,7 @@ async fn jev_course_check(
                     None
                 } else {
                     Some(format!(
-                        "Off course per jev_course_check: {feedback}. Re-read the approved plan and take the next planned step, or call jev_reaim if the goal itself has changed."
+                        "Off course per witness_course_check: {feedback}. Re-read the approved plan and take the next planned step, or call witness_reaim if the goal itself has changed."
                     ))
                 };
                 (aligned, feedback, steer, stage)
@@ -1853,7 +1853,7 @@ async fn jev_course_check(
         "judge",
         &feedback,
         "",
-        "jev_course_check",
+        "witness_course_check",
         0.0,
         if aligned { 0.0 } else { 1.0 },
         0.0,
@@ -1876,7 +1876,7 @@ struct ReaimBody {
     reason: String,
 }
 
-async fn jev_reaim(app: ProxyApp, Json(req): Json<ReaimBody>) -> axum::response::Response {
+async fn witness_reaim(app: ProxyApp, Json(req): Json<ReaimBody>) -> axum::response::Response {
     if req.new_goal.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "new_goal must not be empty").into_response();
     }
@@ -1915,7 +1915,7 @@ async fn jev_reaim(app: ProxyApp, Json(req): Json<ReaimBody>) -> axum::response:
         "local",
         &logged,
         "",
-        "jev_reaim",
+        "witness_reaim",
         0.0,
         0.0,
         0.0,
@@ -1941,9 +1941,9 @@ struct ConsultBody {
     context: String,
 }
 
-async fn jev_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::response::Response {
+async fn witness_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::response::Response {
     if !app.inner.settings.enable_consult_tool {
-        return (StatusCode::FORBIDDEN, "jev_consult is disabled").into_response();
+        return (StatusCode::FORBIDDEN, "witness_consult is disabled").into_response();
     }
     let kind = req.kind.trim().to_ascii_lowercase();
     if !matches!(kind.as_str(), "choice" | "score" | "boolean") {
@@ -1993,7 +1993,7 @@ async fn jev_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::respo
     };
     log_hook(
         &app,
-        "jev-tool",
+        "witness-tool",
         "consult",
         &kind,
         "consult",
@@ -2005,7 +2005,7 @@ async fn jev_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::respo
         "jev",
         &reason,
         "",
-        "jev_consult",
+        "witness_consult",
         0.0,
         0.0,
         0.0,
@@ -2085,7 +2085,7 @@ async fn doc_review(
     };
     log_hook(
         app,
-        "jev-tool",
+        "witness-tool",
         checkpoint,
         &verdict,
         checkpoint,
@@ -2094,9 +2094,9 @@ async fn doc_review(
         &summary,
         "",
         if part == "text" {
-            "jev_text_review"
+            "witness_text_review"
         } else {
-            "jev_anti_slop"
+            "witness_anti_slop"
         },
         0.0,
         0.0,
@@ -2111,14 +2111,17 @@ async fn doc_review(
     .into_response()
 }
 
-async fn jev_text_review(
+async fn witness_text_review(
     app: ProxyApp,
     Json(req): Json<DocReviewBody>,
 ) -> axum::response::Response {
     doc_review(&app, req, "text", "text-review").await
 }
 
-async fn jev_anti_slop(app: ProxyApp, Json(req): Json<DocReviewBody>) -> axum::response::Response {
+async fn witness_anti_slop(
+    app: ProxyApp,
+    Json(req): Json<DocReviewBody>,
+) -> axum::response::Response {
     doc_review(&app, req, "slop", "anti-slop").await
 }
 
@@ -2145,7 +2148,7 @@ struct RequirementsBody {
     text: String,
 }
 
-async fn jev_requirements(
+async fn witness_requirements(
     app: ProxyApp,
     Json(req): Json<RequirementsBody>,
 ) -> axum::response::Response {
@@ -2224,7 +2227,7 @@ struct PlanBody {
     plan: String,
 }
 
-async fn jev_plan(app: ProxyApp, Json(req): Json<PlanBody>) -> axum::response::Response {
+async fn witness_plan(app: ProxyApp, Json(req): Json<PlanBody>) -> axum::response::Response {
     if req.plan.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "plan must not be empty").into_response();
     }
@@ -2247,7 +2250,7 @@ async fn jev_plan(app: ProxyApp, Json(req): Json<PlanBody>) -> axum::response::R
             return (
                 StatusCode::CONFLICT,
                 format!(
-                    "plan review requires stage plan and approved requirements (current stage: {}). Submit jev_requirements first and wait for stage plan.",
+                    "plan review requires stage plan and approved requirements (current stage: {}). Submit witness_requirements first and wait for stage plan.",
                     stage.as_str()
                 ),
             )
@@ -2350,7 +2353,7 @@ struct PostExecBody {
     signal: Option<String>,
 }
 
-async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl IntoResponse {
+async fn witness_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl IntoResponse {
     let raw_stop = req.raw.eq_ignore_ascii_case("stop");
     let is_check = check::is_check_tool(&req.tool) || req.check_id.is_some();
     let update = {
@@ -2451,7 +2454,7 @@ struct ControlBody {
     command: String,
 }
 
-async fn jev_control(
+async fn witness_control(
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<ControlBody>,
@@ -2460,7 +2463,7 @@ async fn jev_control(
         if !control_authorized(&headers, expected) {
             return (
                 StatusCode::FORBIDDEN,
-                "missing or invalid x-jev-control-token",
+                "missing or invalid x-witness-control-token",
             )
                 .into_response();
         }
@@ -2500,10 +2503,13 @@ async fn jev_control(
 
 /// Drop one disposed session when it cannot still be holding a plan or a
 /// pending verification. A dirty scope, a non-idle stage, or a pending note
-/// stays until `/jev reset` or process exit. The legacy app is never removed.
+/// stays until `/witness reset` or process exit. The legacy app is never removed.
 /// Evicting an in-progress scope would let the next request with the same
 /// session id start over and forget an approved plan.
-async fn jev_release(State(sessions): State<Sessions>, app: ProxyApp) -> axum::response::Response {
+async fn witness_release(
+    State(sessions): State<Sessions>,
+    app: ProxyApp,
+) -> axum::response::Response {
     if app.inner.session_id.is_empty() {
         return Json(json!({"released": false, "reason": "legacy"})).into_response();
     }
@@ -2580,7 +2586,7 @@ const DENY_LOG_RULES: [&str; 14] = [
     "blocked-command",
     "staged-lock",
     "scope-match",
-    "jev-assess",
+    "witness-assess",
 ];
 
 fn bounded_id(value: &str) -> bool {
@@ -2614,7 +2620,7 @@ fn validate_deny_log(req: &DenyLogBody) -> Result<(), &'static str> {
     Ok(())
 }
 
-async fn jev_deny_log(
+async fn witness_deny_log(
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<DenyLogBody>,
@@ -2623,7 +2629,7 @@ async fn jev_deny_log(
         if !control_authorized(&headers, expected) {
             return (
                 StatusCode::FORBIDDEN,
-                "missing or invalid x-jev-control-token",
+                "missing or invalid x-witness-control-token",
             )
                 .into_response();
         }
@@ -2691,7 +2697,7 @@ async fn jev_deny_log(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `/jev/approval-assess` (design C3): the bridge's sanitized escalation
+/// `/witness/approval-assess` (design C3): the bridge's sanitized escalation
 /// payload. Deterministic first: a write whose every resolved target falls
 /// under a configured scope root matches without the judge. Everything
 /// else (partially in scope, or a delete/exec class) goes to the judge as
@@ -2740,7 +2746,7 @@ fn validate_approval_assess(req: &ApprovalAssessBody) -> Result<(), &'static str
     Ok(())
 }
 
-async fn jev_approval_assess(
+async fn witness_approval_assess(
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<ApprovalAssessBody>,
@@ -2749,7 +2755,7 @@ async fn jev_approval_assess(
         if !control_authorized(&headers, expected) {
             return (
                 StatusCode::FORBIDDEN,
-                "missing or invalid x-jev-control-token",
+                "missing or invalid x-witness-control-token",
             )
                 .into_response();
         }
@@ -2839,7 +2845,7 @@ async fn jev_approval_assess(
                 0.0,
                 0.0,
                 VerdictFields {
-                    policy: Some("jev-assess"),
+                    policy: Some("witness-assess"),
                     authorization_source: Some("jev"),
                     ..VerdictFields::default()
                 },
@@ -2863,7 +2869,7 @@ async fn jev_approval_assess(
                 0.0,
                 0.0,
                 VerdictFields {
-                    policy: Some("jev-assess"),
+                    policy: Some("witness-assess"),
                     authorization_source: Some("jev"),
                     fallback: Some("next-on-unavailable"),
                     diagnostic_id: None,
@@ -2884,7 +2890,7 @@ async fn jev_approval_assess(
 /// token prefix through timing.
 fn control_authorized(headers: &HeaderMap, expected: &str) -> bool {
     let provided = headers
-        .get("x-jev-control-token")
+        .get("x-witness-control-token")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2924,7 +2930,7 @@ fn check_scoped_control(
             return Err(Box::new(
                 (
                     StatusCode::FORBIDDEN,
-                    "missing or invalid x-jev-control-token",
+                    "missing or invalid x-witness-control-token",
                 )
                     .into_response(),
             ));
@@ -2943,16 +2949,16 @@ fn check_scoped_control(
 }
 
 /// Orchestrator/harness path for registering or amending an explicit contract.
-/// Requires a single `x-jev-contract-role: orchestrator` header (rejecting
+/// Requires a single `x-witness-contract-role: orchestrator` header (rejecting
 /// missing, duplicate, worker, or unknown roles with 403), and removing or
 /// weakening existing blocking obligations requires explicit `allow_weaken: true`.
 ///
 /// Stage 2B note (shadow-only): `control_token` is still shared with bridge
-/// worker calls, so `x-jev-contract-role` guards against accidental misuse
+/// worker calls, so `x-witness-contract-role` guards against accidental misuse
 /// rather than a hostile caller holding `control_token`. A separate
 /// orchestrator-only token is required before enforcing contracts beyond
 /// shadow mode.
-async fn jev_contracts(
+async fn witness_contracts(
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<crate::goals::ContractRequest>,
@@ -2960,7 +2966,7 @@ async fn jev_contracts(
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
     }
-    let mut roles = headers.get_all("x-jev-contract-role").iter();
+    let mut roles = headers.get_all("x-witness-contract-role").iter();
     let role = match (roles.next(), roles.next()) {
         (Some(v), None) => v.to_str().ok().map(str::trim).unwrap_or(""),
         _ => "",
@@ -2968,7 +2974,7 @@ async fn jev_contracts(
     if !role.eq_ignore_ascii_case("orchestrator") {
         return (
             StatusCode::FORBIDDEN,
-            "contract writes require a single x-jev-contract-role: orchestrator header",
+            "contract writes require a single x-witness-contract-role: orchestrator header",
         )
             .into_response();
     }
@@ -2984,7 +2990,7 @@ async fn jev_contracts(
 }
 
 /// Read-only goal snapshot / delta endpoint (0 upstream LLM calls).
-async fn jev_goals_get(
+async fn witness_goals_get(
     app: ProxyApp,
     headers: HeaderMap,
     Query(req): Query<crate::goals::GoalsRequest>,
@@ -2997,7 +3003,7 @@ async fn jev_goals_get(
 }
 
 /// Read-only goal snapshot / delta endpoint accepting optional JSON body (0 upstream LLM calls).
-async fn jev_goals_post(
+async fn witness_goals_post(
     app: ProxyApp,
     headers: HeaderMap,
     body: Bytes,
@@ -3094,7 +3100,7 @@ fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
             eprintln!(
-                "jev-proxy: could not create {}; verdicts will not be logged",
+                "witness-proxy: could not create {}; verdicts will not be logged",
                 parent.display()
             );
             return None;
@@ -3124,7 +3130,7 @@ fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
         }
         Err(err) => {
             eprintln!(
-                "jev-proxy: could not open {} ({err}); verdicts will not be logged",
+                "witness-proxy: could not open {} ({err}); verdicts will not be logged",
                 path.display()
             );
             None

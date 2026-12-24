@@ -1,5 +1,5 @@
 //! Thin adapter converting Stage 1 `diagnostics::Evidence` wire payloads
-//! into pure `attest_core::EvidenceStore` inputs for offline replay.
+//! into pure `witness_core::EvidenceStore` inputs for offline replay.
 //!
 //! IMPORTANT: Stage 1 wire `diagnostics::Evidence` does not carry `task_id`
 //! or `session_id`. Callers MUST guarantee that every entry in
@@ -9,16 +9,16 @@
 //! missing values fail closed.
 //!
 //! Shared wire adapter converting Stage 1 `diagnostics::Evidence` payloads
-//! into pure `attest_core::EvidenceStore` inputs for offline replay and
+//! into pure `witness_core::EvidenceStore` inputs for offline replay and
 //! Stage 2B shadow evaluation.
 
 use crate::diagnostics::Evidence;
-use attest_core::{
+use serde_json::Value;
+use std::collections::BTreeSet;
+use witness_core::{
     Assumption, CheckRecord, EditSummaryRecord, EvidencePhase, EvidenceStore, Freshness,
     LogReadRecord, UnstructuredRecord, VerificationScope,
 };
-use serde_json::Value;
-use std::collections::BTreeSet;
 
 fn is_edit_tool(tool_lower: &str) -> bool {
     matches!(
@@ -77,7 +77,7 @@ fn log_read_freshness(entry: &Evidence) -> Freshness {
 
 /// Convert Stage 1 wire `Evidence` JSON entries (validated against
 /// `diagnostics::Evidence`'s `#[serde(deny_unknown_fields)]` schema and Stage 1
-/// enum/bounds rules) into an `attest_core::EvidenceStore`.
+/// enum/bounds rules) into an `witness_core::EvidenceStore`.
 pub fn evidence_store_from_wire(
     wire_evidence: &[Value],
     task_id: &str,
@@ -95,7 +95,7 @@ pub fn evidence_store_from_wire(
 }
 
 /// Shared converter used by both offline replay (`evidence_store_from_wire`)
-/// and Stage 2B shadow evaluation in `/jev/diagnose`.
+/// and Stage 2B shadow evaluation in `/witness/diagnose`.
 pub(crate) fn evidence_store_from_diagnostics(
     entries: &[Evidence],
     task_id: &str,
@@ -117,7 +117,7 @@ pub(crate) fn evidence_store_from_diagnostics(
             || entry.id.len() > 128
             || entry.tool.len() > 128
             || entry.text.len() > 2000
-            || entry.tool.starts_with("jev_")
+            || entry.tool.starts_with("witness_")
             || !seen_ids.insert(entry.id.clone())
             || !valid_status(entry.status.as_deref())
         {

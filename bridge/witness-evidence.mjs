@@ -256,8 +256,8 @@ export function selectEvidence(task, items = [], kind = "acceptance") {
 
 const MAX_CHECKPOINT = 192 * 1024;
 function location(headers, create = false) {
-  const dir = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  const session = headers?.["x-jev-session"], agent = headers?.["x-jev-agent"];
+  const dir = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  const session = headers?.["x-witness-session"], agent = headers?.["x-witness-agent"];
   if (!dir || !isAbsolute(dir) || !session || !agent) return null;
   if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = lstatSync(dir);
@@ -1742,7 +1742,7 @@ export function serializeWireEvidence(entries, scrub = (value) => String(value ?
     if (!normalized) continue;
     const cleanId = scrubClip(scrub, normalized.id, WIRE_LIMITS.idBytes);
     const cleanTool = scrubClip(scrub, normalized.tool, WIRE_LIMITS.toolBytes);
-    if (!cleanId.trim() || !cleanTool.trim() || cleanTool.startsWith("jev_") || seenIds.has(cleanId)) continue;
+    if (!cleanId.trim() || !cleanTool.trim() || cleanTool.startsWith("witness_") || seenIds.has(cleanId)) continue;
     const textCap = Math.min(WIRE_LIMITS.textBytes, remainingText);
     const scrubbedText = scrub(normalized.text);
     const cleanText = clipExcerpt(scrubbedText, textCap);

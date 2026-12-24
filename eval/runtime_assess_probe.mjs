@@ -13,11 +13,11 @@ import { join } from "node:path";
 
 const proxyBin = process.argv[2];
 if (!proxyBin) {
-  console.error("usage: runtime_assess_probe.mjs <jev-proxy>");
+  console.error("usage: runtime_assess_probe.mjs <witness-proxy>");
   process.exit(2);
 }
 
-const root = mkdtempSync(join(tmpdir(), "jev-assess-"));
+const root = mkdtempSync(join(tmpdir(), "witness-assess-"));
 const state = join(root, "state");
 const scopeRoot = join(root, "scope");
 mkdirSync(state, { recursive: true });
@@ -86,25 +86,25 @@ const post = (path, body, withToken) =>
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(withToken ? { "x-jev-control-token": token } : {}),
+      ...(withToken ? { "x-witness-control-token": token } : {}),
     },
     body: JSON.stringify(body),
   });
 
-const configResponse = await fetch(`${base}/jev/config`);
+const configResponse = await fetch(`${base}/witness/config`);
 const config = await configResponse.json();
 
-const noToken = await post("/jev/approval-assess", { tool: "bash", operation_class: "write", targets: [`${scopeRoot}/x`], scope_roots: [scopeRoot] }, false);
+const noToken = await post("/witness/approval-assess", { tool: "bash", operation_class: "write", targets: [`${scopeRoot}/x`], scope_roots: [scopeRoot] }, false);
 
 const scopeMatch = await post(
-  "/jev/approval-assess",
+  "/witness/approval-assess",
   { tool: "bash", operation_class: "write", targets: [`${scopeRoot}/a`, `${scopeRoot}/b`], scope_roots: [scopeRoot] },
   true,
 );
 const scopeMatchBody = await scopeMatch.json();
 
 const deleteClass = await post(
-  "/jev/approval-assess",
+  "/witness/approval-assess",
   { tool: "bash", operation_class: "delete", targets: [`${scopeRoot}/old.bin`], scope_roots: [scopeRoot] },
   true,
 );
@@ -115,7 +115,7 @@ upstream.close();
 
 const rows = [];
 try {
-  for (const line of readFileSync(join(state, "jev-proxy/verdicts.jsonl"), "utf8").split("\n")) {
+  for (const line of readFileSync(join(state, "witness-proxy/verdicts.jsonl"), "utf8").split("\n")) {
     if (line.trim()) rows.push(JSON.parse(line));
   }
 } catch {}

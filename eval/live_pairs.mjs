@@ -10,11 +10,11 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 delete process.env.DSH_TUI_BACKEND;
-delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
+delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
 
 const model = "deepseek-v4.1-flash";
-const files = ["../target/release/jev-proxy", "../bridge/jev-bridge.mjs",
-  "../bridge/jev-evidence.mjs", "../bridge/jev-progress.mjs"].map(p => fileURLToPath(new URL(p, import.meta.url)));
+const files = ["../target/release/witness-proxy", "../bridge/witness-bridge.mjs",
+  "../bridge/witness-evidence.mjs", "../bridge/witness-progress.mjs"].map(p => fileURLToPath(new URL(p, import.meta.url)));
 const fingerprint = () => files.map(p => createHash("sha256").update(readFileSync(p)).digest("hex"));
 let initial, apply, scopeHeadersFromAgent;
 const split = process.argv[2];
@@ -80,7 +80,7 @@ async function trial(n, seed, repeat, treatment) {
   const task = fixture(n, seed);
   const row = { split, n, seed, reasoning: pilot ? "default" : "none", complex: task.complex, repeat, treatment, sha256: initial,
     diagnostics: [], worker: [], notices: 0, blocked: false };
-  const dir = mkdtempSync(join(tmpdir(), "jev-pair-"));
+  const dir = mkdtempSync(join(tmpdir(), "witness-pair-"));
   const token = randomUUID();
   const nativeFetch = globalThis.fetch;
   let proxy, log = "";
@@ -104,7 +104,7 @@ expected_worker_model = "${model}"
       .find((path) => existsSync(path));
     proxy = spawn(loader || files[0], loader ? args : args.slice(1),
     { cwd: dir, stdio: ["ignore", "ignore", "pipe"], env: {
-      HOME: dir, XDG_STATE_HOME: dir, JEV_EVAL_USAGE: "1",
+      HOME: dir, XDG_STATE_HOME: dir, WITNESS_EVAL_USAGE: "1",
       OPENCODE_GO_API_KEY: secret("opencode-go"), OPENROUTER_API_KEY: secret("openrouter"),
     } });
     proxy.stderr.setEncoding("utf8").on("data", chunk => { log += chunk; });
@@ -117,7 +117,7 @@ expected_worker_model = "${model}"
     globalThis.fetch = async (url, opts) => {
       assert.equal(new URL(url).origin, baseURL);
       const response = await nativeFetch(url, { ...opts, redirect: "error" });
-      if (new URL(url).pathname === "/jev/diagnose") {
+      if (new URL(url).pathname === "/witness/diagnose") {
         const { kind, evidence } = JSON.parse(opts.body);
         const { status, classification, items } = await response.clone().json();
         const itemStatuses = kind === "acceptance" ? items?.map(item => item.status) : undefined;
@@ -137,7 +137,7 @@ expected_worker_model = "${model}"
       const incoming = step === 1 ? [{ source: { kind: "user" }, content: task.goal }] : [];
       const decision = await hook("agent/pre-step", { agent, messages: incoming, step },
         () => ({ kind: "enter", messages: incoming }));
-      for (const note of decision.messages.filter(m => m.source.kind === "jev-bridge")) {
+      for (const note of decision.messages.filter(m => m.source.kind === "witness-bridge")) {
         row.notices++;
         messages.push({ role: "user", content: note.content[0].text });
       }
@@ -179,7 +179,7 @@ expected_worker_model = "${model}"
       let review = "";
       if (step === 1 && followup && treatment) {
         checkingDraft = true;
-        const outcome = await tools.get("jev_acceptance").execute({}, { agent });
+        const outcome = await tools.get("witness_acceptance").execute({}, { agent });
         checkingDraft = false;
         row.review = { status: outcome.verdict, items: outcome.findings.length };
         if (["pass", "incomplete"].includes(outcome.verdict)) {
@@ -204,7 +204,7 @@ expected_worker_model = "${model}"
       await closed;
     }
     rmSync(dir, { recursive: true, force: true });
-    row.usage = log.split("\n").filter(s => s.startsWith("JEV_EVAL_USAGE ")).map(s => JSON.parse(s.slice(15)));
+    row.usage = log.split("\n").filter(s => s.startsWith("WITNESS_EVAL_USAGE ")).map(s => JSON.parse(s.slice(15)));
     console.log(JSON.stringify(row));
   }
 }

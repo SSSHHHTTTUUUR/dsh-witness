@@ -282,7 +282,7 @@ pub struct FileConfig {
     /// available for A/B comparison.
     #[serde(default)]
     pub experimental_review: bool,
-    /// In `staged`, block edit/write/mutating bash until `jev_plan_review` is approved.
+    /// In `staged`, block edit/write/mutating bash until `witness_plan_review` is approved.
     #[serde(default = "default_require_plan")]
     pub require_plan_before_write: bool,
     /// Consecutive raw `stop` signals before a course note ignores cooldown.
@@ -291,18 +291,18 @@ pub struct FileConfig {
     /// Per-turn background judging. Off by default: worker chat/SSE requests
     /// stream through without a Jev call on every turn. Deterministic checks
     /// (loop_repeat, policy hits, and the model-pin warning) stay on, and a
-    /// final stop is never rewritten. The discrete `jev_*` tools call Jev on
+    /// final stop is never rewritten. The discrete `witness_*` tools call Jev on
     /// demand instead.
     #[serde(default = "default_per_turn_judge")]
     pub per_turn_judge: bool,
-    /// Serve `/jev/consult` and let the bridge register `jev_consult`.
+    /// Serve `/witness/consult` and let the bridge register `witness_consult`.
     #[serde(default = "default_enable_consult_tool")]
     pub enable_consult_tool: bool,
-    /// Serve `/jev/text-review` and `/jev/anti-slop` so the bridge can
+    /// Serve `/witness/text-review` and `/witness/anti-slop` so the bridge can
     /// register the document tools. Off keeps the lean toolset compact.
     #[serde(default = "default_enable_doc_tools")]
     pub enable_doc_tools: bool,
-    /// In `execute`, nudge a `jev_course_check` call after this many tool
+    /// In `execute`, nudge a `witness_course_check` call after this many tool
     /// steps without one. 0 disables the nudge.
     #[serde(default = "default_course_check_interval_turns")]
     pub course_check_interval_turns: u32,
@@ -333,8 +333,8 @@ pub struct FileConfig {
     #[serde(default, rename = "guard_timeout_ms")]
     pub _legacy_guard_timeout_ms: Option<u64>,
     #[doc(hidden)]
-    #[serde(default, rename = "enable_jev_tool")]
-    pub _legacy_enable_jev_tool: Option<bool>,
+    #[serde(default, rename = "enable_witness_tool")]
+    pub _legacy_enable_witness_tool: Option<bool>,
 }
 
 fn default_listen() -> String {
@@ -458,7 +458,7 @@ impl Default for FileConfig {
             _legacy_pre_exec_bash_read: None,
             _legacy_guard_fallback: None,
             _legacy_guard_timeout_ms: None,
-            _legacy_enable_jev_tool: None,
+            _legacy_enable_witness_tool: None,
         }
     }
 }
@@ -514,7 +514,9 @@ where
             "--config" => cli.config = Some(PathBuf::from(value)),
             "--port-file" => cli.port_file = Some(PathBuf::from(value)),
             "--control-token-file" => cli.control_token_file = Some(PathBuf::from(value)),
-            "--mode" => return Err("mode is read from jev.toml, not the command line".to_string()),
+            "--mode" => {
+                return Err("mode is read from witness.toml, not the command line".to_string())
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -522,15 +524,15 @@ where
 }
 
 pub const USAGE: &str = "\
-jev-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
-          [--config ~/.config/dsh/jev.toml] [--port-file PATH]
+witness-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
+          [--config ~/.config/dsh/witness.toml] [--port-file PATH]
           [--control-token-file PATH]
 
 Mode is shadow, advisory, or enforce in the config file. API keys are
 OPENCODE_GO_API_KEY (always, for worker traffic) and OPENROUTER_API_KEY
 (only for the legacy openrouter route, openrouter_fallback, or slash model
-ids). When a control token file is supplied, POST /jev/control requires the
-matching x-jev-control-token header.
+ids). When a control token file is supplied, POST /witness/control requires the
+matching x-witness-control-token header.
 ";
 
 #[derive(Debug, Clone)]
@@ -864,7 +866,7 @@ impl Settings {
             openrouter_origin: "http://127.0.0.1:9".to_string(),
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
-            verdicts_path: std::env::temp_dir().join("jev-proxy-test-verdicts.jsonl"),
+            verdicts_path: std::env::temp_dir().join("witness-proxy-test-verdicts.jsonl"),
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
             control_token: None,
@@ -926,21 +928,21 @@ pub fn write_template(path: &Path) -> anyhow::Result<()> {
 pub fn default_config_path() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return Ok(PathBuf::from(xdg).join("dsh/jev.toml"));
+            return Ok(PathBuf::from(xdg).join("dsh/witness.toml"));
         }
     }
-    Ok(home_dir()?.join(".config/dsh/jev.toml"))
+    Ok(home_dir()?.join(".config/dsh/witness.toml"))
 }
 
 fn default_verdicts_path() -> PathBuf {
     if let Some(dir) = env::var_os("XDG_STATE_HOME") {
         if !dir.is_empty() {
-            return PathBuf::from(dir).join("jev-proxy/verdicts.jsonl");
+            return PathBuf::from(dir).join("witness-proxy/verdicts.jsonl");
         }
     }
     home_dir()
-        .map(|home| home.join(".local/state/jev-proxy/verdicts.jsonl"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/jev-proxy-verdicts.jsonl"))
+        .map(|home| home.join(".local/state/witness-proxy/verdicts.jsonl"))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/witness-proxy-verdicts.jsonl"))
 }
 
 fn home_dir() -> anyhow::Result<PathBuf> {
@@ -956,7 +958,7 @@ pub fn parse_loopback(listen: &str) -> anyhow::Result<SocketAddr> {
         .with_context(|| format!("listen address {listen} is not host:port"))?;
     if !addr.ip().is_loopback() {
         anyhow::bail!(
-            "listen address {listen} is not loopback; jev-proxy refuses other interfaces"
+            "listen address {listen} is not loopback; witness-proxy refuses other interfaces"
         );
     }
     Ok(addr)
@@ -993,7 +995,7 @@ mod tests {
 
     #[test]
     fn optional_live_config_parses() {
-        let Some(path) = std::env::var_os("JEV_LIVE_CONFIG") else {
+        let Some(path) = std::env::var_os("WITNESS_LIVE_CONFIG") else {
             return;
         };
         let text = std::fs::read_to_string(path).unwrap();
@@ -1015,9 +1017,10 @@ mod tests {
 
     #[test]
     fn legacy_template_keys_load_through_load_or_create_and_settings() {
-        let dir = std::env::temp_dir().join(format!("jev-proxy-legacy-cfg-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("witness-proxy-legacy-cfg-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("jev.toml");
+        let path = dir.join("witness.toml");
         fs::write(
             &path,
             r#"
@@ -1027,7 +1030,7 @@ model = "typesafe/jev-1.14"
 pre_exec_bash_read = "warn"
 guard_fallback = "fail_open"
 guard_timeout_ms = 2000
-enable_jev_tool = true
+enable_witness_tool = true
 "#,
         )
         .unwrap();
@@ -1051,7 +1054,7 @@ enable_jev_tool = true
 
     #[test]
     fn control_token_file_is_read_and_empty_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("jev-proxy-token-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("witness-proxy-token-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("control-token");
@@ -1089,8 +1092,8 @@ enable_jev_tool = true
 
     #[test]
     fn mode_is_not_a_cli_flag() {
-        let err = parse_cli(["jev-proxy", "--mode", "enforce"]).unwrap_err();
-        assert!(err.contains("jev.toml"));
+        let err = parse_cli(["witness-proxy", "--mode", "enforce"]).unwrap_err();
+        assert!(err.contains("witness.toml"));
     }
 
     #[test]
@@ -1238,10 +1241,10 @@ enable_jev_tool = true
 
     #[test]
     fn template_roundtrip_creates_shadow() {
-        let dir = std::env::temp_dir().join(format!("jev-proxy-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("witness-proxy-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("jev.toml");
+        let path = dir.join("witness.toml");
         let cfg = load_or_create(&path).unwrap();
         assert_eq!(cfg.mode, Mode::Shadow);
         assert!(cfg.model.is_none());
@@ -1375,12 +1378,12 @@ enable_jev_tool = true
         );
 
         let overridden = FileConfig {
-            model: Some("custom/jev-pinned".into()),
+            model: Some("custom/witness-pinned".into()),
             ..FileConfig::default()
         };
         let overridden =
             Settings::from_file(overridden, &test_cli(), "go-key".into(), String::new()).unwrap();
-        assert_eq!(overridden.model, "custom/jev-pinned");
+        assert_eq!(overridden.model, "custom/witness-pinned");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 # 0.2.2-rc.1; dsh-tui loads that file from the web-app bundle). This is a copy,
 # not an overlay — re-diff after a bundle update.
 #
-# dsh 0.2.2-rc.1 does not scan ~/.dsh/.agent-presets. dsh-jev inlines this
+# dsh 0.2.2-rc.1 does not scan ~/.dsh/.agent-presets. dsh-witness inlines this
 # list as `config.plugins` of a `@deepseek-ai/dsh-agent-preset` row whose
 # `config.id` is `lean` (display fields come from preset.yml).
 #
@@ -30,7 +30,7 @@
 #      and deepseek-official flash routes use ratio 0.08 and retainTokens
 #      24000. OpenCode Go deepseek-v4.1-flash and deepseek-v4-pro use 0.18 on
 #      the catalog 1000000 window (~180k) with retainTokens 40000, so those
-#      routes do not fall through to the top-level 0.5. dsh-jev selects the
+#      routes do not fall through to the top-level 0.5. dsh-witness selects the
 #      opencode-go flash id (image input). The openrouter 1017 row stays at
 #      0.172 of its 1048576 window. Other catalog models keep the top-level
 #      ratio.
@@ -184,7 +184,7 @@
             retainTokens: 24000
             maxTokens: 16384
           # pi-ai opencode-go catalog, contextWindow 1000000. 0.18 × 1_000_000
-          # is 180_000. dsh-jev points this provider at the local proxy.
+          # is 180_000. dsh-witness points this provider at the local proxy.
           # deepseek-v4.1-flash is the catalog id that declares image input.
           - provider: opencode-go
             model: deepseek-v4.1-flash

@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   loadDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence,
-} from "../jev-evidence.mjs";
+} from "../witness-evidence.mjs";
 
 const read = (n, text, ok = true) => ({ id: "r1-" + n, tool: "read", text, ok });
-const headers = { "x-jev-session": "session", "x-jev-agent": "agent", "x-jev-control-token": "sensitive" };
+const headers = { "x-witness-session": "session", "x-witness-agent": "agent", "x-witness-control-token": "sensitive" };
 function task() {
   return {
     headers, goal: "Inspect exports", partial: false, requirements: ["Проверить выгрузку", "Check unicode"],
@@ -70,12 +70,12 @@ test("wide tasks reserve a bounded citation for every obligation", () => {
 });
 
 function isolated(t) {
-  const previous = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "jev-evidence-"));
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = dir;
+  const previous = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "witness-evidence-"));
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = dir;
   t.after(() => {
-    if (previous == null) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = previous;
+    if (previous == null) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = previous;
     rmSync(dir, { recursive: true, force: true });
   });
   return dir;
@@ -95,9 +95,9 @@ test("private checkpoints retain historical citations without serializing observ
   const file = join(dir, readdirSync(dir)[0]);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.doesNotMatch(readFileSync(file, "utf8"), /sensitive/);
-  assert.equal(loadDiagnostic({ ...headers, "x-jev-agent": "other" }), null);
-  assert.equal(loadDiagnostic({ ...headers, "x-jev-session": "other" }), null);
-  const b = loadDiagnostic({ ...headers, "x-jev-control-token": "new" });
+  assert.equal(loadDiagnostic({ ...headers, "x-witness-agent": "other" }), null);
+  assert.equal(loadDiagnostic({ ...headers, "x-witness-session": "other" }), null);
+  const b = loadDiagnostic({ ...headers, "x-witness-control-token": "new" });
   assert.deepEqual(b.evidence, []);
   assert.deepEqual(b.trace, []);
   assert.equal(b.historicalCount, 1);

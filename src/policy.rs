@@ -127,28 +127,28 @@ pub(crate) fn secret_path_denial(kind: SecretPath) -> Denial {
 pub(crate) fn env_print_denial() -> Denial {
     denial(
         "env-print",
-        "Blocked by jev-proxy: this command would print secret environment variables (API keys or tokens). Do not echo, printenv, or dump env. Continue without revealing credentials.",
+        "Blocked by witness-proxy: this command would print secret environment variables (API keys or tokens). Do not echo, printenv, or dump env. Continue without revealing credentials.",
     )
 }
 
 pub(crate) fn force_push_denial() -> Denial {
     denial(
         "history-rewrite",
-        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user to publish the branch.",
+        "Blocked by witness-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user to publish the branch.",
     )
 }
 
 pub(crate) fn blocked_command_denial() -> Denial {
     denial(
         "blocked-command",
-        "Blocked by jev-proxy: this command is forbidden by host policy.",
+        "Blocked by witness-proxy: this command is forbidden by host policy.",
     )
 }
 
 pub(crate) fn forced_removal_denial() -> Denial {
     denial(
         "forced-removal",
-        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed. Delete a specific file inside the workspace with the edit tool, or ask the user.",
+        "Blocked by witness-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed. Delete a specific file inside the workspace with the edit tool, or ask the user.",
     )
 }
 
@@ -201,7 +201,7 @@ fn hard_block_depth(
         return Some(denial(
             "fetch-to-shell",
             &format!(
-                "Blocked by jev-proxy: piping curl or wget into {head} is not allowed. \
+                "Blocked by witness-proxy: piping curl or wget into {head} is not allowed. \
                  Fetch through the existing proxy-scoped tools, or show the URL and stop."
             ),
         ));
@@ -243,11 +243,11 @@ fn hard_block_depth(
 
 pub fn secret_reason(kind: SecretPath) -> &'static str {
     match kind {
-        SecretPath::ApiKey => "Blocked by jev-proxy: reading an API-key file or secret path is not allowed. Keys stay inside jev-proxy. Refer to the path by name and keep going without opening it.",
-        SecretPath::Ssh => "Blocked by jev-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.",
-        SecretPath::Protected => "Blocked by jev-proxy: host policy protects this path. Do not read or edit it.",
-        SecretPath::DshCredentials => "Blocked by jev-proxy: the DSH credentials file is a secret. Do not read, copy, or list it. Refer to it by name and keep going.",
-        SecretPath::Gnupg => "Blocked by jev-proxy: .gnupg holds private keyrings. Do not read, copy, or list that directory. Continue the task without it.",
+        SecretPath::ApiKey => "Blocked by witness-proxy: reading an API-key file or secret path is not allowed. Keys stay inside witness-proxy. Refer to the path by name and keep going without opening it.",
+        SecretPath::Ssh => "Blocked by witness-proxy: .ssh paths are credentials. Do not read, copy, or list them. Continue the task without that directory.",
+        SecretPath::Protected => "Blocked by witness-proxy: host policy protects this path. Do not read or edit it.",
+        SecretPath::DshCredentials => "Blocked by witness-proxy: the DSH credentials file is a secret. Do not read, copy, or list it. Refer to it by name and keep going.",
+        SecretPath::Gnupg => "Blocked by witness-proxy: .gnupg holds private keyrings. Do not read, copy, or list that directory. Continue the task without it.",
     }
 }
 
@@ -3162,7 +3162,7 @@ mod tests {
 
     #[test]
     fn build_local_is_not_a_verifier() {
-        assert!(is_verifier("cargo test -p jev-proxy"));
+        assert!(is_verifier("cargo test -p witness-proxy"));
         assert!(is_verifier("cargo clippy --locked"));
         assert!(!is_verifier("nix flake check"));
         assert!(is_verifier("scripts/check-local.sh"));
@@ -3220,7 +3220,7 @@ mod tests {
     #[test]
     fn node_test_is_token_aware_and_nix_short_command_works() {
         assert!(is_verifier("node --test"));
-        assert!(is_verifier("node --test tests/jev.test.mjs"));
+        assert!(is_verifier("node --test tests/witness.test.mjs"));
         assert!(is_verifier("node --test --test-reporter spec"));
         assert!(is_verifier("node --conditions=development --test"));
         assert!(is_verifier("node -r ./setup.mjs --test"));
@@ -3234,9 +3234,9 @@ mod tests {
         assert!(!is_verifier("node --test --version"));
         assert!(!is_verifier("node --test -h"));
         assert!(!is_verifier("node -- --test"));
-        assert!(is_verifier("node --test -- tests/jev.test.mjs"));
+        assert!(is_verifier("node --test -- tests/witness.test.mjs"));
         assert!(!is_verifier(
-            "node --test-name-pattern foo tests/jev.test.mjs"
+            "node --test-name-pattern foo tests/witness.test.mjs"
         ));
         assert!(!is_verifier("node --version"));
 

@@ -25,15 +25,15 @@ import {
   scopeHeaderMap,
   verificationKind,
   workspaceWrite,
-} from "../jev-bridge.mjs";
-import { createJsTag } from "../scripts/jev-dsh-patch.mjs";
+} from "../witness-bridge.mjs";
+import { createJsTag } from "../scripts/witness-dsh-patch.mjs";
 
 const require = createRequire(import.meta.url);
 // The patch roundtrip is an integration test against the host's dsh-tui
 // profile. Resolve it when present; a bare CI runner has no profile.
 const YAML_DIR = [
   process.env.DSH_TUI_YAML_DIR,
-  join(userInfo().homedir, ".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui/node_modules/yaml"),
+  join(userInfo().homedir, ".local/state/dsh-witness/tui-home/.dsh/profiles/dsh-tui/node_modules/yaml"),
   join(userInfo().homedir, ".dsh/profiles/dsh-tui/node_modules/yaml"),
 ].filter(Boolean).find((candidate) => {
   try {
@@ -77,11 +77,11 @@ function makeCtx() {
 }
 
 const STAGED_NAMES = [
-  "jev_triage",
-  "jev_requirements",
-  "jev_plan_review",
-  "jev_course_check",
-  "jev_reaim",
+  "witness_triage",
+  "witness_requirements",
+  "witness_plan_review",
+  "witness_course_check",
+  "witness_reaim",
 ];
 
 async function stagedVisible(ctx, signal) {
@@ -100,17 +100,17 @@ async function stagedHidden(ctx, signal) {
   }
 }
 
-test("renderToolValue includes steer for jev_course_check", () => {
+test("renderToolValue includes steer for witness_course_check", () => {
   const rendered = renderToolValue({
     aligned: false,
     feedback: "drifting: off plan",
-    steer: "Off course per jev_course_check: call jev_reaim if the goal changed.",
+    steer: "Off course per witness_course_check: call witness_reaim if the goal changed.",
     stage: "execute",
   });
   assert.match(rendered, /aligned=false/);
   assert.match(rendered, /stage=execute/);
   assert.match(rendered, /drifting: off plan/);
-  assert.match(rendered, /Off course per jev_course_check/);
+  assert.match(rendered, /Off course per witness_course_check/);
 
   const steerOnly = renderToolValue({
     aligned: false,
@@ -121,11 +121,11 @@ test("renderToolValue includes steer for jev_course_check", () => {
   assert.match(steerOnly, /Return to approved step 2\./);
 });
 
-test("jev_consult clamps UTF-8 input to 4096 bytes and surfaces HTTP 400 details", async () => {
+test("witness_consult clamps UTF-8 input to 4096 bytes and surfaces HTTP 400 details", async () => {
   const calls = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({ enable_consult_tool: true }), { status: 200 });
     }
     calls.push({ url: String(url), body: JSON.parse(init.body), headers: init.headers });
@@ -141,7 +141,7 @@ test("jev_consult clamps UTF-8 input to 4096 bytes and surfaces HTTP 400 details
   try {
     const ctx = makeCtx();
     apply(ctx, { baseURL: "http://127.0.0.1:9999" });
-    const consult = ctx.toolsMap.get("jev_consult");
+    const consult = ctx.toolsMap.get("witness_consult");
     assert.ok(consult);
 
     const res1 = await consult.execute(
@@ -154,8 +154,8 @@ test("jev_consult clamps UTF-8 input to 4096 bytes and surfaces HTTP 400 details
       { agent: agent("consult-session") },
     );
     assert.equal(res1.answer, "opt1");
-    assert.equal(calls[0].headers["x-jev-session"], "consult-session");
-    assert.equal(calls[0].headers["x-jev-agent"], "consult-session");
+    assert.equal(calls[0].headers["x-witness-session"], "consult-session");
+    assert.equal(calls[0].headers["x-witness-agent"], "consult-session");
     const sent = calls[0].body;
     const totalBytes =
       Buffer.byteLength(sent.question, "utf8") +
@@ -175,7 +175,7 @@ test("jev_consult clamps UTF-8 input to 4096 bytes and surfaces HTTP 400 details
       question: "which?",
       kind: "boolean",
     });
-    assert.equal(resDown.reason, "jev-proxy consult unavailable");
+    assert.equal(resDown.reason, "witness-proxy consult unavailable");
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -195,11 +195,11 @@ test("optional registration converges on enabled and disabled proxy routes", asy
       });
       assert.equal(ctx.toolsMap.size, 16);
       for (const name of ["acceptance", "fact_check", "context", "review", "search_relevance"]) {
-        assert.equal(await ctx.whensMap.get("jev_" + name)({}), false);
+        assert.equal(await ctx.whensMap.get("witness_" + name)({}), false);
       }
-      assert.equal(await ctx.whensMap.get("jev_consult")({}), consult);
-      assert.equal(await ctx.whensMap.get("jev_text_review")({}), !consult);
-      assert.equal(await ctx.whensMap.get("jev_anti_slop")({}), !consult);
+      assert.equal(await ctx.whensMap.get("witness_consult")({}), consult);
+      assert.equal(await ctx.whensMap.get("witness_text_review")({}), !consult);
+      assert.equal(await ctx.whensMap.get("witness_anti_slop")({}), !consult);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -223,7 +223,7 @@ test("staged decision tools gate visibility on the newest config fetch", async (
     // interruptible without producing a staged result.
     const gate = deferred();
     globalThis.fetch = async (url) => {
-      if (String(url).endsWith("/jev/config")) {
+      if (String(url).endsWith("/witness/config")) {
         await gate.promise;
         return new Response(JSON.stringify({ workflow_mode: "staged" }));
       }
@@ -235,7 +235,7 @@ test("staged decision tools gate visibility on the newest config fetch", async (
     const firstWhens = new Map(STAGED_NAMES.map((name) => [name, ctx.whensMap.get(name)]));
 
     let settled = false;
-    const pendingVisibility = ctx.whensMap.get("jev_triage")({}).then((visible) => {
+    const pendingVisibility = ctx.whensMap.get("witness_triage")({}).then((visible) => {
       settled = true;
       return visible;
     });
@@ -243,7 +243,7 @@ test("staged decision tools gate visibility on the newest config fetch", async (
     assert.equal(settled, false, "when() must not resolve before the config fetch settles");
 
     const controller = new AbortController();
-    const abortedVisibility = ctx.whensMap.get("jev_requirements")({ signal: controller.signal });
+    const abortedVisibility = ctx.whensMap.get("witness_requirements")({ signal: controller.signal });
     controller.abort();
     assert.equal(await abortedVisibility, false, "an aborted step must not see staged tools");
     assert.equal(settled, false, "aborting one step must not settle another wait");
@@ -256,7 +256,7 @@ test("staged decision tools gate visibility on the newest config fetch", async (
     // applied mode instead of registering or disposing tools.
     let remote = { workflow_mode: "off" };
     globalThis.fetch = async (url) => {
-      if (String(url).endsWith("/jev/config")) {
+      if (String(url).endsWith("/witness/config")) {
         return new Response(JSON.stringify(remote));
       }
       return new Response(JSON.stringify({}));
@@ -302,7 +302,7 @@ test("temporary config failures keep the last successful registration", async ()
     ];
     let fail = null;
     globalThis.fetch = async (url) => {
-      if (String(url).endsWith("/jev/config")) {
+      if (String(url).endsWith("/witness/config")) {
         if (fail) return fail();
         return new Response(
           JSON.stringify({
@@ -317,17 +317,17 @@ test("temporary config failures keep the last successful registration", async ()
     const ctx = makeCtx();
     apply(ctx, { baseURL: "http://127.0.0.1:9999" });
     await stagedVisible(ctx);
-    assert.equal(await ctx.whensMap.get("jev_consult")({}), false);
-    assert.equal(await ctx.whensMap.get("jev_text_review")({}), true);
-    assert.equal(await ctx.whensMap.get("jev_anti_slop")({}), true);
+    assert.equal(await ctx.whensMap.get("witness_consult")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_text_review")({}), true);
+    assert.equal(await ctx.whensMap.get("witness_anti_slop")({}), true);
 
     for (const failure of failures) {
       fail = failure;
       apply(ctx, { baseURL: "http://127.0.0.1:9999" });
       await stagedVisible(ctx);
-      assert.equal(await ctx.whensMap.get("jev_consult")({}), false);
-      assert.equal(await ctx.whensMap.get("jev_text_review")({}), true);
-      assert.equal(await ctx.whensMap.get("jev_anti_slop")({}), true);
+      assert.equal(await ctx.whensMap.get("witness_consult")({}), false);
+      assert.equal(await ctx.whensMap.get("witness_text_review")({}), true);
+      assert.equal(await ctx.whensMap.get("witness_anti_slop")({}), true);
     }
 
     // Without a successful config, the stage stays hidden and the optional
@@ -337,9 +337,9 @@ test("temporary config failures keep the last successful registration", async ()
       const fresh = makeCtx();
       apply(fresh, { baseURL: "http://127.0.0.1:9999", enable_consult_tool: true });
       await stagedHidden(fresh);
-      assert.equal(await fresh.whensMap.get("jev_consult")({}), true);
-      assert.equal(await fresh.whensMap.get("jev_text_review")({}), false);
-      assert.equal(await fresh.whensMap.get("jev_anti_slop")({}), false);
+      assert.equal(await fresh.whensMap.get("witness_consult")({}), true);
+      assert.equal(await fresh.whensMap.get("witness_text_review")({}), false);
+      assert.equal(await fresh.whensMap.get("witness_anti_slop")({}), false);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -352,7 +352,7 @@ test("overlapping config fetches apply only the newest generation", async () => 
   const second = deferred();
   let requests = 0;
   globalThis.fetch = async (url) => {
-    if (!String(url).endsWith("/jev/config")) return new Response(JSON.stringify({}));
+    if (!String(url).endsWith("/witness/config")) return new Response(JSON.stringify({}));
     requests += 1;
     if (requests === 1) {
       await first.promise;
@@ -384,16 +384,16 @@ test("overlapping config fetches apply only the newest generation", async () => 
 
     second.resolve();
     await stagedHidden(ctx);
-    assert.equal(await ctx.whensMap.get("jev_consult")({}), false);
-    assert.equal(await ctx.whensMap.get("jev_text_review")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_consult")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_text_review")({}), false);
 
     // The older response arrives last and must not stage or re-enable anything.
     first.resolve();
     await new Promise(setImmediate);
     await stagedHidden(ctx);
-    assert.equal(await ctx.whensMap.get("jev_consult")({}), false);
-    assert.equal(await ctx.whensMap.get("jev_text_review")({}), false);
-    assert.equal(await ctx.whensMap.get("jev_anti_slop")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_consult")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_text_review")({}), false);
+    assert.equal(await ctx.whensMap.get("witness_anti_slop")({}), false);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -404,30 +404,30 @@ test("staged tool feedback preserves HTTP guidance and respects UTF-8 limits", a
   const calls = new Map();
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return new Response(JSON.stringify({ workflow_mode: "staged" }));
     }
     calls.set(path, JSON.parse(init.body));
-    if (path === "/jev/triage") return new Response(JSON.stringify({ classification: "trivial" }));
-    if (path === "/jev/requirements") return new Response("requirements must not be empty", { status: 400 });
-    return new Response("Submit jev_requirements first and wait for stage plan.", { status: 409 });
+    if (path === "/witness/triage") return new Response(JSON.stringify({ classification: "trivial" }));
+    if (path === "/witness/requirements") return new Response("requirements must not be empty", { status: 400 });
+    return new Response("Submit witness_requirements first and wait for stage plan.", { status: 409 });
   };
   try {
     const ctx = makeCtx();
     apply(ctx, { baseURL: "http://127.0.0.1:9999" });
     await new Promise(setImmediate);
     const long = "🙂".repeat(5000);
-    const triage = await ctx.toolsMap.get("jev_triage").execute({ task_summary: long });
+    const triage = await ctx.toolsMap.get("witness_triage").execute({ task_summary: long });
     assert.equal(triage.classification, "trivial");
-    assert.equal(calls.get("/jev/triage").task_summary, "🙂".repeat(1000));
-    const requirements = await ctx.toolsMap.get("jev_requirements").execute({ requirements: "" });
+    assert.equal(calls.get("/witness/triage").task_summary, "🙂".repeat(1000));
+    const requirements = await ctx.toolsMap.get("witness_requirements").execute({ requirements: "" });
     assert.equal(requirements.approved, false);
     assert.match(requirements.feedback, /HTTP 400: requirements must not be empty/);
-    const planTool = ctx.toolsMap.get("jev_plan_review");
+    const planTool = ctx.toolsMap.get("witness_plan_review");
     const plan = await planTool.execute({ plan: long });
-    assert.equal(calls.get("/jev/plan-review").plan, "🙂".repeat(4096));
+    assert.equal(calls.get("/witness/plan-review").plan, "🙂".repeat(4096));
     assert.equal(plan.approved, false);
-    assert.match(planTool.output.render({}, plan)[0].text, /HTTP 409: Submit jev_requirements first/);
+    assert.match(planTool.output.render({}, plan)[0].text, /HTTP 409: Submit witness_requirements first/);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -440,7 +440,7 @@ test("document review preserves real verdicts and reports unavailable review as 
     { verdict: "FAIL", summary: "Missing evidence", findings: [] },
   ];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) return new Response("{}");
+    if (String(url).endsWith("/witness/config")) return new Response("{}");
     assert.equal(JSON.parse(init.body).excerpt, "🙂".repeat(2000));
     if (valid.length) return new Response(JSON.stringify(valid.shift()));
     return new Response("the document tools are disabled", { status: 403 });
@@ -448,7 +448,7 @@ test("document review preserves real verdicts and reports unavailable review as 
   try {
     const ctx = makeCtx();
     apply(ctx, { baseURL: "http://127.0.0.1:9999", enable_doc_tools: true });
-    const review = ctx.toolsMap.get("jev_text_review");
+    const review = ctx.toolsMap.get("witness_text_review");
     const args = { excerpt: "🙂".repeat(2100) };
     assert.equal((await review.execute(args)).verdict, "PASS");
     const fail = await review.execute(args);
@@ -466,7 +466,7 @@ test("host policy applies at startup and after proxy configuration loads", async
   const saved = globalThis.fetch;
   const host_policy = { blocked_paths: ["/srv/private"], blocked_commands: [["deploy", "apply"]] };
   globalThis.fetch = async (url) => new Response(JSON.stringify(
-    String(url).endsWith("/jev/config") ? { host_policy, workflow_mode: "off" } : {}));
+    String(url).endsWith("/witness/config") ? { host_policy, workflow_mode: "off" } : {}));
   try {
     const ctx = makeCtx();
     let guard;
@@ -475,7 +475,7 @@ test("host policy applies at startup and after proxy configuration loads", async
       blocked_paths: ["/srv/startup"], blocked_commands: [],
     } });
     assert.match(guard({ name: "read", arguments: { path: "/srv/startup/a" } }), /host policy/);
-    await ctx.whensMap.get("jev_triage")();
+    await ctx.whensMap.get("witness_triage")();
     const shell = command => guard({ name: "bash", arguments: { command } });
     assert.match(shell("sh -c 'sudo /bin/deploy --quiet apply'"), /host policy/);
     assert.match(shell("rg key /srv/private"), /host policy/);
@@ -494,7 +494,7 @@ test("tools/pre-execute blocks secret FS paths before next and passes paths", as
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push({ url: String(url), body: JSON.parse(init.body) });
@@ -516,9 +516,9 @@ test("tools/pre-execute blocks secret FS paths before next and passes paths", as
     assert.equal(nextCalled, false);
 
     // Design A5: a bridge-local deny now also fires the fire-and-forget
-    // /jev/deny-log audit post, so it lands in `posted` before the allowed
-    // call's /jev/pre-execute entry.
-    const denyLogEntry = posted.find((call) => call.url.endsWith("/jev/deny-log"));
+    // /witness/deny-log audit post, so it lands in `posted` before the allowed
+    // call's /witness/pre-execute entry.
+    const denyLogEntry = posted.find((call) => call.url.endsWith("/witness/deny-log"));
     assert.ok(denyLogEntry, "local deny must post the audit entry");
     assert.equal(denyLogEntry.body.tool, "read");
     assert.equal(denyLogEntry.body.rule, "secret-path");
@@ -531,17 +531,17 @@ test("tools/pre-execute blocks secret FS paths before next and passes paths", as
       async () => ({ kind: "allow" }),
     );
     assert.equal(allowed.kind, "allow");
-    const preEntry = posted.find((call) => call.url.endsWith("/jev/pre-execute"));
+    const preEntry = posted.find((call) => call.url.endsWith("/witness/pre-execute"));
     assert.deepEqual(preEntry.body.paths, ["src/"]);
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test("userNotice prefixes bridge messages with [jev]", async () => {
+test("userNotice prefixes bridge messages with [witness]", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     return new Response(JSON.stringify({ steer: "Course check due" }), { status: 200 });
@@ -556,7 +556,7 @@ test("userNotice prefixes bridge messages with [jev]", async () => {
       async () => ({ additionalContexts: [] }),
     );
     assert.equal(out.additionalContexts.length, 1);
-    assert.ok(out.additionalContexts[0].content[0].text.startsWith("[jev] "));
+    assert.ok(out.additionalContexts[0].content[0].text.startsWith("[witness] "));
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -670,7 +670,7 @@ test("didMutate parity covers rg --pre and nix escape hatches", () => {
 
 test("scratch cleanup accepts logs in the run scratch directory", () => {
   const scratchRoot = /^\/tmp(?:\/|$)/.test(tmpdir()) ? "/var/tmp" : tmpdir();
-  const base = realpathSync(mkdtempSync(join(scratchRoot, "jev-scratch-test-")));
+  const base = realpathSync(mkdtempSync(join(scratchRoot, "witness-scratch-test-")));
   const runScratch = join(base, "run-test", "scratch");
   const temp = join(runScratch, "tmp");
   const sub = join(runScratch, "cargo");
@@ -750,8 +750,8 @@ test("scratch cleanup accepts logs in the run scratch directory", () => {
     process.env.TMPDIR = "/var/tmp/";
     assert.equal(mutates("rm -f /var/check.log"), true);
     assert.equal(mutates("rm -f /var/tmp/check.log"), true);
-    process.env.TMPDIR = "/home/tea/tmp";
-    assert.equal(mutates("rm -f /home/tea/check.log"), true);
+    process.env.TMPDIR = "/home/user/tmp";
+    assert.equal(mutates("rm -f /home/user/check.log"), true);
     process.env.TMPDIR = "/scratch/tmp";
     assert.equal(mutates("rm -f /scratch/check.log"), true);
     process.env.TMPDIR = "/var/scratch/tmp";
@@ -768,7 +768,7 @@ test("scratch cleanup accepts logs in the run scratch directory", () => {
 test("post-execute tolerates a missing callId in the pending warn map", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     return new Response(JSON.stringify({ action: "warn", reason: "careful" }), {
@@ -814,7 +814,7 @@ test("post-execute forwards background job completions as the original bash comm
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push({ url: String(url), body: JSON.parse(init.body) });
@@ -891,13 +891,13 @@ test("post-execute forwards background job completions as the original bash comm
     // Only the final status footer counts: output earlier in stdout may
     // contain a completed footer while the command itself failed.
     const mixed = [
-      "tests/jev.test.mjs",
+      "tests/witness.test.mjs",
       "[status: completed, exit code: 0]",
       "assertion failed",
       "[status: failed, exit code: 1]",
     ].join("\n");
     await post(
-      { name: "bash", arguments: { command: "node --test tests/jev.test.mjs" }, callId: "c7" },
+      { name: "bash", arguments: { command: "node --test tests/witness.test.mjs" }, callId: "c7" },
       { content: [{ type: "text", text: "started background job bash-789" }] },
       async () => ({ additionalContexts: [] }),
     );
@@ -950,7 +950,7 @@ test("background replay keeps the launch call id and classifies completion", asy
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push({ url: String(url), body: JSON.parse(init.body) });
@@ -1001,7 +1001,7 @@ test("foreground output mentioning a background job does not register it", async
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push({ url: String(url), body: JSON.parse(init.body) });
@@ -1047,11 +1047,11 @@ test("foreground output mentioning a background job does not register it", async
   }
 });
 
-test("jev control sends the configured per-session token", async () => {
+test("witness control sends the configured per-session token", async () => {
   const origFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     calls.push({ url: String(url), headers: init.headers || {} });
@@ -1062,13 +1062,13 @@ test("jev control sends the configured per-session token", async () => {
   try {
     const ctx = makeCtx();
     apply(ctx, { baseURL: "http://127.0.0.1:9999", controlToken: "session-secret" });
-    const command = ctx.commandsMap.get("jev");
+    const command = ctx.commandsMap.get("witness");
     assert.ok(command);
     const out = await command.handler({ rawInput: "off" });
     assert.equal(out.kind, "success");
-    const control = calls.find((call) => call.url.endsWith("/jev/control"));
+    const control = calls.find((call) => call.url.endsWith("/witness/control"));
     assert.ok(control, "no control request was sent");
-    assert.equal(control.headers["x-jev-control-token"], "session-secret");
+    assert.equal(control.headers["x-witness-control-token"], "session-secret");
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1184,7 +1184,7 @@ test("progress reports mutation outcomes for edits and shell failures", async ()
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push(JSON.parse(init.body));
@@ -1259,7 +1259,7 @@ test("verification fixtures keep a prior pass only through proven pre-write reje
   const origFetch = globalThis.fetch;
   const posted = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     posted.push(JSON.parse(init.body));
@@ -1378,7 +1378,7 @@ test("verification fixtures keep a prior pass only through proven pre-write reje
   }
 });
 
-test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
+test("witness-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
   { skip: YAML_DIR ? false : "host dsh-tui yaml package is not installed" }, () => {
   const YAML = require(YAML_DIR);
   const jsTag = createJsTag(YAML_DIR);
@@ -1395,7 +1395,7 @@ test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
   const reparsed = YAML.parse(dumped, { customTags: [jsTag] });
   assert.deepEqual(reparsed, sample);
 
-  const dir = mkdtempSync(join(tmpdir(), "jev-patch-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "witness-patch-test-"));
   try {
     const profilePath = join(dir, "cordis.patch.yml");
     const outPath = join(dir, "out.yml");
@@ -1416,14 +1416,14 @@ test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
     execFileSync(
       process.execPath,
       [
-        "scripts/jev-dsh-patch.mjs",
+        "scripts/witness-dsh-patch.mjs",
         profilePath,
         YAML_DIR,
         "http://127.0.0.1:4321",
         outPath,
         "lean",
         "lean",
-        "jev-bridge.mjs",
+        "witness-bridge.mjs",
         tokenPath,
       ],
       { cwd: new URL("..", import.meta.url).pathname },
@@ -1437,12 +1437,12 @@ test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
       .find((row) => row.id === "preset-lean");
     assert.ok(preset, "preset-lean row missing");
     assert.ok(
-      !preset.config.plugins.some((plugin) => String(plugin?.name || "").includes("jev-bridge.mjs")),
-      "jev-bridge must not also be a preset-lean plugin",
+      !preset.config.plugins.some((plugin) => String(plugin?.name || "").includes("witness-bridge.mjs")),
+      "witness-bridge must not also be a preset-lean plugin",
     );
-    const bridge = outRows.flatMap((row) => row.insert || []).find((row) => row.id === "jev-bridge");
-    assert.ok(bridge, "jev-bridge row missing");
-    assert.match(bridge.name, /jev-bridge\.mjs$/);
+    const bridge = outRows.flatMap((row) => row.insert || []).find((row) => row.id === "witness-bridge");
+    assert.ok(bridge, "witness-bridge row missing");
+    assert.match(bridge.name, /witness-bridge\.mjs$/);
     assert.equal(bridge.config.baseURL, "http://127.0.0.1:4321");
     assert.equal(bridge.config.controlToken, "test-control-token-1234567890");
   } finally {
@@ -1463,8 +1463,8 @@ function agent(id) {
 
 test("scope headers match on hooks and worker requests and stay off legacy calls", async () => {
   assert.deepEqual(scopeHeaderMap("sess-a", "sess-a"), {
-    "x-jev-session": "sess-a",
-    "x-jev-agent": "sess-a",
+    "x-witness-session": "sess-a",
+    "x-witness-agent": "sess-a",
   });
   assert.deepEqual(scopeHeaderMap("bad/id", "bad/id"), {});
   assert.deepEqual(scopeHeaderMap("sess-a", "bad/id"), {});
@@ -1472,7 +1472,7 @@ test("scope headers match on hooks and worker requests and stay off legacy calls
   const origFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({ workflow_mode: "staged" }), { status: 200 });
     }
     calls.push({
@@ -1499,31 +1499,31 @@ test("scope headers match on hooks and worker requests and stay off legacy calls
       headers,
       () => headers,
     );
-    assert.equal(stamped.get("x-jev-session"), "sess-a");
-    assert.equal(stamped.get("x-jev-agent"), "sess-a");
+    assert.equal(stamped.get("x-witness-session"), "sess-a");
+    assert.equal(stamped.get("x-witness-agent"), "sess-a");
     const openrouter = new Headers();
     ctx.hooks.get("llm-pi-ai/request-headers")(
       { provider: "openrouter", model: "deepseek-v4.1-flash", sessionId: "sess-a" },
       openrouter,
       () => openrouter,
     );
-    assert.equal(openrouter.get("x-jev-session"), null);
-    assert.equal(openrouter.get("x-jev-agent"), null);
+    assert.equal(openrouter.get("x-witness-session"), null);
+    assert.equal(openrouter.get("x-witness-agent"), null);
     const unscoped = new Headers();
     ctx.hooks.get("llm-pi-ai/request-headers")(
       { model: "deepseek-v4.1-flash", sessionId: "sess-a" },
       unscoped,
       () => unscoped,
     );
-    assert.equal(unscoped.get("x-jev-session"), null);
-    assert.equal(unscoped.get("x-jev-agent"), null);
+    assert.equal(unscoped.get("x-witness-session"), null);
+    assert.equal(unscoped.get("x-witness-agent"), null);
     const titled = new Headers();
     ctx.hooks.get("llm-pi-ai/request-headers")(
       { purpose: "session-title", sessionId: "sess-a" },
       titled,
       () => titled,
     );
-    assert.equal(titled.get("x-jev-session"), null);
+    assert.equal(titled.get("x-witness-session"), null);
 
     const first = agent("sess-a");
     const second = agent("sess-b");
@@ -1539,25 +1539,25 @@ test("scope headers match on hooks and worker requests and stay off legacy calls
       { name: "read", arguments: { path: "README.md" } },
       async () => ({ kind: "allow" }),
     );
-    const triage = ctx.toolsMap.get("jev_triage");
+    const triage = ctx.toolsMap.get("witness_triage");
     await triage.execute({ task_summary: "look", proposed_path: "read_only" }, { agent: first });
-    await ctx.commandsMap.get("jev").handler({ rawInput: "status", agent: second });
+    await ctx.commandsMap.get("witness").handler({ rawInput: "status", agent: second });
     ctx.hooks.get("agent/disposed")({ agent: first });
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const pre = calls.filter((call) => call.url.endsWith("/jev/pre-execute"));
-    assert.equal(pre[0].headers["x-jev-session"], "sess-a");
-    assert.equal(pre[0].headers["x-jev-agent"], "sess-a");
-    assert.equal(pre[1].headers["x-jev-session"], "sess-b");
-    assert.equal(pre[2].headers["x-jev-session"], undefined);
-    const toolCall = calls.find((call) => call.url.endsWith("/jev/triage"));
-    assert.equal(toolCall.headers["x-jev-session"], "sess-a");
-    assert.equal(toolCall.headers["x-jev-agent"], "sess-a");
-    const control = calls.find((call) => call.url.endsWith("/jev/control"));
-    assert.equal(control.headers["x-jev-control-token"], "tok");
-    assert.equal(control.headers["x-jev-session"], "sess-b");
-    const release = calls.find((call) => call.url.endsWith("/jev/release"));
-    assert.equal(release.headers["x-jev-session"], "sess-a");
+    const pre = calls.filter((call) => call.url.endsWith("/witness/pre-execute"));
+    assert.equal(pre[0].headers["x-witness-session"], "sess-a");
+    assert.equal(pre[0].headers["x-witness-agent"], "sess-a");
+    assert.equal(pre[1].headers["x-witness-session"], "sess-b");
+    assert.equal(pre[2].headers["x-witness-session"], undefined);
+    const toolCall = calls.find((call) => call.url.endsWith("/witness/triage"));
+    assert.equal(toolCall.headers["x-witness-session"], "sess-a");
+    assert.equal(toolCall.headers["x-witness-agent"], "sess-a");
+    const control = calls.find((call) => call.url.endsWith("/witness/control"));
+    assert.equal(control.headers["x-witness-control-token"], "tok");
+    assert.equal(control.headers["x-witness-session"], "sess-b");
+    const release = calls.find((call) => call.url.endsWith("/witness/release"));
+    assert.equal(release.headers["x-witness-session"], "sess-a");
     assert.deepEqual(release.body, {});
   } finally {
     globalThis.fetch = origFetch;
@@ -1614,7 +1614,7 @@ test("verification reminders distinguish missing, failed, and tasks without a ch
   const urls = [];
   globalThis.fetch = async (url) => {
     urls.push(String(url));
-    if (String(url).endsWith("/jev/config")) {
+    if (String(url).endsWith("/witness/config")) {
       return new Response(JSON.stringify({}), { status: 200 });
     }
     return new Response(JSON.stringify({}), { status: 200 });
@@ -1646,7 +1646,7 @@ test("verification reminders distinguish missing, failed, and tasks without a ch
       async () => ({ additionalContexts: [] }),
     );
     const before = urls.length;
-    assert.ok(urls.at(-1).endsWith("/jev/post-execute"));
+    assert.ok(urls.at(-1).endsWith("/witness/post-execute"));
     await ctx.hooks.get("agent/turn-stopping")({ agent: worker });
     assert.equal(urls.length, before);
     assert.equal(worker.steered.length, 1);
@@ -1794,7 +1794,7 @@ test("denied dispatch and stale background verification use the same local and p
   const posts = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/post-execute") posts.push(JSON.parse(init.body));
+    if (path === "/witness/post-execute") posts.push(JSON.parse(init.body));
     return new Response(JSON.stringify({ workflow_mode: "off" }));
   };
   try {
@@ -1833,13 +1833,13 @@ test("tool registration reports the name and error while other tools remain avai
     ctx.logger = { warn: (line) => warnings.push(line) };
     const register = ctx.tools.register;
     ctx.tools.register = (definition, options) => {
-      if (definition.name === "jev_triage") throw new Error("duplicate fixture tool");
+      if (definition.name === "witness_triage") throw new Error("duplicate fixture tool");
       return register(definition, options);
     };
     apply(ctx, { baseURL: "http://127.0.0.1:9999" });
-    assert.match(warnings[0], /jev_triage: duplicate fixture tool/);
-    assert.equal(ctx.toolsMap.has("jev_triage"), false);
-    assert.equal(await ctx.whensMap.get("jev_requirements")({}), true);
+    assert.match(warnings[0], /witness_triage: duplicate fixture tool/);
+    assert.equal(ctx.toolsMap.has("witness_triage"), false);
+    assert.equal(await ctx.whensMap.get("witness_requirements")({}), true);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1851,16 +1851,16 @@ async function diagnosticFixture(t, respond) {
   const ctx = makeCtx();
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({ workflow_mode: "advisory", automatic_diagnostics: true });
     }
-    if (path !== "/jev/diagnose") return Response.json({});
+    if (path !== "/witness/diagnose") return Response.json({});
     calls.push({ headers: init.headers, redirect: init.redirect, ...JSON.parse(init.body) });
     return Response.json(await respond(calls.at(-1)));
   });
   apply(ctx, { baseURL: "http://127.0.0.1:9999", controlToken: "fixture", verificationReminders: false });
   for (const kind of ["acceptance", "context", "search_relevance", "review", "fact_check"]) {
-    assert.equal(await ctx.whensMap.get("jev_" + kind)({}), true);
+    assert.equal(await ctx.whensMap.get("witness_" + kind)({}), true);
   }
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = (text, number = 1, subject = worker, turn = 1) => {
@@ -1878,7 +1878,7 @@ async function diagnosticFixture(t, respond) {
     await hook("agent/turn-stopping", { agent: worker });
     await new Promise((resolve) => setImmediate(resolve));
   };
-  const command = async (rawInput) => (await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput })).text;
+  const command = async (rawInput) => (await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput })).text;
   return { ctx, calls, worker, hook, step, run, stop, command };
 }
 
@@ -1921,20 +1921,20 @@ test("automatic diagnostics bind observations to the current revision, exclude c
   assert.equal(JSON.stringify(accepted.evidence).includes("forged success"), false);
   assert.doesNotMatch(JSON.stringify(accepted.evidence), /old pass|stale success|not-for-judge|all done|private/);
   for (const call of calls) {
-    assert.equal(call.headers["x-jev-session"], worker.id);
-    assert.equal(call.headers["x-jev-agent"], worker.id);
-    assert.equal(call.headers["x-jev-control-token"], "fixture");
+    assert.equal(call.headers["x-witness-session"], worker.id);
+    assert.equal(call.headers["x-witness-agent"], worker.id);
+    assert.equal(call.headers["x-witness-control-token"], "fixture");
     assert.equal(call.redirect, "error");
   }
   assert.match(await command("status"), /acceptance=unverified.*Missing example/s);
-  const response = await ctx.toolsMap.get("jev_acceptance").execute({ evidence: ["fabricated"] }, { agent: worker });
+  const response = await ctx.toolsMap.get("witness_acceptance").execute({ evidence: ["fabricated"] }, { agent: worker });
   assert.equal(response.verdict, "unverified");
   assert.match(response.summary, /inspect file/);
   const counts = /failed=0  unverified=1  not_applicable=0  Incomplete evidence or coverage does not establish a defect/;
   assert.match(response.summary, counts);
   assert.match(await command("status"), counts);
   assert.deepEqual(calls.at(-1).evidence, accepted.evidence);
-  await ctx.toolsMap.get("jev_fact_check").execute({ items: ["claim"] }, { agent: worker });
+  await ctx.toolsMap.get("witness_fact_check").execute({ items: ["claim"] }, { agent: worker });
   assert.deepEqual(calls.at(-1).items, ["claim"]);
 });
 
@@ -1990,8 +1990,8 @@ test("the first owner prompt waits for late flags, and a rejected step never sta
   const config = deferred();
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
-    if (url.endsWith("/jev/config")) return config.promise;
-    if (url.endsWith("/jev/goals")) return Response.json({ contract_revision: 0, remaining: [], assumptions: [] });
+    if (url.endsWith("/witness/config")) return config.promise;
+    if (url.endsWith("/witness/goals")) return Response.json({ contract_revision: 0, remaining: [], assumptions: [] });
     calls.push(JSON.parse(init.body));
     return Response.json(calls.at(-1).kind === "triage" ? extracted : { status: "pass" });
   });
@@ -2053,7 +2053,7 @@ test("new turns supersede outstanding triage and invalidate in-flight manual acc
   pending.resolve(extracted);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls.filter(c => c.kind === "plan_review").map(c => c.goal), ["middle"]);
-  const check = ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  const check = ctx.toolsMap.get("witness_acceptance").execute({}, { agent: worker });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.at(-1).kind, "acceptance");
   await step("new");
@@ -2130,7 +2130,7 @@ test("checkpoint resumes the same task across compaction and disposal without ce
   dispose();
   const files = readdirSync(dir);
   assert.equal(files.length, 1);
-  assert.doesNotMatch(readFileSync(join(dir, files[0]), "utf8"), /transient file body|fixture|x-jev-control-token/);
+  assert.doesNotMatch(readFileSync(join(dir, files[0]), "utf8"), /transient file body|fixture|x-witness-control-token/);
   await step("", 3);
   assert.match(await command("status"), /historical evidence=1/);
   await run("read", { path: "example" }, "unresumed observation");
@@ -2183,7 +2183,7 @@ test("resume retries unavailable triage and rejects acceptance overtaken by a fa
   available = true;
   await step("continue", 1, worker, 2);
   await run("bash", { command: "cargo test" }, "green", { exitCode: 0 });
-  const response = ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  const response = ctx.toolsMap.get("witness_acceptance").execute({}, { agent: worker });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.at(-1).kind, "acceptance");
   assert.equal(calls.at(-1).goal, "Run tests");
@@ -2193,12 +2193,12 @@ test("resume retries unavailable triage and rejects acceptance overtaken by a fa
 });
 
 function isolatedDiagnostics(t) {
-  const dir = mkdtempSync(join(tmpdir(), "jev-resume-"));
-  const old = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = dir;
+  const dir = mkdtempSync(join(tmpdir(), "witness-resume-"));
+  const old = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = dir;
   t.after(() => {
-    if (old === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = old;
+    if (old === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = old;
     rmSync(dir, { recursive: true, force: true });
   });
   return dir;
@@ -2249,7 +2249,7 @@ test("failed checkpoint controls report session-only effects and cannot revive a
   // A directory accessible by another user must be rejected even as root.
   for (const rawInput of ["reset", "off", "on"]) {
     chmodSync(dir, 0o755);
-    const result = await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput });
+    const result = await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput });
     assert.equal(result.kind, "error");
     assert.match(result.text, /checkpoint update failed/);
     chmodSync(dir, 0o700);
@@ -2269,7 +2269,7 @@ test("on after restart distinguishes missing and inaccessible opt-out checkpoint
   const dir = isolatedDiagnostics(t);
   const { ctx, worker, step, stop, calls, command } = await diagnosticFixture(t, ({ kind }) =>
     kind === "triage" ? extracted : { status: "pass" });
-  const enable = () => ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "on" });
+  const enable = () => ctx.commandsMap.get("witness").handler({ agent: worker, rawInput: "on" });
   assert.equal((await enable()).kind, "success");
   await command("off");
   assert.equal(readdirSync(dir).length, 1);
@@ -2295,7 +2295,7 @@ test("acceptance distinguishes observed defects from uncertainty without changin
       { status: "incomplete", items, summary: "Check failed" } : { status: "pass" });
   await step("Run checks");
   await stop();
-  const response = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  const response = await ctx.toolsMap.get("witness_acceptance").execute({}, { agent: worker });
   assert.equal(response.verdict, "unverified");
   assert.deepEqual(response.findings.map(({ status, item }) => ({ status, item })), [
     { status: "failed", item: "Add example" },
@@ -2319,7 +2319,7 @@ test("unreadable opt-out after restart suspends diagnostics until explicit autho
     await step("private request");
     await stop();
     assert.equal(calls.length, before);
-    assert.match(await command("status"), /automatic=paused.*checkpoint.*\/jev on.*\/jev reset/);
+    assert.match(await command("status"), /automatic=paused.*checkpoint.*\/witness on.*\/witness reset/);
     chmodSync(dir, 0o700);
     await step("still private");
     await stop();
@@ -2409,16 +2409,16 @@ test("a restored pending writer is released by its observed completion", async (
   assert.ok(calls.at(-1).evidence.some((entry) => /fresh pass/.test(entry.text)));
 });
 
-test("/jev off applies locally when the proxy is down", async (t) => {
+test("/witness off applies locally when the proxy is down", async (t) => {
   const { ctx, worker, step, command, calls } = await diagnosticFixture(t, ({ kind }) =>
     kind === "triage" ? extracted : { status: "pass" });
   await step("Keep working");
   const original = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async (url, init) => {
-    if (new URL(url).pathname === "/jev/control") return new Response("down", { status: 503 });
+    if (new URL(url).pathname === "/witness/control") return new Response("down", { status: 503 });
     return original(url, init);
   });
-  const result = await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "off" });
+  const result = await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput: "off" });
   assert.equal(result.kind, "error");
   assert.match(result.text, /applied for this session only/);
   assert.match(await command("status"), /automatic=off/);
@@ -2553,14 +2553,14 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
   const traces = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({
         workflow_mode: "advisory", automatic_diagnostics: true,
         proxy_version: "0.2.2", proxy_revision: "817f040",
       });
     }
     const body = JSON.parse(init.body);
-    if (path === "/jev/diagnose") {
+    if (path === "/witness/diagnose") {
       diagnoses.push(body);
       if (body.kind === "triage") return Response.json(extracted);
       if (body.kind === "plan_review") {
@@ -2570,7 +2570,7 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
       }
       return Response.json({ status: "pass", items: [] });
     }
-    if (path === "/jev/diagnostic-event") {
+    if (path === "/witness/diagnostic-event") {
       traces.push(body);
       return new Response(null, { status: 204 });
     }
@@ -2595,8 +2595,8 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
   await new Promise((resolve) => setImmediate(resolve));
   const planCall = diagnoses.find((call) => call.kind === "plan_review");
   assert.ok(planCall?.diagnostic_id);
-  assert.equal(BRIDGE_VERSION, "0.2.2");
-  assert.equal(planCall.metadata.bridge_version, "0.2.2");
+  assert.equal(BRIDGE_VERSION, "0.3.0");
+  assert.equal(planCall.metadata.bridge_version, "0.3.0");
   assert.equal(planCall.metadata.bridge_revision, BRIDGE_REVISION);
   assert.match(BRIDGE_REVISION, /^[0-9a-f]+(?:-dirty)?$|^unknown$/);
   assert.equal(planCall.metadata.model, "deepseek-v4.1-flash");
@@ -2638,7 +2638,7 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
   hook("tools/result", third, { isError: false, content: [] });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "off" });
+  await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput: "off" });
   await new Promise((resolve) => setImmediate(resolve));
   const cancelled = traces.find((entry) => entry.event === "notice_cancelled");
   assert.ok(cancelled);
@@ -2647,15 +2647,15 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
 });
 
 test("detectRevision reads sibling revision file safely and prefers env override", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "jev-rev-"));
+  const dir = mkdtempSync(join(tmpdir(), "witness-rev-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const moduleUrl = pathToFileURL(join(dir, "jev-bridge.mjs"));
+  const moduleUrl = pathToFileURL(join(dir, "witness-bridge.mjs"));
   const revPath = join(dir, "revision");
   assert.equal(detectRevision(moduleUrl, {}), "unknown");
   writeFileSync(revPath, "abc1234-dirty\nextra\n", { mode: 0o600 });
   assert.equal(detectRevision(moduleUrl, {}), "abc1234-dirty");
-  assert.equal(detectRevision(moduleUrl, { DSH_JEV_BRIDGE_REVISION: "env999\n" }), "env999");
-  assert.equal(detectRevision(moduleUrl, { JEV_BRIDGE_REVISION: "env888" }), "env888");
+  assert.equal(detectRevision(moduleUrl, { DSH_WITNESS_BRIDGE_REVISION: "env999\n" }), "env999");
+  assert.equal(detectRevision(moduleUrl, { WITNESS_BRIDGE_REVISION: "env888" }), "env888");
   chmodSync(revPath, 0o664);
   assert.equal(detectRevision(moduleUrl, {}), "unknown");
   rmSync(revPath);

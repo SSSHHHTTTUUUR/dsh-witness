@@ -5,8 +5,8 @@ import {
   applyAddressableMutation, cachedVerdict, compactObligations, evaluateStructuredRequirements,
   isReadOnlyPythonCommand, mutationImpact, normalizeEvidence, normalizeRequirements,
   planChangedSignificantly, precheckDiagnostic, recordEvidence, rememberVerdict, selectAddressableEvidence,
-} from "../jev-evidence.mjs";
-import { redactDiagnostic } from "../jev-bridge.mjs";
+} from "../witness-evidence.mjs";
+import { redactDiagnostic } from "../witness-bridge.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/p1-scenarios.json", import.meta.url), "utf8"));
 const scenario = id => fixture.scenarios.find(item => item.id === id);

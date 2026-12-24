@@ -308,7 +308,7 @@ export function validatePrivateDir(dir, { create = false } = {}) {
 }
 
 export function resolveCheckLogRoot(env = process.env) {
-  const explicit = env && typeof env === "object" ? env.DSH_JEV_CHECK_LOG_DIR : undefined;
+  const explicit = env && typeof env === "object" ? env.DSH_WITNESS_CHECK_LOG_DIR : undefined;
   if (typeof explicit === "string" && explicit.length > 0) {
     try {
       return { root: validatePrivateDir(explicit, { create: true }), error: null };
@@ -318,11 +318,11 @@ export function resolveCheckLogRoot(env = process.env) {
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
   try {
-    const root = validatePrivateDir(`/var/tmp/jev-checks-${uid}`, { create: true });
+    const root = validatePrivateDir(`/var/tmp/witness-checks-${uid}`, { create: true });
     return { root, error: null };
   } catch (primaryError) {
     try {
-      const root = validatePrivateDir(join(tmpdir(), `jev-checks-${uid}`), { create: true });
+      const root = validatePrivateDir(join(tmpdir(), `witness-checks-${uid}`), { create: true });
       return { root, error: null };
     } catch (fallbackError) {
       return { root: null, error: String(fallbackError?.message || fallbackError) };
@@ -397,7 +397,7 @@ const SECRET_ENV_SUFFIXES = [
 
 function isSecretEnvName(name) {
   const upper = String(name || "").toUpperCase();
-  if (upper.startsWith("DSH_JEV_")) return true;
+  if (upper.startsWith("DSH_WITNESS_")) return true;
   if (SECRET_ENV_NAMES.has(upper)) return true;
   if (SECRET_ENV_MARKERS.some(marker => upper.includes(marker))) return true;
   return SECRET_ENV_SUFFIXES.some(suffix => upper.endsWith(suffix));

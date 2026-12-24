@@ -1,14 +1,14 @@
 //! Deterministic offline replay tests converting sanitized Stage 1 wire
-//! fixtures through `jev_proxy::acceptance_replay` into `attest_core::evaluate`.
+//! fixtures through `witness_proxy::acceptance_replay` into `witness_core::evaluate`.
 
-use attest_core::{
+use serde::Deserialize;
+use serde_json::Value;
+use witness_core::{
     evaluate, AcceptanceStatus, Assumption, AssumptionStatus, ConflictKind, Contract,
     FileDiffExcerpt, ProofStatus, ReportStatus, ReviewRecord, ReviewVerdict, ReviewerKind,
     UnresolvedReason, WorkspaceSnapshot,
 };
-use jev_proxy::acceptance_replay::evidence_store_from_wire;
-use serde::Deserialize;
-use serde_json::Value;
+use witness_proxy::acceptance_replay::evidence_store_from_wire;
 
 #[derive(Deserialize)]
 struct ReplayFixture {
@@ -26,7 +26,7 @@ fn load_fixture(raw: &str) -> ReplayFixture {
     serde_json::from_str(raw).expect("valid replay fixture JSON")
 }
 
-fn eval_fixture(f: &ReplayFixture) -> attest_core::AcceptanceVerdict {
+fn eval_fixture(f: &ReplayFixture) -> witness_core::AcceptanceVerdict {
     let store = evidence_store_from_wire(
         &f.wire_evidence,
         &f.contract.task_id,

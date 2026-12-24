@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { classifyCheckInvocation } from "../jev-verifier.mjs";
+import { classifyCheckInvocation } from "../witness-verifier.mjs";
 
 const fixtures = JSON.parse(readFileSync(new URL("../../tests/check-fixtures.json", import.meta.url), "utf8"));
 
 test("structured check fixtures keep verification scopes aligned", () => {
-  assert.equal(fixtures.schema, "jev-check-fixtures/1");
+  assert.equal(fixtures.schema, "witness-check-fixtures/1");
   assert.ok(Array.isArray(fixtures.cases) && fixtures.cases.length > 0);
   for (const fixture of fixtures.cases) {
     const classified = classifyCheckInvocation({

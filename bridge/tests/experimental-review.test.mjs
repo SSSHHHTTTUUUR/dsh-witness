@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { apply } from "../jev-bridge.mjs";
+import { apply } from "../witness-bridge.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -41,7 +41,7 @@ async function experimentalFixture(t, respond, flags = {}) {
   const ctx = makeCtx();
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({
         workflow_mode: "experimental-review",
         experimental_review: true,
@@ -49,18 +49,18 @@ async function experimentalFixture(t, respond, flags = {}) {
         ...flags,
       });
     }
-    if (path === "/jev/diagnostic-event") {
+    if (path === "/witness/diagnostic-event") {
       traces.push(JSON.parse(init.body));
       return Response.json({});
     }
-    if (path !== "/jev/diagnose") return Response.json({});
+    if (path !== "/witness/diagnose") return Response.json({});
     calls.push({ headers: init.headers, redirect: init.redirect, ...JSON.parse(init.body) });
     return Response.json(await respond(calls.at(-1), calls));
   });
   apply(ctx, {
     baseURL: "http://127.0.0.1:9999", controlToken: "fixture",
     verificationReminders: false,
-    metadata: { bridge_version: "0.2.2", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
+    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = (text, number = 1, subject = worker, turn = 1) => {
@@ -79,7 +79,7 @@ async function experimentalFixture(t, respond, flags = {}) {
     await pending;
     await new Promise(resolve => setImmediate(resolve));
   };
-  const status = async () => (await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "status" })).text;
+  const status = async () => (await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput: "status" })).text;
   return { ctx, calls, traces, worker, hook, step, run, stop, status };
 }
 
@@ -298,7 +298,7 @@ test("experimental real plan review deduplicates ticks, rechecks material todos 
   const restored = await step("", 3);
   assert.equal(restored.messages.length, 1);
   const restoredText = restored.messages[0].content[0].text;
-  assert.match(restoredText, /^\[jev\] Post-compaction anchor \(compaction cmp-exp\)/);
+  assert.match(restoredText, /^\[witness\] Post-compaction anchor \(compaction cmp-exp\)/);
   assert.match(restoredText, /Obligations:\n- r2: Do not force push \(prohibition\)/);
   assert.doesNotMatch(restoredText, /Compaction restored critical obligations/);
   assert.doesNotMatch(restoredText, /PRIVATE SUMMARY TEXT|PRIVATE CHECKPOINT TEXT/);
@@ -316,11 +316,11 @@ test("experimental real plan review deduplicates ticks, rechecks material todos 
 });
 
 test("experimental trace chain records identical-text notice overwrite and next-step events", async (t) => {
-  const oldDir = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = "/tmp/jev-experimental-trace-test";
+  const oldDir = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = "/tmp/witness-experimental-trace-test";
   t.after(() => {
-    if (oldDir === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = oldDir;
+    if (oldDir === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = oldDir;
   });
   const fixture = await experimentalFixture(t, ({ kind }) => {
     if (kind === "triage") {
@@ -365,12 +365,12 @@ test("experimental trace chain records identical-text notice overwrite and next-
 
 
 test("checkpoint restore keeps the one-continuation bound and limitation", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "jev-exp-restore-"));
-  const previous = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = dir;
+  const dir = mkdtempSync(join(tmpdir(), "witness-exp-restore-"));
+  const previous = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = dir;
   t.after(() => {
-    if (previous === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = previous;
+    if (previous === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = previous;
     rmSync(dir, { recursive: true, force: true });
   });
   const fixture = await experimentalFixture(t, ({ kind }) => {
@@ -414,7 +414,7 @@ test("manual fact_check and review use the supplied claims in both specs and fin
   await step("Run cargo test");
   await run("bash", { command: "cargo test" }, "passed", { exitCode: 0 });
   for (const kind of ["fact_check", "review"]) {
-    const answer = await ctx.toolsMap.get("jev_" + kind).execute({ items }, { agent: worker });
+    const answer = await ctx.toolsMap.get("witness_" + kind).execute({ items }, { agent: worker });
     assert.equal(calls.at(-1).kind, kind);
     assert.deepEqual(calls.at(-1).items, items);
     assert.deepEqual(calls.at(-1).requirement_specs.map(r => r.text), items);
@@ -424,12 +424,12 @@ test("manual fact_check and review use the supplied claims in both specs and fin
 });
 
 function isolateDiagnostics(t) {
-  const dir = mkdtempSync(join(tmpdir(), "jev-funnel-"));
-  const old = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = dir;
+  const dir = mkdtempSync(join(tmpdir(), "witness-funnel-"));
+  const old = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = dir;
   t.after(() => {
-    if (old === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = old;
+    if (old === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = old;
     rmSync(dir, { recursive: true, force: true });
   });
 }
@@ -440,7 +440,7 @@ test("acceptance funnel counts distinct selected citations and emits only counte
     kind === "triage" ? { status: "ready", requirements: ["Check release"] } :
       { status: "verified", items: [{ evidence: [evidence[0].id, evidence[0].id, "unknown"] }] });
   await step("Check release");
-  hook("tools/result", { name: "jev_review", agent: worker }, {});
+  hook("tools/result", { name: "witness_review", agent: worker }, {});
   hook("tools/result", { name: "read", agent: worker }, { errorCode: "ABORTED_BEFORE_DISPATCH" });
   await run("read", { path: "src/lib.rs" }, "old source");
   await run("edit", { path: "src/lib.rs" }, "changed");
@@ -479,7 +479,7 @@ for (const [command, prior, masked, before, current] of [
     await step("Check formatting");
     if (prior) await run("bash", { command: "cargo test" }, "old", { exitCode: 0 });
     await run("bash", { command }, "combined", { exitCode: 0 });
-    const answer = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+    const answer = await ctx.toolsMap.get("witness_acceptance").execute({}, { agent: worker });
     assert.equal(answer.verdict, current ? "verified" : "unverified");
     const f = JSON.parse(traces.find(e => e.event === "evidence_funnel").detail);
     assert.equal(f.current, current);
@@ -525,7 +525,7 @@ for (const replay of bridge_replays) {
       denied: () => run("bash", { command: "ls output" }, "Permission denied", { exitCode: 1 }, true),
     };
     for (const event of replay.events) await actions[event]();
-    const answer = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+    const answer = await ctx.toolsMap.get("witness_acceptance").execute({}, { agent: worker });
     assert.equal(answer.verdict, replay.expected);
     assert.equal(calls.filter(c => c.kind === "triage").length, 1);
     const funnel = JSON.parse(traces.find(e => e.event === "evidence_funnel").detail);
@@ -612,7 +612,7 @@ test("zero failures and redirected output preserve exact check proof", async t =
 test("node --check before node --test preserves valid test evidence and run scratch log cleanup preserves proof", async t => {
   isolateDiagnostics(t);
   const scratchRoot = /^\/tmp(?:\/|$)/.test(tmpdir()) ? "/var/tmp" : tmpdir();
-  const base = realpathSync(mkdtempSync(join(scratchRoot, "jev-exp-scratch-")));
+  const base = realpathSync(mkdtempSync(join(scratchRoot, "witness-exp-scratch-")));
   const runScratch = join(base, "run-1", "scratch");
   const temp = join(runScratch, "tmp");
   mkdirSync(temp, { recursive: true });

@@ -1,8 +1,8 @@
 //! Shared structured check-classification parity fixtures.
 
-use jev_proxy::check::{classify_check_invocation, CheckClassification};
 use serde::Deserialize;
 use std::path::PathBuf;
+use witness_proxy::check::{classify_check_invocation, CheckClassification};
 
 #[derive(Deserialize)]
 struct Case {
@@ -30,7 +30,7 @@ fn load() -> Fixtures {
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let fixtures: Fixtures = serde_json::from_str(&text).expect("parse check fixtures");
-    assert_eq!(fixtures.schema, "jev-check-fixtures/1");
+    assert_eq!(fixtures.schema, "witness-check-fixtures/1");
     assert!(
         fixtures.cases.len() >= 50,
         "expected at least 50 check fixtures, got {}",

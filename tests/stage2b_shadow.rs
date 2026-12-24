@@ -1,6 +1,6 @@
 //! Integration tests for Stage 2B: contract storage, worker immutability,
-//! `/jev/goals` (full vs delta, 0 upstream LLM calls, isolation), and
-//! `/jev/diagnose` shadow acceptance telemetry in `verdicts.jsonl`.
+//! `/witness/goals` (full vs delta, 0 upstream LLM calls, isolation), and
+//! `/witness/diagnose` shadow acceptance telemetry in `verdicts.jsonl`.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -11,13 +11,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::routing::post;
 use axum::{Json, Router};
-use jev_proxy::{Cli, DecisionsRoute, FileConfig, ProxyApp, Settings, WorkflowMode};
 use reqwest::Client;
 use serde_json::{json, Value};
+use witness_proxy::{Cli, DecisionsRoute, FileConfig, ProxyApp, Settings, WorkflowMode};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "jev-stage2b-{tag}-{}-{}",
+        "witness-stage2b-{tag}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -96,9 +96,9 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Missing control token -> 403.
     let res = client
-        .get(format!("{base}/jev/goals"))
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .get(format!("{base}/witness/goals"))
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .send()
         .await
         .unwrap();
@@ -133,11 +133,11 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         ]
     });
     let worker_try = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
-        .header("x-jev-contract-role", "worker")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
+        .header("x-witness-contract-role", "worker")
         .json(&contract_body)
         .send()
         .await
@@ -146,11 +146,11 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Orchestrator registers explicit contract -> rev 1.
     let reg: Value = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
-        .header("x-jev-contract-role", "orchestrator")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
+        .header("x-witness-contract-role", "orchestrator")
         .json(&contract_body)
         .send()
         .await
@@ -164,24 +164,24 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(reg["remaining"].as_array().unwrap().len(), 1);
     assert_eq!(reg["assumptions"].as_array().unwrap().len(), 1);
 
-    // Missing or duplicate x-jev-contract-role headers fail closed -> 403.
+    // Missing or duplicate x-witness-contract-role headers fail closed -> 403.
     let missing_role = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .json(&contract_body)
         .send()
         .await
         .unwrap();
     assert_eq!(missing_role.status(), 403);
     let dup_role = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
-        .header("x-jev-contract-role", "orchestrator")
-        .header("x-jev-contract-role", "worker")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
+        .header("x-witness-contract-role", "orchestrator")
+        .header("x-witness-contract-role", "worker")
         .json(&contract_body)
         .send()
         .await
@@ -195,11 +195,11 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         "obligations": []
     });
     let weaken_res = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
-        .header("x-jev-contract-role", "orchestrator")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
+        .header("x-witness-contract-role", "orchestrator")
         .json(&weaken_body)
         .send()
         .await
@@ -227,11 +227,11 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         ]
     });
     let amended: Value = client
-        .post(format!("{base}/jev/contracts"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
-        .header("x-jev-contract-role", "orchestrator")
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
+        .header("x-witness-contract-role", "orchestrator")
         .json(&amend_body)
         .send()
         .await
@@ -246,12 +246,12 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     );
     let snap_hash = amended["snapshot_hash"].as_str().unwrap().to_string();
 
-    // Repeated /jev/goals returns delta; full=true returns complete snapshot.
+    // Repeated /witness/goals returns delta; full=true returns complete snapshot.
     let delta: Value = client
-        .post(format!("{base}/jev/goals"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/goals"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .json(&json!({ "task_id": "task-1", "since_revision": 2, "since_hash": snap_hash }))
         .send()
         .await
@@ -264,10 +264,10 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(delta["remaining"].as_array().unwrap().len(), 0);
 
     let full: Value = client
-        .get(format!("{base}/jev/goals?task_id=task-1&full=true"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .send()
         .await
         .unwrap()
@@ -279,10 +279,10 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Cross-session isolation: sess-b sees empty contract_source="none".
     let other: Value = client
-        .get(format!("{base}/jev/goals?task_id=task-1&full=true"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-b")
-        .header("x-jev-agent", "agent-1")
+        .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-b")
+        .header("x-witness-agent", "agent-1")
         .send()
         .await
         .unwrap()
@@ -294,10 +294,10 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Cross-agent isolation inside the same session.
     let other_agent: Value = client
-        .get(format!("{base}/jev/goals?task_id=task-1&full=true"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-2")
+        .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-2")
         .send()
         .await
         .unwrap()
@@ -307,12 +307,12 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(other_agent["contract_source"], "none");
     assert_eq!(other_agent["total"], 0);
 
-    // Oversized /jev/goals body is rejected with 413 (8 KiB limit).
+    // Oversized /witness/goals body is rejected with 413 (8 KiB limit).
     let huge_goals = client
-        .post(format!("{base}/jev/goals"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/goals"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .header("content-type", "application/json")
         .body(format!("{{\"task_id\":\"{}\"}}", "x".repeat(9 * 1024)))
         .send()
@@ -322,19 +322,19 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Reset clears goal store.
     let _ = client
-        .post(format!("{base}/jev/control"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/control"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .json(&json!({ "command": "reset" }))
         .send()
         .await
         .unwrap();
     let after_reset: Value = client
-        .get(format!("{base}/jev/goals?task_id=task-1&full=true"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-a")
-        .header("x-jev-agent", "agent-1")
+        .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-a")
+        .header("x-witness-agent", "agent-1")
         .send()
         .await
         .unwrap()
@@ -395,10 +395,10 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     });
 
     let resp: Value = client
-        .post(format!("{base}/jev/diagnose"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-shadow")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/diagnose"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-shadow")
+        .header("x-witness-agent", "agent-1")
         .json(&diagnose_body)
         .send()
         .await
@@ -425,12 +425,12 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert!(!log_text.contains("test result: ok. 3 passed"));
     assert!(!log_text.contains("stage2b-secret-token"));
 
-    // Shadow state is immediately readable via /jev/goals with 0 extra LLM calls.
+    // Shadow state is immediately readable via /witness/goals with 0 extra LLM calls.
     let goals: Value = client
-        .post(format!("{base}/jev/goals"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-shadow")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/goals"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-shadow")
+        .header("x-witness-agent", "agent-1")
         .json(&json!({ "task_id": "task-shadow-1", "full": true }))
         .send()
         .await
@@ -444,10 +444,10 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
 
     // Non-acceptance diagnose calls omit shadow_acceptance* fields completely.
     let triage_resp: Value = client
-        .post(format!("{base}/jev/diagnose"))
-        .header("x-jev-control-token", "stage2b-secret-token")
-        .header("x-jev-session", "sess-shadow")
-        .header("x-jev-agent", "agent-1")
+        .post(format!("{base}/witness/diagnose"))
+        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-session", "sess-shadow")
+        .header("x-witness-agent", "agent-1")
         .json(&json!({
             "kind": "triage",
             "goal": "Read README",

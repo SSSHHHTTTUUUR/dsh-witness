@@ -1,5 +1,5 @@
 {
-  "schema": "jev-command-fixtures/1",
+  "schema": "witness-command-fixtures/1",
   "about": "Shared mutation/verification classification fixtures consumed by tests/command_fixtures.rs and bridge/tests/command-fixtures.test.mjs.",
   "fields": {
     "mutating": "Rust is_mutating(bash, command) and bridge didMutate({name:'bash'}, command)",
@@ -282,7 +282,7 @@
     },
     {
       "id": "ver-cargo-redirect",
-      "command": "cargo test > /tmp/jev-test.log 2>&1",
+      "command": "cargo test > /tmp/witness-test.log 2>&1",
       "mutating": true,
       "verifier": true,
       "workspace_write": false
@@ -317,7 +317,7 @@
     },
     {
       "id": "ver-node-test",
-      "command": "node --test bridge/tests/jev.test.mjs",
+      "command": "node --test bridge/tests/witness.test.mjs",
       "mutating": true,
       "verifier": true,
       "workspace_write": false
@@ -408,7 +408,7 @@
     },
     {
       "id": "ver-make-dry-redirect",
-      "command": "make test -n > /tmp/jev-make.log",
+      "command": "make test -n > /tmp/witness-make.log",
       "mutating": true,
       "verifier": false,
       "workspace_write": false

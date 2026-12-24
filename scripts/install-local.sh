@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build jev-proxy, atomically install dsh-jev + runtime + revision into ~/.local,
-# print SHA-256 checksums, and run `dsh-jev --check`.
+# Build witness-proxy, atomically install dsh-witness + runtime + revision into ~/.local,
+# print SHA-256 checksums, and run `dsh-witness --check`.
 set -euo pipefail
 
 skip_check=0
@@ -21,17 +21,17 @@ done
 : "${HOME:?HOME is required}"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 bin_dir="$HOME/.local/bin"
-lib_dir="$HOME/.local/lib/dsh-jev"
+lib_dir="$HOME/.local/lib/dsh-witness"
 cfg_dir="$HOME/.config/dsh"
 
-# Refuse to replace binaries while dsh-jev or jev-proxy is running.
+# Refuse to replace binaries while dsh-witness or witness-proxy is running.
 running=$(python3 - <<'PY'
 import os
 from pathlib import Path
 
 self_pid = os.getpid()
 parent_pid = os.getppid()
-targets = {"dsh-jev", "jev-proxy"}
+targets = {"dsh-witness", "witness-proxy"}
 found = []
 for entry in Path("/proc").iterdir():
     if not entry.name.isdigit():
@@ -65,11 +65,11 @@ if found:
 PY
 )
 if [ -n "$running" ]; then
-    printf 'install-local: refusing install while dsh-jev/jev-proxy is running:\n%s\n' "$running" >&2
+    printf 'install-local: refusing install while dsh-witness/witness-proxy is running:\n%s\n' "$running" >&2
     exit 1
 fi
 
-revision="${JEV_PROXY_REVISION:-}"
+revision="${WITNESS_PROXY_REVISION:-}"
 revision="${revision%%$'\n'*}"
 revision="${revision#"${revision%%[![:space:]]*}"}"
 revision="${revision%"${revision##*[![:space:]]}"}"
@@ -87,7 +87,7 @@ fi
 
 (
     cd -- "$root"
-    JEV_PROXY_REVISION="$revision" cargo build --release --locked
+    WITNESS_PROXY_REVISION="$revision" cargo build --release --locked
 )
 
 tmp_files=()
@@ -113,32 +113,32 @@ tmp_files+=("$rev_tmp")
 printf '%s\n' "$revision" > "$rev_tmp"
 
 mkdir -p -m 0755 -- "$bin_dir" "$lib_dir"
-atomic_install 0755 "$root/scripts/dsh-jev-launcher.py" "$bin_dir/dsh-jev"
-atomic_install 0700 "$root/target/release/jev-proxy" "$lib_dir/jev-proxy"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
+atomic_install 0755 "$root/scripts/dsh-witness-launcher.py" "$bin_dir/dsh-witness"
+atomic_install 0700 "$root/target/release/witness-proxy" "$lib_dir/witness-proxy"
+for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs; do
     atomic_install 0600 "$root/bridge/$module" "$lib_dir/$module"
 done
 atomic_install 0600 "$rev_tmp" "$lib_dir/revision"
 
-if [ -e "$cfg_dir/jev.toml" ]; then
-    printf 'kept existing %s\n' "$cfg_dir/jev.toml"
+if [ -e "$cfg_dir/witness.toml" ]; then
+    printf 'kept existing %s\n' "$cfg_dir/witness.toml"
 else
     mkdir -p -m 0700 -- "$cfg_dir"
-    atomic_install 0600 "$root/config.example.toml" "$cfg_dir/jev.toml"
-    printf 'installed example %s; review it before use\n' "$cfg_dir/jev.toml"
+    atomic_install 0600 "$root/config.example.toml" "$cfg_dir/witness.toml"
+    printf 'installed example %s; review it before use\n' "$cfg_dir/witness.toml"
 fi
 
 printf 'revision: %s\n' "$revision"
 sha256sum \
-    "$bin_dir/dsh-jev" \
-    "$lib_dir/jev-proxy" \
-    "$lib_dir/jev-bridge.mjs" \
-    "$lib_dir/jev-evidence.mjs" \
-    "$lib_dir/jev-progress.mjs" \
-    "$lib_dir/jev-verifier.mjs" \
-    "$lib_dir/jev-check.mjs" \
+    "$bin_dir/dsh-witness" \
+    "$lib_dir/witness-proxy" \
+    "$lib_dir/witness-bridge.mjs" \
+    "$lib_dir/witness-evidence.mjs" \
+    "$lib_dir/witness-progress.mjs" \
+    "$lib_dir/witness-verifier.mjs" \
+    "$lib_dir/witness-check.mjs" \
     "$lib_dir/revision"
 
 if [ "$skip_check" -eq 0 ]; then
-    "$bin_dir/dsh-jev" --check
+    "$bin_dir/dsh-witness" --check
 fi

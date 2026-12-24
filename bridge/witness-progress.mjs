@@ -86,7 +86,7 @@ export function createProgressDetector(snapshot, initialRevision) {
     probes.clear();
   }
   const observe = ({ name, arguments: args, result, failed, revision: current }) => {
-    if (!name || name.startsWith("jev_")) return null;
+    if (!name || name.startsWith("witness_")) return null;
     if (current !== revision) reset();
     revision = current;
     const blocks = Array.isArray(result?.content) ? result.content : [];

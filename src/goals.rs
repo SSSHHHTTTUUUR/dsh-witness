@@ -1,19 +1,19 @@
 //! Out-of-context contract storage, deterministic shadow contract builder,
-//! `/jev/goals` snapshot/delta engine, and shadow acceptance evaluation.
+//! `/witness/goals` snapshot/delta engine, and shadow acceptance evaluation.
 //!
 //! All state lives in Rust per `(session_id, agent_id)` scope and is keyed by
-//! `task_id`. Nothing here changes live `/jev/diagnose` verdicts or steering.
+//! `task_id`. Nothing here changes live `/witness/diagnose` verdicts or steering.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use attest_core::{
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use witness_core::{
     evaluate, validate_forbidden_pattern, AcceptanceStatus, AcceptanceVerdict, Assumption,
     Contract, EvidenceStore, FileDiffExcerpt, GoalId, Obligation, ObligationKind, ObligationOrigin,
     Phase, ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind,
     TaskMode, WorkspaceSnapshot, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::acceptance_replay::evidence_store_from_diagnostics;
 use crate::diagnostics::{self, scrub};
@@ -431,7 +431,7 @@ impl GoalStore {
             return Err((400, "invalid task_id".into()));
         }
         if session_id.trim().is_empty() {
-            return Err((400, "scoped x-jev-session is required".into()));
+            return Err((400, "scoped x-witness-session is required".into()));
         }
         if let Some(cid) = req.contract_id.as_deref() {
             if !cid.trim().is_empty() && !valid_clean_id(cid) {

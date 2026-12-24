@@ -104,7 +104,7 @@ impl Verdict {
     pub fn note(&self) -> String {
         clip(
             &format!(
-                "[jev] {} (max noul {:.2}). {}",
+                "[witness] {} (max noul {:.2}). {}",
                 self.action, self.max_noul, self.detail
             ),
             500,
@@ -121,13 +121,13 @@ impl Verdict {
         };
         let text = match signal {
             "drift" => format!(
-                "[jev] Pinned goal: {goal}. The last checkpoint looked off-task; return to the requested work."
+                "[witness] Pinned goal: {goal}. The last checkpoint looked off-task; return to the requested work."
             ),
             "premature" => format!(
-                "[jev] Pinned goal: {goal}. It is not complete yet; run the remaining checks before claiming completion."
+                "[witness] Pinned goal: {goal}. It is not complete yet; run the remaining checks before claiming completion."
             ),
             "loop" => format!(
-                "[jev] Pinned goal: {goal}. You are repeating a step; change approach or report the blocker."
+                "[witness] Pinned goal: {goal}. You are repeating a step; change approach or report the blocker."
             ),
             _ => self.note(),
         };
@@ -303,7 +303,7 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// `jev_consult`: one typed question on the Decisions API. `choice` picks
+/// `witness_consult`: one typed question on the Decisions API. `choice` picks
 /// one of the worker's options, `score` returns a 0..=1 noul, `boolean`
 /// answers true or false. Any transport or parse failure is a short `Err`
 /// and the route fails open.
@@ -434,7 +434,7 @@ pub struct ApprovalAssess<'a> {
     pub pinned_goal: &'a str,
 }
 
-/// `/jev/approval-assess` backend: one strict typed binary question on the
+/// `/witness/approval-assess` backend: one strict typed binary question on the
 /// existing Decisions transport, under the existing single deadline. The
 /// answer is (matched, provider reason). A provider reason is returned ONLY
 /// when the provider sends one; nothing is invented. Any transport or

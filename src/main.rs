@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::process::exit;
 
-use jev_proxy::{
+use witness_proxy::{
     default_config_path, load_or_create, parse_cli, CliParse, ProxyApp, Settings, USAGE,
 };
 
@@ -14,17 +14,17 @@ async fn main() {
         }
         Ok(CliParse::Run(cli)) => cli,
         Err(err) => {
-            eprintln!("jev-proxy: {err}");
+            eprintln!("witness-proxy: {err}");
             exit(2);
         }
     };
     if let Err(err) = run(cli).await {
-        eprintln!("jev-proxy: {err:#}");
+        eprintln!("witness-proxy: {err:#}");
         exit(1);
     }
 }
 
-async fn run(cli: jev_proxy::Cli) -> anyhow::Result<()> {
+async fn run(cli: witness_proxy::Cli) -> anyhow::Result<()> {
     let config_path = match &cli.config {
         Some(path) => path.clone(),
         None => default_config_path()?,
@@ -42,9 +42,9 @@ async fn run(cli: jev_proxy::Cli) -> anyhow::Result<()> {
     if let Some(path) = &settings.port_file {
         write_port_file(path, addr)?;
     }
-    eprintln!("jev-proxy: listening on {addr}");
-    eprintln!("jev-proxy: upstream proxy {}", settings.upstream_proxy);
-    eprintln!("jev-proxy: mode {}", settings.mode);
+    eprintln!("witness-proxy: listening on {addr}");
+    eprintln!("witness-proxy: upstream proxy {}", settings.upstream_proxy);
+    eprintln!("witness-proxy: mode {}", settings.mode);
     arm_signals();
     axum::serve(listener, app.router()).await?;
     Ok(())
@@ -68,14 +68,14 @@ fn arm_signals() {
         let mut term = match signal(SignalKind::terminate()) {
             Ok(term) => term,
             Err(err) => {
-                eprintln!("jev-proxy: could not install SIGTERM handler: {err}");
+                eprintln!("witness-proxy: could not install SIGTERM handler: {err}");
                 exit(1);
             }
         };
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 if let Err(err) = result {
-                    eprintln!("jev-proxy: SIGINT handler failed: {err}");
+                    eprintln!("witness-proxy: SIGINT handler failed: {err}");
                     exit(1);
                 }
             }

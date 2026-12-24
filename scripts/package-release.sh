@@ -5,13 +5,13 @@ set -euo pipefail
 
 version="${1:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)}"
 [ -n "$version" ] || { echo "package-release: cannot read Cargo.toml version" >&2; exit 2; }
-name="jev-proxy-v${version}-linux-x86_64"
+name="witness-proxy-v${version}-linux-x86_64"
 stage_root="target/release/stage"
 stage="$stage_root/$name"
 assets="target/release/assets"
 tarball="target/release/$name.tar.gz"
 
-revision="${JEV_PROXY_REVISION:-}"
+revision="${WITNESS_PROXY_REVISION:-}"
 if [ -z "$revision" ]; then
     if head=$(git rev-parse --short HEAD 2>/dev/null) && [ -n "$head" ]; then
         if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
@@ -24,24 +24,24 @@ if [ -z "$revision" ]; then
     fi
 fi
 
-JEV_PROXY_REVISION="$revision" cargo build --release --locked
+WITNESS_PROXY_REVISION="$revision" cargo build --release --locked
 
 rm -rf "$stage" "$tarball" "$assets"
-mkdir -p "$stage/bin" "$stage/lib/dsh-jev" "$stage/config" "$stage/share/doc/jev-proxy" "$assets"
-chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-jev" "$stage/config" \
-    "$stage/share" "$stage/share/doc" "$stage/share/doc/jev-proxy"
+mkdir -p "$stage/bin" "$stage/lib/dsh-witness" "$stage/config" "$stage/share/doc/witness-proxy" "$assets"
+chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-witness" "$stage/config" \
+    "$stage/share" "$stage/share/doc" "$stage/share/doc/witness-proxy"
 
-install -m 0755 target/release/jev-proxy "$stage/lib/dsh-jev/jev-proxy"
-install -m 0755 scripts/dsh-jev-launcher.py "$stage/bin/dsh-jev"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
-    install -m 0600 "bridge/$module" "$stage/lib/dsh-jev/$module"
+install -m 0755 target/release/witness-proxy "$stage/lib/dsh-witness/witness-proxy"
+install -m 0755 scripts/dsh-witness-launcher.py "$stage/bin/dsh-witness"
+for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs; do
+    install -m 0600 "bridge/$module" "$stage/lib/dsh-witness/$module"
 done
-printf '%s\n' "$revision" > "$stage/lib/dsh-jev/revision"
-chmod 0600 "$stage/lib/dsh-jev/revision"
-install -m 0600 config.example.toml "$stage/config/jev.toml.example"
-install -m 0644 README.md CHANGELOG.md LICENSE "$stage/share/doc/jev-proxy/"
+printf '%s\n' "$revision" > "$stage/lib/dsh-witness/revision"
+chmod 0600 "$stage/lib/dsh-witness/revision"
+install -m 0600 config.example.toml "$stage/config/witness.toml.example"
+install -m 0644 README.md CHANGELOG.md LICENSE "$stage/share/doc/witness-proxy/"
 if [ -f "docs/release-notes-$version.md" ]; then
-    install -m 0644 "docs/release-notes-$version.md" "$stage/share/doc/jev-proxy/"
+    install -m 0644 "docs/release-notes-$version.md" "$stage/share/doc/witness-proxy/"
 fi
 
 cat > "$stage/install.sh" <<'INSTALL'
@@ -49,18 +49,19 @@ cat > "$stage/install.sh" <<'INSTALL'
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")" && pwd)
 : "${HOME:?HOME is required}"
-install -Dm755 "$root/bin/dsh-jev" "$HOME/.local/bin/dsh-jev"
-install -Dm700 "$root/lib/dsh-jev/jev-proxy" "$HOME/.local/lib/dsh-jev/jev-proxy"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs revision; do
-    install -Dm600 "$root/lib/dsh-jev/$module" "$HOME/.local/lib/dsh-jev/$module"
+install -Dm755 "$root/bin/dsh-witness" "$HOME/.local/bin/dsh-witness"
+install -Dm700 "$root/lib/dsh-witness/witness-proxy" "$HOME/.local/lib/dsh-witness/witness-proxy"
+for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs revision; do
+    install -Dm600 "$root/lib/dsh-witness/$module" "$HOME/.local/lib/dsh-witness/$module"
 done
-if [ -e "$HOME/.config/dsh/jev.toml" ]; then
-    printf 'kept existing %s\n' "$HOME/.config/dsh/jev.toml"
+if [ -e "$HOME/.config/dsh/witness.toml" ]; then
+    printf 'kept existing %s\n' "$HOME/.config/dsh/witness.toml"
 else
-    install -Dm600 "$root/config/jev.toml.example" "$HOME/.config/dsh/jev.toml"
-    printf 'installed example %s; review it before use\n' "$HOME/.config/dsh/jev.toml"
+    mkdir -p -m 0700 "$HOME/.config/dsh"
+    install -Dm600 "$root/config/witness.toml.example" "$HOME/.config/dsh/witness.toml"
+    printf 'installed example %s; review it before use\n' "$HOME/.config/dsh/witness.toml"
 fi
-printf 'installed; configure API keys, then run %s --check\n' "$HOME/.local/bin/dsh-jev"
+printf 'installed; configure API keys, then run %s --check\n' "$HOME/.local/bin/dsh-witness"
 INSTALL
 chmod 0755 "$stage/install.sh"
 
@@ -68,22 +69,22 @@ tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     -C "$stage_root" -cf - "$name" | gzip -9n > "$tarball"
 chmod 0644 "$tarball"
 
-install -m 0755 target/release/jev-proxy "$assets/jev-proxy-v${version}-linux-x86_64"
-install -m 0755 scripts/dsh-jev-launcher.py "$assets/dsh-jev-v${version}"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
+install -m 0755 target/release/witness-proxy "$assets/witness-proxy-v${version}-linux-x86_64"
+install -m 0755 scripts/dsh-witness-launcher.py "$assets/dsh-witness-v${version}"
+for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs; do
     install -m 0600 "bridge/$module" "$assets/$module"
 done
-install -m 0600 "$stage/lib/dsh-jev/revision" "$assets/revision"
-install -m 0600 config.example.toml "$assets/jev.toml.example"
+install -m 0600 "$stage/lib/dsh-witness/revision" "$assets/revision"
+install -m 0600 config.example.toml "$assets/witness.toml.example"
 install -m 0755 "$stage/install.sh" "$assets/install.sh"
 
 (
     cd "$assets"
     sha256sum \
-        "jev-proxy-v${version}-linux-x86_64" \
-        "dsh-jev-v${version}" \
-        jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs revision \
-        jev.toml.example install.sh > SHA256SUMS
+        "witness-proxy-v${version}-linux-x86_64" \
+        "dsh-witness-v${version}" \
+        witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs revision \
+        witness.toml.example install.sh > SHA256SUMS
     sha256sum "../$name.tar.gz" | sed "s#$(dirname "../$name.tar.gz")/##" >> SHA256SUMS
 )
 chmod 0644 "$assets/SHA256SUMS"

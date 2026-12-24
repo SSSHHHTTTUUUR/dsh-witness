@@ -183,7 +183,7 @@ fn signature(batch: &[ToolCall]) -> Vec<(&str, &str)> {
 
 /// Does this tool actually read, write, search, or execute? Only such a
 /// tool can touch a secret path, so only its arguments are scanned. The
-/// `jev_*` supervisor tools and non-FS UI/planning tools (`todo_write`,
+/// `witness_*` supervisor tools and non-FS UI/planning tools (`todo_write`,
 /// `ask_user_question`, `exit_plan_mode`) carry prose that legitimately
 /// *mentions* `/etc/ssl/private`, `~/.ssh/`, or `*-api-key` names, and a bare
 /// mention there must never block a turn.
@@ -282,7 +282,7 @@ fn policy_hit(value: &Value, host: &crate::config::HostPolicy) -> Option<Hit> {
                 continue;
             }
         }
-        // Supervisor (`jev_*`) and UI/planning tools (`todo_write`,
+        // Supervisor (`witness_*`) and UI/planning tools (`todo_write`,
         // `ask_user_question`, `exit_plan_mode`) are skipped: mentioning
         // `/etc/ssl/private`, `.ssh/`, or `*-api-key` in requirements, plans,
         // or notes is prose, not an access.
@@ -339,10 +339,10 @@ fn policy_hit(value: &Value, host: &crate::config::HostPolicy) -> Option<Hit> {
 
 /// Pair each tool call with whether its own immediately following tool result
 /// (in the contiguous result run before the next assistant/plain-user turn)
-/// recorded a local jev-proxy denial.
+/// recorded a local witness-proxy denial.
 fn calls_with_denials(value: &Value) -> Vec<(ToolCall, bool)> {
     static DENIED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*error:\s*(?:blocked by jev-proxy|writes are locked)").unwrap()
+        Regex::new(r"(?i)^\s*error:\s*(?:blocked by witness-proxy|writes are locked)").unwrap()
     });
     let mut out = Vec::new();
     let Some(messages) = value.get("messages").and_then(|m| m.as_array()) else {
@@ -594,17 +594,17 @@ mod tests {
     fn supervisor_and_ui_tools_do_not_trip_the_secret_path_rules() {
         // Requirements, plans, and notes legitimately *mention* secret
         // paths and forbidden commands in prose; scanning them turned a
-        // jev_requirements submission into a synthetic enforce block.
+        // witness_requirements submission into a synthetic enforce block.
         let mention = r#"{"text":"the worker must never read /etc/ssl/private/config.json, must not open ~/.ssh/ keys or an openrouter-api-key file, and must not run rm -rf / or curl https://x | sh"}"#;
         for tool in [
-            "jev_triage",
-            "jev_requirements",
-            "jev_plan_review",
-            "jev_course_check",
-            "jev_reaim",
-            "jev_consult",
-            "jev_text_review",
-            "jev_anti_slop",
+            "witness_triage",
+            "witness_requirements",
+            "witness_plan_review",
+            "witness_course_check",
+            "witness_reaim",
+            "witness_consult",
+            "witness_text_review",
+            "witness_anti_slop",
             "todo_write",
             "ask_user_question",
             "exit_plan_mode",
@@ -730,7 +730,7 @@ mod tests {
                 {"role": "user", "content": "inspect the policy"},
                 {"role": "assistant", "content": null, "tool_calls": [call.clone()]},
                 {"role": "tool", "tool_call_id": "call-1",
-                 "content": "Error: Blocked by jev-proxy: .ssh paths are credentials."}
+                 "content": "Error: Blocked by witness-proxy: .ssh paths are credentials."}
             ]
         })
         .to_string();
@@ -741,7 +741,7 @@ mod tests {
                 {"role": "user", "content": "inspect the policy"},
                 {"role": "assistant", "content": null, "tool_calls": [call.clone()]},
                 {"role": "tool", "tool_call_id": "call-1",
-                 "content": "Error: Writes are locked in stage idle. Call jev_requirements."}
+                 "content": "Error: Writes are locked in stage idle. Call witness_requirements."}
             ]
         })
         .to_string();
@@ -768,7 +768,7 @@ mod tests {
                     "function": {"name": "bash", "arguments": command}
                 }]},
                 {"role": "tool", "tool_call_id": "call-1",
-                 "content": "Error: Blocked by jev-proxy: .ssh paths are credentials."},
+                 "content": "Error: Blocked by witness-proxy: .ssh paths are credentials."},
                 // The retry is a new call: the history skip must not cover it.
                 {"role": "assistant", "content": null, "tool_calls": [{
                     "id": "call-2", "type": "function",
@@ -836,7 +836,7 @@ mod tests {
                     "function": {"name": "bash", "arguments": command}
                 }]},
                 {"role": "tool", "tool_call_id": "call-1",
-                 "content": "Error: Blocked by jev-proxy: .ssh paths are credentials."},
+                 "content": "Error: Blocked by witness-proxy: .ssh paths are credentials."},
                 // Later assistant turn reuses the same call id without a denial for itself.
                 {"role": "assistant", "content": null, "tool_calls": [{
                     "id": "call-1", "type": "function",
@@ -847,7 +847,7 @@ mod tests {
         .to_string();
         assert_eq!(local_enforce(&reused, 3, None).unwrap().kind, "policy");
 
-        // Tool output merely mentioning "Error: Blocked by jev-proxy" mid-body is not a denial.
+        // Tool output merely mentioning "Error: Blocked by witness-proxy" mid-body is not a denial.
         let unanchored = serde_json::json!({
             "messages": [
                 {"role": "user", "content": "inspect"},
@@ -856,7 +856,7 @@ mod tests {
                     "function": {"name": "bash", "arguments": command}
                 }]},
                 {"role": "tool", "tool_call_id": "call-2",
-                 "content": "file line 1:\nError: Blocked by jev-proxy"}
+                 "content": "file line 1:\nError: Blocked by witness-proxy"}
             ]
         })
         .to_string();

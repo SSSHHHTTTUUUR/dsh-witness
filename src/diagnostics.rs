@@ -244,7 +244,7 @@ impl Input {
                 || e.tool.len() > 128
                 || e.text.len() > 2000
                 || !ids.insert(&e.id)
-                || e.tool.starts_with("jev_")
+                || e.tool.starts_with("witness_")
                 || scrub(&e.id) != e.id
                 || scrub(&e.tool) != e.tool
                 || e.requirement_id

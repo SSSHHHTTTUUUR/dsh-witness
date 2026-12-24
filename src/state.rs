@@ -119,7 +119,7 @@ impl RollingState {
         &self.goal
     }
 
-    /// Reset per-session supervisor memory on `/jev reset`, keeping the
+    /// Reset per-session supervisor memory on `/witness reset`, keeping the
     /// workspace, streak threshold, and transcript cursor so older edits in an
     /// append-only chat do not immediately re-arm the dirty flag.
     pub fn reset_session(&mut self) {
@@ -420,7 +420,7 @@ fn visible_user_text(text: &str) -> Option<String> {
 }
 
 fn is_proxy_note(text: &str) -> bool {
-    text.trim_start().starts_with("[jev]")
+    text.trim_start().starts_with("[witness]")
 }
 
 fn classify_task(text: &str) -> (&'static str, Vec<String>) {
@@ -1138,7 +1138,7 @@ mod tests {
         state.observe(
             &json!({"messages":[
                 {"role":"user","content":"original request"},
-                {"role":"user","content":"[jev] Pinned goal: original request. Return to it."}
+                {"role":"user","content":"[witness] Pinned goal: original request. Return to it."}
             ]})
             .to_string(),
         );

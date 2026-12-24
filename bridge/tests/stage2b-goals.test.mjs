@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { apply, buildCompactionAnchor } from "../jev-bridge.mjs";
+import { apply, buildCompactionAnchor } from "../witness-bridge.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -26,35 +26,35 @@ function makeAgent(id = "goals-worker") {
 
 const ROOT_CWD = process.cwd();
 
-test("jev_goals is unconditionally registered, read-only, supports delta/full, and leaves evidence_funnel clean", async (t) => {
+test("witness_goals is unconditionally registered, read-only, supports delta/full, and leaves evidence_funnel clean", async (t) => {
   const calls = [];
   const traces = [];
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "jev-s2b-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "jev-s2b-diag-"));
-  const prevDiag = process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-s2b-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-s2b-diag-"));
+  const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = diagDir;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
   t.after(() => {
     process.chdir(ROOT_CWD);
-    if (prevDiag === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = prevDiag;
+    if (prevDiag === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = prevDiag;
     rmSync(workspace, { recursive: true, force: true });
     rmSync(diagDir, { recursive: true, force: true });
   });
   let goalsCallCount = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({ workflow_mode: "experimental-review", experimental_review: true, automatic_diagnostics: true });
     }
-    if (path === "/jev/diagnostic-event") {
+    if (path === "/witness/diagnostic-event") {
       traces.push(JSON.parse(init.body));
       return Response.json({});
     }
-    if (path === "/jev/goals") {
+    if (path === "/witness/goals") {
       goalsCallCount += 1;
       const body = JSON.parse(init.body);
-      calls.push({ path, body, role: init.headers?.["x-jev-contract-role"] || init.headers?.get?.("x-jev-contract-role") });
+      calls.push({ path, body, role: init.headers?.["x-witness-contract-role"] || init.headers?.get?.("x-witness-contract-role") });
       if (!body.full && goalsCallCount > 1) {
         return Response.json({
           task_id: body.task_id || "t1", contract_revision: 2, contract_source: "explicit",
@@ -72,7 +72,7 @@ test("jev_goals is unconditionally registered, read-only, supports delta/full, a
         assumptions: [{ id: "a-env", claim: "offline API_KEY=secret-token-xyz", status: "unverified", reason: "sandbox", affects_obligations: ["g-api"] }],
       });
     }
-    if (path === "/jev/diagnose") {
+    if (path === "/witness/diagnose") {
       const body = JSON.parse(init.body);
       calls.push({ path, body });
       if (body.kind === "triage") return Response.json({ status: "ready", requirements: ["Run tests"] });
@@ -87,10 +87,10 @@ test("jev_goals is unconditionally registered, read-only, supports delta/full, a
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.2.2", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   // Registered unconditionally (no `when` condition gating first model request).
-  const registered = ctx.toolsMap.get("jev_goals");
+  const registered = ctx.toolsMap.get("witness_goals");
   assert.ok(registered);
   assert.equal(registered.opts, undefined);
   assert.ok(ctx.toolsMap.has("run_check"));
@@ -110,14 +110,14 @@ test("jev_goals is unconditionally registered, read-only, supports delta/full, a
   assert.equal(first.delta, false);
   assert.equal(first.remaining.length, 1);
   assert.equal(first.remaining[0].invalidated_by, "contract_amended");
-  assert.equal(calls.find((c) => c.path === "/jev/goals").role, "worker");
+  assert.equal(calls.find((c) => c.path === "/witness/goals").role, "worker");
 
   const second = await registered.def.execute({ since_revision: 2, since_hash: "fnv1a128:abc" }, { agent: worker });
   assert.equal(second.delta, true);
   assert.equal(second.remaining.length, 0);
 
-  // Calling jev_goals must not record anything in evidence_funnel.
-  await hook("tools/result", { name: "jev_goals", agent: worker, arguments: {} }, { content: [], value: second, isError: false });
+  // Calling witness_goals must not record anything in evidence_funnel.
+  await hook("tools/result", { name: "witness_goals", agent: worker, arguments: {} }, { content: [], value: second, isError: false });
 
   // Also record one passing check so legacy finish() does not steer for empty evidence.
   const rcExec = { name: "run_check", agent: worker, arguments: { program: "node", args: ["--test"], workdir: workspace }, callId: "rc-s2b" };
@@ -147,7 +147,7 @@ test("jev_goals is unconditionally registered, read-only, supports delta/full, a
     step: 2,
     turn: 1,
   }, () => ({ kind: "enter", messages: [] }));
-  const lastGoalCall = calls.filter((c) => c.path === "/jev/goals").at(-1);
+  const lastGoalCall = calls.filter((c) => c.path === "/witness/goals").at(-1);
   assert.equal(lastGoalCall.body.full, true);
   const anchorMsg = (preStepRes?.messages || []).at(-1);
   const anchorText = Array.isArray(anchorMsg?.content) ? anchorMsg.content.map((b) => b?.text || "").join("\n") : "";
@@ -197,36 +197,36 @@ test("buildCompactionAnchor ignores delta goals snapshots and enforces 3500B cap
   assert.match(capped.text, /Confirmed evidence/);
 });
 
-test("jev_goals prevents cross-task cache poisoning, preserves agent scope in queueAnchor, and handles concurrent deliver()", async (t) => {
+test("witness_goals prevents cross-task cache poisoning, preserves agent scope in queueAnchor, and handles concurrent deliver()", async (t) => {
   let resolveSlow = null;
   const seenGoalsHeaders = [];
   const worker = { id: "agent-distinct-9", session: { id: "session-distinct-1" }, steered: [], steer(m) { this.steered.push(m); } };
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "jev-s2b-race-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "jev-s2b-race-diag-"));
-  const prevDiag = process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-s2b-race-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-s2b-race-diag-"));
+  const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
-  process.env.DSH_JEV_DIAGNOSTIC_DIR = diagDir;
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
   t.after(() => {
     process.chdir(ROOT_CWD);
-    if (prevDiag === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = prevDiag;
+    if (prevDiag === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = prevDiag;
     rmSync(workspace, { recursive: true, force: true });
     rmSync(diagDir, { recursive: true, force: true });
   });
 
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/config") {
+    if (path === "/witness/config") {
       return Response.json({ workflow_mode: "experimental-review", experimental_review: true, automatic_diagnostics: true });
     }
-    if (path === "/jev/diagnose") {
+    if (path === "/witness/diagnose") {
       return Response.json({ status: "ready", requirements: ["Req"] });
     }
-    if (path === "/jev/goals") {
+    if (path === "/witness/goals") {
       const body = JSON.parse(init.body);
       seenGoalsHeaders.push({
-        agent: init.headers?.["x-jev-agent"] || init.headers?.get?.("x-jev-agent"),
-        session: init.headers?.["x-jev-session"] || init.headers?.get?.("x-jev-session"),
+        agent: init.headers?.["x-witness-agent"] || init.headers?.get?.("x-witness-agent"),
+        session: init.headers?.["x-witness-session"] || init.headers?.get?.("x-witness-session"),
         taskId: body.task_id,
       });
       await new Promise((resolve) => { resolveSlow = resolve; });
@@ -248,7 +248,7 @@ test("jev_goals prevents cross-task cache poisoning, preserves agent scope in qu
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.2.2", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {
@@ -269,7 +269,7 @@ test("jev_goals prevents cross-task cache poisoning, preserves agent scope in qu
   assert.equal(seenGoalsHeaders[0].session, "session-distinct-1");
   assert.equal(seenGoalsHeaders[0].agent, "agent-distinct-9");
 
-  // Fire two concurrent deliver() calls while /jev/goals is still in flight;
+  // Fire two concurrent deliver() calls while /witness/goals is still in flight;
   // also replace task A with task B before resolving so task B stays unpoisoned.
   const d1 = hook("agent/pre-step", { agent: worker, messages: [], step: 2, turn: 1 }, () => ({ kind: "enter", messages: [] }));
   const d2 = hook("agent/pre-step", { agent: worker, messages: [], step: 3, turn: 1 }, () => ({ kind: "enter", messages: [] }));
@@ -287,10 +287,10 @@ test("jev_goals prevents cross-task cache poisoning, preserves agent scope in qu
   assert.match(text1, /g-refreshed/);
   assert.doesNotMatch(text2, /g-refreshed/);
 
-  // Trigger compaction on task B with /jev/goals failing: task B must NOT carry task A's g-refreshed snapshot.
+  // Trigger compaction on task B with /witness/goals failing: task B must NOT carry task A's g-refreshed snapshot.
   t.mock.method(globalThis, "fetch", async (url) => {
     const path = new URL(url).pathname;
-    if (path === "/jev/goals") return new Response("offline", { status: 503 });
+    if (path === "/witness/goals") return new Response("offline", { status: 503 });
     return Response.json({});
   });
   emitEvent(worker.session, { type: "compaction/start", data: { compactionId: "cmp-b" } });

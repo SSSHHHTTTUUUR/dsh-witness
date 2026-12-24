@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def install_home():
-    """The launcher substitutes HOME for an isolated dsh-jev session."""
-    override = os.environ.get("JEV_PROBE_HOME")
+    """The launcher substitutes HOME for an isolated dsh-witness session."""
+    override = os.environ.get("WITNESS_PROBE_HOME")
     if override:
         return Path(override)
     try:
@@ -28,10 +28,10 @@ def install_home():
 
 
 HOME = install_home()
-if not (HOME / ".local/bin/dsh-jev").is_file():
+if not (HOME / ".local/bin/dsh-witness").is_file():
     raise SystemExit(
-        f"tui_probe: installed dsh-jev not found under {HOME}; "
-        "set JEV_PROBE_HOME to the account installation root")
+        f"tui_probe: installed dsh-witness not found under {HOME}; "
+        "set WITNESS_PROBE_HOME to the account installation root")
 
 
 class Offline(http.server.BaseHTTPRequestHandler):
@@ -67,19 +67,19 @@ def probe(home, port):
     binary = home / ".local/bin"
     binary.mkdir(parents=True)
     (binary / "dsh").symlink_to((HOME / ".local/bin/dsh").resolve())
-    profile = Path(".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui")
+    profile = Path(".local/state/dsh-witness/tui-home/.dsh/profiles/dsh-tui")
     shutil.copytree(HOME / profile, home / ".dsh/profiles/dsh-tui", symlinks=True,
                     ignore=shutil.ignore_patterns(".plugin-manager"))
     # Support both the legacy launcher and the shared-profile launcher.
     (home / profile).parent.parent.mkdir(parents=True)
     (home / profile).parent.symlink_to(home / ".dsh/profiles", target_is_directory=True)
-    prefs = home / ".local/state/dsh-jev/tui-home/.dsh-tui"
+    prefs = home / ".local/state/dsh-witness/tui-home/.dsh-tui"
     prefs.mkdir()
     (prefs / "onboarding.json").write_text('{"completed":true,"version":1}')
-    runtime = home / ".local/lib/dsh-jev"
+    runtime = home / ".local/lib/dsh-witness"
     runtime.mkdir(parents=True)
-    for name in ("jev-proxy", "jev-bridge.mjs", "jev-progress.mjs", "jev-evidence.mjs"):
-        shutil.copy2(HOME / ".local/lib/dsh-jev" / name, runtime / name)
+    for name in ("witness-proxy", "witness-bridge.mjs", "witness-progress.mjs", "witness-evidence.mjs", "witness-verifier.mjs", "witness-check.mjs"):
+        shutil.copy2(HOME / ".local/lib/dsh-witness" / name, runtime / name)
     config = home / ".config/dsh"
     config.mkdir(parents=True)
     for provider in ("opencode-go", "openrouter"):
@@ -88,14 +88,14 @@ def probe(home, port):
     settings = settings.replace('mode = "shadow"', 'mode = "enforce"').replace(
         'workflow_mode = "off"', 'workflow_mode = "advisory"').replace(
         "automatic_diagnostics = false", "automatic_diagnostics = true")
-    (config / "jev.toml").write_text(settings)
+    (config / "witness.toml").write_text(settings)
     cwd = home / "workspace"
     cwd.mkdir()
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (36, 132))
-    proc = subprocess.Popen([HOME / ".local/bin/dsh-jev", "tui"], cwd=cwd,
+    proc = subprocess.Popen([HOME / ".local/bin/dsh-witness", "tui"], cwd=cwd,
                             env=dict(HOME=str(home), PATH=os.environ["PATH"], TERM="xterm-256color",
-                                     LANG="C.UTF-8", DSH_JEV_UPSTREAM_PROXY=f"http://127.0.0.1:{port}"),
+                                     LANG="C.UTF-8", DSH_WITNESS_UPSTREAM_PROXY=f"http://127.0.0.1:{port}"),
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     try:
@@ -105,7 +105,7 @@ def probe(home, port):
         read_screen(master, 1)
         for command, expected in (("status", "bypass=false"), ("off", "bypass=true"),
                                   ("on", "bypass=false"), ("reset", "bypass=false")):
-            os.write(master, f"/jev {command}".encode())
+            os.write(master, f"/witness {command}".encode())
             read_screen(master, 0.3)
             os.write(master, b"\r")
             screen = plain(read_screen(master, 5, expected))

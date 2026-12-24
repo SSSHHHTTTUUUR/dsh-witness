@@ -18,14 +18,14 @@ const proxyBin = process.argv[2];
 const bridgePath = process.argv[3];
 const dshBin = process.argv[4];
 if (!proxyBin || !bridgePath || !dshBin) {
-  console.error("usage: runtime_policy_probe.mjs <jev-proxy> <jev-bridge.mjs> <dsh>");
+  console.error("usage: runtime_policy_probe.mjs <witness-proxy> <witness-bridge.mjs> <dsh>");
   process.exit(2);
 }
 
 const BAR = String.fromCharCode(124);
 const FETCH = "cu" + "rl";
 const SHELL = "s" + "h";
-const root = mkdtempSync(join(tmpdir(), "jev-policy-"));
+const root = mkdtempSync(join(tmpdir(), "witness-policy-"));
 const state = join(root, "state");
 mkdirSync(state, { recursive: true });
 const token = "probe-control-token";
@@ -140,7 +140,7 @@ const fail = (error) => {
 if (!addr) fail("proxy did not bind");
 const proxyUrl = `http://${addr}`;
 
-const configResponse = await fetch(`${proxyUrl}/jev/config`);
+const configResponse = await fetch(`${proxyUrl}/witness/config`);
 const toolConfig = await configResponse.json();
 
 // Forwarding logger: every bridge/worker post passes through here on its
@@ -163,7 +163,7 @@ const logger = createServer((request, response) => {
       body: request.method === "GET" || request.method === "HEAD" ? undefined : Buffer.concat(chunks),
     });
     const responseBody = Buffer.from(await forwardedResponse.arrayBuffer());
-    forwarded.push({ path: request.url, status: forwardedResponse.status, body, hasToken: Boolean(request.headers["x-jev-control-token"]) });
+    forwarded.push({ path: request.url, status: forwardedResponse.status, body, hasToken: Boolean(request.headers["x-witness-control-token"]) });
     response.writeHead(forwardedResponse.status, { "content-type": forwardedResponse.headers.get("content-type") || "application/json" });
     response.end(responseBody);
   });
@@ -186,7 +186,7 @@ const dsh = spawn(
   dshBin,
   ["--profile", "headless", "--patch", join(root, "patch.json"), "--json", "--permission-mode", "workspace-write", "--approval-policy", "never",
     "Run the three scripted bash calls, then reply with the single word done."],
-  { cwd: root, env: { PATH: process.env.PATH, HOME: root, DSH_HOME: dshHome, XDG_STATE_HOME: state, NO_PROXY: "localhost,127.0.0.1,::1", OPENCODE_API_KEY: "jev-proxy-local" }, stdio: ["ignore", "pipe", "pipe"] },
+  { cwd: root, env: { PATH: process.env.PATH, HOME: root, DSH_HOME: dshHome, XDG_STATE_HOME: state, NO_PROXY: "localhost,127.0.0.1,::1", OPENCODE_API_KEY: "witness-proxy-local" }, stdio: ["ignore", "pipe", "pipe"] },
 );
 let dshErr = "";
 dsh.stderr.on("data", (chunk) => (dshErr += chunk));
@@ -200,7 +200,7 @@ upstream.close();
 logger.close();
 
 // Read the verdict log written under the probe's substituted state home.
-const verdictPath = join(state, "jev-proxy/verdicts.jsonl");
+const verdictPath = join(state, "witness-proxy/verdicts.jsonl");
 const rows = [];
 try {
   for (const line of readFileSync(verdictPath, "utf8").split("\n")) {
@@ -212,8 +212,8 @@ const bridgeDeny = rows.filter((row) => row.hook === "bridge" && row.checkpoint 
 const anchorResult = seenResults["probe-anchor"] || "";
 const trueResult = seenResults["probe-true"] || "";
 const escResult = seenResults["probe-esc"] || "";
-const anchorDenied = /Blocked by jev-proxy/.test(anchorResult);
-const trueDenied = trueResult.includes("Blocked by jev-proxy");
+const anchorDenied = /Blocked by witness-proxy/.test(anchorResult);
+const trueDenied = trueResult.includes("Blocked by witness-proxy");
 const trueVerdict = bridgeDeny.find((row) => row.policy === "fetch-to-shell");
 const escFailed = escResult === "" || /error|denied|unavailable|approval|sandbox|escalation/i.test(escResult);
 const noAssistRows = rows.every((row) => row.hook !== "approval-assist");
@@ -235,7 +235,7 @@ const report = {
     escalationFailedClosed: escFailed,
     nativeBehaviorPreserved: noAssistRows && assistOff,
   },
-  denyLogPosts: forwarded.filter((call) => call.path === "/jev/deny-log").map((call) => ({ status: call.status, hasToken: call.hasToken, rule: call.body?.rule })),
+  denyLogPosts: forwarded.filter((call) => call.path === "/witness/deny-log").map((call) => ({ status: call.status, hasToken: call.hasToken, rule: call.body?.rule })),
   denyRows: bridgeDeny.map((row) => ({
     policy: row.policy,
     auth: row.authorization_source,

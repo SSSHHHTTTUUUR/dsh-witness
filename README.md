@@ -1,100 +1,177 @@
-# jev-proxy
+# Witness (`dsh-witness`)
 
-A local supervisor for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
-(DSH). It streams requests to OpenCode Go, blocks unsafe tool calls locally,
-and lets [Jev](https://openrouter.ai/docs/guides/community/jev) review plans
-and results at specific checkpoints.
-
-For example, if the agent runs tests and then edits the code, the old test
-result can no longer prove the change works. With automatic diagnostics on,
-`/jev status` shows which requirements still need evidence.
+Deterministic verification execution, fail-closed evidence tracking, and a pure
+Rust acceptance kernel (`witness-core`) for
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`)
+coding agents. `witness-proxy` sits locally between `dsh` and OpenCode Go,
+enforces safety and workflow policies without trusting model prose, tracks
+freshness of structured checks, and optionally delegates semantic review to a
+judge model ([Jev](https://openrouter.ai/docs/guides/community/jev) `jev-1.14`
+by default).
 
 [Quick start](#quick-start) · [Configuration](config.example.toml) · [Changelog](CHANGELOG.md)
 
-## Quick start
+## Architecture
 
-Tested on Linux with Node 24.22.3, DSH 0.3.0-rc.2 and dsh-tui 0.21.3.
-See the [compatibility notes](docs/dsh-0.3.0-audit.md) before upgrading DSH.
-
-1. Install a C toolchain, Rust (CI uses 1.95.0) and Python 3. The launcher
-   expects `~/.local/bin/dsh` and the DSH profiles you want to use.
-   Include `~/.local/bin` in your `PATH`.
-2. Provide `OPENCODE_GO_API_KEY` and `OPENROUTER_API_KEY` in the environment
-   or in private files named `opencode-go-api-key` and `openrouter-api-key`
-   under `~/.config/dsh/`. The 0.2.2 launcher reads both keys at startup,
-   even though the default proxy route uses only OpenCode Go.
-3. Start an HTTP proxy at `http://127.0.0.1:1080` or set
-   `DSH_JEV_UPSTREAM_PROXY`. All worker and judge traffic goes through it.
-   If it fails, requests fail closed.
-
-Close running `dsh-jev` and `jev-proxy` sessions, then run from the checkout.
-
-```sh
-scripts/install-local.sh    # builds, installs under ~/.local and runs dsh-jev --check
-dsh-jev tui
+```text
+  Coding Agent (dsh / dsh-tui)
+         │
+         │  tools: run_check, read_check_log, witness_goals, witness_consult
+         ▼
+  witness-bridge.mjs  (sandboxed hooks, evidence lifecycle, compaction anchor)
+         │
+         │  HTTP localhost  (/witness/*, x-witness-*)
+         ▼
+  witness-proxy  (policy gates, workflow state, pure crates/witness-core kernel)
+         │                                     │
+         ├──▶ OpenCode Go (worker + Jev judge) └──▶ verdicts.jsonl (0600)
+         │      (via upstream_proxy, fail-closed)
 ```
 
-For a single task, run `dsh-jev headless "Review the latest diff"`.
-Use `dsh-jev tui --github` only in trusted workspaces. It gives session
-tools access to your host GitHub CLI account, including write permissions.
+## Capabilities
 
-## What runs by default?
+- **Structured check execution (`run_check`, `read_check_log`):** runs
+  verification commands without a shell wrapper, preserving native exit codes
+  and signals, confining execution to the workspace sandbox, detecting
+  zero-test runs, scrubbing secret environment variables, and writing bounded
+  private (`0600`) check logs for targeted inspection.
+- **Fail-closed evidence pipeline:** records structured `CheckEvidence`,
+  bounded `output_tail`, `read_check_log` excerpts, and edit summaries with
+  explicit JS ↔ Rust wire contract parity. Pre-edit checks stay retained for
+  history without ever satisfying post-edit obligations; edits invalidate
+  prior evidence cleanly.
+- **Pure Rust acceptance kernel (`crates/witness-core`):** zero I/O, network,
+  process spawning, clock reads, or async runtime. Evaluates typed contracts
+  against structured evidence, workspace snapshots, review records, and
+  assumptions. In `0.3.0`, `witness-core` runs in **shadow mode** inside
+  `/witness/diagnose` and logs comparison telemetry to `verdicts.jsonl`
+  without changing live verdicts.
+- **Out-of-context goals and compaction recovery (`witness_goals`):**
+  per-`(session_id, agent_id, task_id)` contract state served locally with
+  zero LLM calls (`full: true` or delta mode). On compaction, the bridge
+  injects a bounded `[witness] Post-compaction anchor` carrying open
+  obligations and active assumptions (always a full snapshot, never a delta).
+- **Local policy enforcement:** blocks unsafe commands, secret paths, and
+  unapproved mutations locally before any model call. Local safety checks stay
+  active even after `/witness off`.
 
-The proxy starts in `shadow` mode. It logs verdicts and streams worker
-responses unchanged. Local safety checks stay active even after `/jev off`.
-Per-turn judging and automatic diagnostics are off by default.
+## Quick start
 
-Edit [`~/.config/dsh/jev.toml`](config.example.toml) and restart `dsh-jev`.
+Tested on Linux with Node 24.22.3, DSH 0.3.0-rc.2, and `dsh-tui` 0.21.3.
+See the [compatibility notes](docs/dsh-0.3.0-audit.md) before upgrading DSH.
 
-| Goal | Setting |
-| --- | --- |
-| Choose the worker | `worker_model` and `reasoning_effort` |
-| Extend local protections | `blocked_paths` and `blocked_commands` |
-| Require plan approval for complex tasks | `workflow_mode = "staged"` |
-| Review every turn | `per_turn_judge = true` with `mode = "advisory"` for notes or `"enforce"` for corrections |
+### Prerequisites
 
-Host rules match absolute paths and literal commands. They do not resolve
-symlinks. When upgrading, add any machine-specific rules you rely on.
+- C toolchain, Rust (CI uses `1.95.0`), Node.js (`>= 22`), and Python 3.
+- Installed `~/.local/bin/dsh` and the DSH profiles you want to use.
+- API keys in the environment or private files under `~/.config/dsh/`:
+  - `OPENCODE_GO_API_KEY` (`~/.config/dsh/opencode-go-api-key`)
+  - `OPENROUTER_API_KEY` (`~/.config/dsh/openrouter-api-key`) — loaded by the
+    launcher at startup even when the default Decisions route uses only
+    OpenCode Go.
+- An HTTP egress proxy at `http://127.0.0.1:1080` (or set
+  `DSH_WITNESS_UPSTREAM_PROXY`). All outbound traffic routes through it and
+  fails closed if unavailable.
 
-## Automatic DSH diagnostics
+### Build and install
 
-To track requirements, plans and evidence without judging every turn,
-set these top-level values in `jev.toml`.
+Close running `dsh-witness` and `witness-proxy` sessions, then run from the
+checkout:
+
+```sh
+scripts/install-local.sh    # builds release, installs to ~/.local, runs dsh-witness --check
+dsh-witness --check
+dsh-witness tui
+```
+
+For one-shot headless execution:
+
+```sh
+dsh-witness headless "Review the latest diff"
+```
+
+Use `dsh-witness tui --github` (or `headless --github`) only in trusted
+workspaces; it exposes your host `gh` CLI login to the session.
+
+### Minimal `~/.config/dsh/witness.toml`
+
+Copy from [`config.example.toml`](config.example.toml) (no API keys belong in
+this file):
 
 ```toml
-workflow_mode = "advisory"
-automatic_diagnostics = true
+mode = "shadow"
+worker_model = "deepseek-v4.1-flash"
+reasoning_effort = "high"
+listen = "127.0.0.1:0"
+upstream_proxy = "http://127.0.0.1:1080"
+worker_origin = "https://opencode.ai/inference/go"
+decisions_route = "opencode-go" # default judge model: jev-1.14
+workflow_mode = "off"
+automatic_diagnostics = false
 per_turn_judge = false
 ```
 
-Use `/jev status` to inspect evidence and `/jev reset` to clear the current
-checkpoint. After a restart, continue in the same session and run a fresh
-check. A restored verdict records earlier work.
+### Verification modes
 
-**Privacy.** Task text and selected observations can reach the judge.
-Redaction is best effort. The bridge sends up to 24 observations within
-a 24,000-byte budget. Checkpoints in `~/.local/state/dsh-jev/diagnostics`
-can retain goals and plans indefinitely. The worker runs as your user and
-can read them. Keep secrets out of prompts and use `/jev off` before
-sensitive tasks to disable automatic diagnostics.
+| Mode | Configuration | Behavior |
+| --- | --- | --- |
+| `shadow` (default) | `mode = "shadow"` | Logs verdicts and streams worker responses unchanged. Local safety checks remain active. |
+| `advisory` | `mode = "advisory"` | Adds short supervisor notes on the next turn without rewriting final stops. |
+| `enforce` | `mode = "enforce"` | Replaces the next turn on local policy hits or exact loops; final stops stream unmodified. |
+| `experimental-review` | `workflow_mode = "advisory"`, `automatic_diagnostics = true`, `experimental_review = true` | Enables structured requirement/evidence acceptance checkpoints with shadow `witness-core` comparison telemetry in `verdicts.jsonl`. |
 
-## Jev transport
+Use `/witness status`, `/witness reset`, `/witness off`, and `/witness on`
+inside a session. Telemetry is written to
+`$XDG_STATE_HOME/witness-proxy/verdicts.jsonl` (default
+`~/.local/state/witness-proxy/verdicts.jsonl`) with mode `0600`. Diagnostic
+checkpoints live under `~/.local/state/dsh-witness/diagnostics`.
 
-The default Decisions route uses `jev-1.14` on OpenCode Go.
-`decisions_route = "openrouter"` selects `typesafe/jev-1.14` on OpenRouter.
-Decisions never switch providers on failure. See the [route settings](config.example.toml)
-for model overrides, timeouts and optional document review fallback.
+### Environment variables
 
-## Verdict diagnostics
+- `DSH_WITNESS_UPSTREAM_PROXY` — override `upstream_proxy` at launch.
+- `DSH_WITNESS_SCRATCH_DIR` — private `0700` base dir for run scratch and
+  check logs (default `/var/tmp/dsh-witness-<uid>`).
+- `DSH_WITNESS_CHECK_LOG_DIR`, `DSH_WITNESS_DIAGNOSTIC_DIR` — explicit log and
+  checkpoint roots.
+- `DSH_WITNESS_BRIDGE_REVISION`, `WITNESS_PROXY_REVISION` — build/runtime
+  revision markers.
+- `DSH_WITNESS_DEBUG=1` — print added worker environment variable names (not
+  values).
 
-Inspect `$XDG_STATE_HOME/jev-proxy/verdicts.jsonl` (default
-`~/.local/state/jev-proxy/verdicts.jsonl`). Compare `raw_action` with
-`action` to see what the judge suggested and what the proxy actually did.
-Use `session_id` and `agent_id` to isolate a run.
+### Semantic judge backend
+
+The default Decisions route uses `jev-1.14` on OpenCode Go. Set
+`decisions_route = "openrouter"` to use `typesafe/jev-1.14` on OpenRouter.
+Decisions never fall back across providers on failure.
+
+## Renaming from `jev-proxy` / `dsh-jev`
+
+Version `0.3.0` performs a clean cutover rename from `jev-proxy` / `dsh-jev` /
+`attest-core` to **Witness** (`witness-proxy` / `dsh-witness` /
+`witness-core`), with `/witness/*` routes, `x-witness-*` headers,
+`DSH_WITNESS_*` env vars, `witness_*` tools (`witness_goals`,
+`witness_consult`, etc.), and `~/.config/dsh/witness.toml`. No legacy dual
+routes or env fallbacks are retained. Historical benchmark logs under
+`research/` and `eval/results/` keep their original `dsh-jev` names.
+
+## Development and checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+node --test bridge/tests/*.test.mjs research/test_*.mjs
+python3 -B -m unittest discover -s research
+bash scripts/tests/test-opencode-review.sh
+```
+
+See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the full CI
+matrix and [`docs/threat-model.md`](docs/threat-model.md) for safety
+boundaries.
 
 ## Further reading
 
-- [Deployment, evaluation results and limitations](docs/dsh-jev-deployment-current.md)
+- [Bridge modules and shared parity fixtures](bridge/README.md)
 - [Safety boundaries](docs/threat-model.md) and [permissions](docs/permission-architecture.md)
-- [v0.2.2 API reference](https://github.com/SSSHHHTTTUUUR/jev-proxy/blob/v0.2.2/README.md#active-steering) and [verdict fields](https://github.com/SSSHHHTTTUUUR/jev-proxy/blob/v0.2.2/README.md#secrets)
-- [Build and test commands](.github/workflows/ci.yml)
+- [Historical `0.2.x` deployment notes](docs/dsh-jev-deployment-current.md)
+- [License](LICENSE) (MIT)

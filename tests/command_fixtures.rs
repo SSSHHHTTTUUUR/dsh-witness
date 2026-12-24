@@ -1,8 +1,8 @@
 //! Shared mutation/verifier fixtures consumed by both Rust and the bridge.
 
-use jev_proxy::{is_mutating, is_verifier};
 use serde::Deserialize;
 use std::path::PathBuf;
+use witness_proxy::{is_mutating, is_verifier};
 
 #[derive(Deserialize)]
 struct Case {
@@ -23,7 +23,7 @@ fn load() -> Fixtures {
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let fixtures: Fixtures = serde_json::from_str(&text).expect("parse command fixtures");
-    assert_eq!(fixtures.schema, "jev-command-fixtures/1");
+    assert_eq!(fixtures.schema, "witness-command-fixtures/1");
     fixtures
 }
 

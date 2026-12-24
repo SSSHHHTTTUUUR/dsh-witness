@@ -22,7 +22,7 @@
     }
   },
   "environment": {
-    "os": "Fedora Linux 45 (marigold)",
+    "os": "Fedora Linux 45",
     "dsh": "0.3.0-rc.2",
     "node": "v24.22.3",
     "cargo": "1.91.0 (ea2d97820 2025-10-10)",

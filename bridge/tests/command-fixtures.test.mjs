@@ -4,16 +4,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   didMutate, mutationOutcome, verificationKind, workspaceWrite,
-} from "../jev-bridge.mjs";
+} from "../witness-bridge.mjs";
 
 const root = new URL("../../", import.meta.url);
 const fixtures = JSON.parse(readFileSync(new URL("tests/command-fixtures.json", root), "utf8"));
 
 test("shared command fixtures match the bridge classifier", () => {
-  assert.equal(fixtures.schema, "jev-command-fixtures/1");
+  assert.equal(fixtures.schema, "witness-command-fixtures/1");
   assert.ok(fixtures.cases.length >= 30);
   const previous = process.env.DSH_TUI_WORKSPACE_TARGET;
-  process.env.DSH_TUI_WORKSPACE_TARGET = "/tmp/jev-command-fixtures";
+  process.env.DSH_TUI_WORKSPACE_TARGET = "/tmp/witness-command-fixtures";
   try {
     for (const item of fixtures.cases) {
       assert.equal(

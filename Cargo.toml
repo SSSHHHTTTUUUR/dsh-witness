@@ -1,18 +1,19 @@
 [package]
-name = "jev-proxy"
-version = "0.2.2"
+name = "witness-proxy"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Fail-closed local supervisor proxy between dsh-tui and OpenCode Go"
+description = "Witness: fail-closed local supervisor, structured check runner, and pure acceptance kernel for dsh coding agents"
+repository = "https://github.com/SSSHHHTTTUUUR/dsh-witness"
 
 [workspace]
-members = [".", "crates/attest-core"]
+members = [".", "crates/witness-core"]
 resolver = "2"
 
 [dependencies]
 anyhow = "1"
-attest-core = { path = "crates/attest-core" }
+witness-core = { path = "crates/witness-core" }
 axum = "0.8"
 bytes = "1"
 futures-util = "0.3"

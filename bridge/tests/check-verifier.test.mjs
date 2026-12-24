@@ -4,7 +4,7 @@ import {
   hasBundledShortFlag,
   classifyCheckInvocation,
   createTestOutcomeTracker,
-} from "../jev-verifier.mjs";
+} from "../witness-verifier.mjs";
 
 function classify(program, args = [], extra = {}) {
   return classifyCheckInvocation({ program, args, ...extra });

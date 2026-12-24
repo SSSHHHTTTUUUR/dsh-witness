@@ -1,8 +1,70 @@
 # Changelog
 
-All notable changes to `jev-proxy` and the `dsh-jev` launcher are recorded
-here. Versions follow semantic versioning. `scripts/opencode-review` has an
-independent interface version and is not coupled to this number.
+All notable changes to `witness-proxy`, `witness-core`, and the `dsh-witness`
+launcher are recorded here. Versions follow semantic versioning.
+`scripts/opencode-review` has an independent interface version and is not
+coupled to this number.
+
+## [0.3.0] - 2026-12-24
+
+### Breaking Changes
+
+- Clean cutover rename from `jev-proxy` / `dsh-jev` / `attest-core` to
+  **Witness** (`witness-proxy` / `dsh-witness` / `crates/witness-core`).
+  No legacy dual routes, env var fallbacks, or dual tool names are kept.
+- Renamed install and state paths to `~/.local/bin/dsh-witness`,
+  `~/.local/lib/dsh-witness/`, `~/.config/dsh/witness.toml`, and
+  `~/.local/state/dsh-witness/`.
+- Renamed HTTP routes from `/jev/*` to `/witness/*`, headers from `x-jev-*` to
+  `x-witness-*`, env vars from `DSH_JEV_*` / `JEV_PROXY_REVISION` to
+  `DSH_WITNESS_*` / `WITNESS_PROXY_REVISION`, slash command from `/jev` to
+  `/witness`, notices from `[jev]` / `[jev:` to `[witness]` / `[witness:`,
+  bridge modules to `bridge/witness-*.mjs`, scripts to
+  `scripts/dsh-witness-launcher.py` and `scripts/witness-launcher-test.py`,
+  and supervisor tools to `witness_*` (`witness_goals`, `witness_consult`,
+  etc.). The default semantic judge model name remains `Jev` (`jev-1.14` on
+  OpenCode Go, `typesafe/jev-1.14` on OpenRouter).
+
+### Added
+
+- Structured non-shell `run_check` and bounded `read_check_log` tools with
+  workspace confinement, native exit-code/signal preservation, zero-test
+  detection, secret-env scrubbing, and private `0600` check logs.
+- Stage 1 structured evidence transport across `witness-bridge.mjs` and
+  `src/diagnostics.rs` (`CheckEvidence`, bounded secret-scrubbed
+  `output_tail`, `read_check_log` excerpts as non-proof inspection, bounded
+  edit summaries, and JS ↔ Rust wire contract tests).
+- Pure deterministic acceptance kernel `crates/witness-core` (zero I/O,
+  network, process spawning, clock reads, or async) with ReDoS-bounded
+  `forbidden_diff_patterns`, phase-isolated `SemanticReview` and `LogFact`
+  evaluation, property-based invariant tests, and self-contained offline
+  replay fixtures.
+- Shadow evaluation inside `POST /witness/diagnose` (`std::panic::catch_unwind`
+  isolated) appending optional `shadow_acceptance` /
+  `shadow_acceptance_error` comparison telemetry to `verdicts.jsonl` without
+  changing live verdicts or continuations.
+- Out-of-context per-`(session_id, agent_id, task_id)` contract store with
+  `POST /witness/contracts` (single-header `x-witness-contract-role: orchestrator`
+  check, monotonic revisions, anti-weakening `409`), read-only
+  `GET`/`POST /witness/goals` (`8 KiB` body limit, full & delta modes, `0` LLM
+  calls), `witness_goals` tool, and full post-compaction anchor restoration.
+
+### Fixed
+
+- Retained pre-edit `run_check` records alongside post-edit runs instead of
+  overwriting them, while preventing stale/pre-edit evidence from satisfying
+  post-edit obligations.
+- Fixed false `local_check` scope classification on `ls`/`cat`/`sha256sum`,
+  `failedCheck` continuation on read-only expected-failure diagnostics, and
+  `TMPDIR` portability across host and launcher scratch roots.
+- Fixed missing word boundaries (`\b`) in `src/diagnostics.rs` and
+  `src/state.rs` secret redaction so identifiers like `task-shadow-1` are not
+  falsely redacted.
+- Hardened `witness_goals` / compaction delivery against cross-task
+  `lastFullGoals` cache poisoning, concurrent `deliver()` races, and
+  `agent.id !== session.id` scoping mismatches.
+- Sanitized local hostname/user/ephemeral path references in public docs,
+  test fixtures, and `research/eval-run-check-ab-2026-12-24/`.
 
 ## 0.2.2 — 2026-12-20
 
@@ -41,7 +103,7 @@ independent interface version and is not coupled to this number.
 
 ### Changed
 
-- Flattened bridge sources from `bridge/home/tea/config/dsh/` to `bridge/`,
+- Flattened bridge sources from `bridge/<user-config>/dsh/` to `bridge/`,
   removed host-specific `/etc/sing-box`, `nixos-rebuild`, and `nix flake check`
   rules from code, and replaced fixed user paths in tests and docs.
 - `dsh-jev --check` now prints both `proxy=<rev>` and `bridge=<rev>`.

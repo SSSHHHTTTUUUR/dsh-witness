@@ -1,10 +1,10 @@
 //! Zero-dependency deterministic property-based tests for all 10 mandatory
-//! invariants of `attest-core`.
+//! invariants of `witness-core`.
 //!
 //! `proptest` is not present in `Cargo.lock`, so this module uses a fixed-seed
 //! xorshift64 PRNG and runs >= 1,000 generated cases per invariant family.
 
-use attest_core::{
+use witness_core::{
     evaluate, AcceptanceStatus, Assumption, AssumptionStatus, CheckRecord, ConflictKind, Contract,
     EditSummaryRecord, EvidencePhase, EvidenceStore, FileDiffExcerpt, Freshness, GoalId,
     LogReadRecord, Obligation, ObligationKind, ObligationOrigin, Phase, ProofStatus, ReportStatus,

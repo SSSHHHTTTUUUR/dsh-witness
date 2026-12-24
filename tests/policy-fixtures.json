@@ -1,5 +1,5 @@
 {
-  "schema": "jev-policy-fixtures/2",
+  "schema": "witness-policy-fixtures/2",
   "workspace": "the repository root at test time (Rust: CARGO_MANIFEST_DIR)",
   "about": "Shared policy fixtures (design A4). Parts are pre-split fragments: join with the empty string to rebuild the command; a whitespace part separates tokens. No fragment holds a contiguous policy needle.",
   "expectation_corrections": [

@@ -1,5 +1,5 @@
 {
-  "schema": "jev-check-fixtures/1",
+  "schema": "witness-check-fixtures/1",
   "about": "Shared structured run_check classification fixtures consumed by tests/check_fixtures.rs and bridge parity tests.",
   "cases": [
     {

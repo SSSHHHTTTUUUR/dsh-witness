@@ -1,9 +1,11 @@
-# jev-proxy supervisor config. Do not put API keys in this file.
+# witness-proxy supervisor config. Do not put API keys in this file.
 # The process reads OPENCODE_GO_API_KEY and OPENROUTER_API_KEY from the
-# environment. dsh-jev loads them from ~/.config/dsh/*-api-key at runtime.
+# environment. dsh-witness loads them from ~/.config/dsh/*-api-key at runtime.
 # OPENCODE_GO_API_KEY is always required for worker traffic (worker_origin is
-# OpenCode Go). OPENROUTER_API_KEY is required only when the Decisions route
-# is "openrouter", when openrouter_fallback = true, or for slash model ids.
+# OpenCode Go). OPENROUTER_API_KEY is required by witness-proxy only when the
+# Decisions route is "openrouter", when openrouter_fallback = true, or for
+# slash model ids. Note: the dsh-witness launcher reads both key files at
+# startup regardless of route.
 #
 # mode:
 #   shadow   — forward worker traffic unchanged and log verdicts (default)
@@ -95,9 +97,9 @@ tui_notice = "stop"
 # content explicitly adds it to the assistant transcript.
 tui_field = "auto"
 
-# Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
-# or ~/.local/state/jev-proxy/verdicts.jsonl.
-# verdicts_path = "/home/you/.local/state/jev-proxy/verdicts.jsonl"
+# Uncomment to override. Default is $XDG_STATE_HOME/witness-proxy/verdicts.jsonl
+# or ~/.local/state/witness-proxy/verdicts.jsonl.
+# verdicts_path = "/home/you/.local/state/witness-proxy/verdicts.jsonl"
 
 # Origin for slash model ids (a pinned OpenRouter worker). No /v1 suffix: the
 # proxy adds it the same way as worker_origin. Slash ids always go here with
@@ -124,6 +126,10 @@ workflow_mode = "off"
 # Set workflow_mode = "advisory" and opt in below for automatic DSH checks.
 # Sends the task and selected observations to the configured review and judge routes.
 automatic_diagnostics = false
+# Enable experimental review (structured evidence-backed acceptance + shadow
+# witness-core evaluation telemetry). Requires workflow_mode = "advisory"
+# (or set workflow_mode = "experimental-review").
+# experimental_review = false
 require_plan_before_write = true
 consecutive_stop_escalate = 3
 
@@ -131,20 +137,20 @@ consecutive_stop_escalate = 3
 # stream straight through: no Jev call on every turn, zero added latency,
 # no drift/loop/premature noise. The deterministic checks stay on (exact
 # loop_repeat, policy hits, the expected_worker_model one-shot warning), and
-# the discrete jev_* tools call Jev on demand: triage, requirements,
+# the discrete witness_* tools call Jev on demand: triage, requirements,
 # plan-review, course-check, consult, and the document tools. Set true to
 # restore the old always-on judge beside the stream. Even in enforce, a final
 # assistant stop streams through unmodified; there is no completion gate.
 per_turn_judge = false
 
-# Expose jev_consult (typed choice/score/boolean questions to Jev).
+# Expose witness_consult (typed choice/score/boolean questions to Jev).
 enable_consult_tool = true
 
-# Expose jev_text_review and jev_anti_slop for documentation and thesis
+# Expose witness_text_review and witness_anti_slop for documentation and thesis
 # work. Off by default so the lean toolset stays compact for coding.
 enable_doc_tools = false
 
-# In execute, nudge a jev_course_check call after this many tool steps
+# In execute, nudge a witness_course_check call after this many tool steps
 # without one. 0 disables the nudge.
 course_check_interval_turns = 6
 
@@ -153,7 +159,7 @@ course_check_interval_turns = 6
 adaptive_course_checks = false
 
 # Approval-assist backend (design C3): "off" (default) or "assist". With
-# "assist", POST /jev/approval-assess answers the bridge's escalation
+# "assist", POST /witness/approval-assess answers the bridge's escalation
 # payloads: writes fully under a scope root match deterministically, and
 # everything else (partially in scope, or delete/exec class) goes to the
 # judge as one typed boolean question. Unknown values fail the strict
@@ -163,7 +169,7 @@ approval_assist = "off"
 # Scope roots for approval assist. Only present when
 # approval_assist = "assist"; at most 8 entries. Each entry grants the
 # "write" operation class under its root — exec and delete classes never
-# auto-match. GET /jev/config reports these roots so the bridge can
+# auto-match. GET /witness/config reports these roots so the bridge can
 # reconcile.
 # [[approval_assist_scope]]
 # root = "/home/you/projects"

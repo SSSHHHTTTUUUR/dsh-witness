@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   apply, buildCompactionAnchor, classifyAnchorEvidence,
-} from "../jev-bridge.mjs";
+} from "../witness-bridge.mjs";
 
 function makeCtx() {
   const hooks = new Map();
@@ -39,29 +39,29 @@ async function fixture(t, { flags = {}, telemetry = true, respond = null } = {})
   const traces = [];
   const diagnoses = [];
   const allCalls = [];
-  const previousDir = process.env.DSH_JEV_DIAGNOSTIC_DIR;
-  if (telemetry) process.env.DSH_JEV_DIAGNOSTIC_DIR = "/tmp/jev-compaction-test-diagnostics";
-  else delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  const previousDir = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  if (telemetry) process.env.DSH_WITNESS_DIAGNOSTIC_DIR = "/tmp/witness-compaction-test-diagnostics";
+  else delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   t.after(() => {
-    if (previousDir === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
-    else process.env.DSH_JEV_DIAGNOSTIC_DIR = previousDir;
+    if (previousDir === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = previousDir;
   });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const pathname = new URL(url).pathname;
     const body = init?.body ? JSON.parse(init.body) : null;
     allCalls.push({ pathname, body, headers: init?.headers });
-    if (pathname === "/jev/config") {
+    if (pathname === "/witness/config") {
       return Response.json({
         workflow_mode: "staged",
         automatic_diagnostics: false,
         ...flags,
       });
     }
-    if (pathname === "/jev/diagnostic-event") {
+    if (pathname === "/witness/diagnostic-event") {
       traces.push(body);
       return new Response(null, { status: 204 });
     }
-    if (pathname === "/jev/diagnose") {
+    if (pathname === "/witness/diagnose") {
       diagnoses.push(body);
       if (typeof respond === "function") return Response.json(await respond(body));
       return Response.json({ status: "pass", items: [] });
@@ -73,7 +73,7 @@ async function fixture(t, { flags = {}, telemetry = true, respond = null } = {})
     controlToken: "fixture",
     verificationReminders: false,
     metadata: {
-      bridge_version: "0.2.2",
+      bridge_version: "0.3.0",
       model: "deepseek-v4.1-flash",
       compaction: { thresholdRatio: 0.25, retainTokens: 36000, maxTokens: 16384 },
       profile: "headless",
@@ -157,10 +157,10 @@ test("prune-only compaction emits telemetry and never queues an anchor", async (
   assert.match(trace.reason, /prunes=2 shadowed_tokens=1500/);
   assert.match(trace.detail, /first_seq=10 last_seq=12 offloads=2/);
   assert.equal(trace.metadata.compaction.retainTokens, 36000);
-  const call = f.allCalls.find(entry => entry.pathname === "/jev/diagnostic-event");
-  assert.equal(call.headers["x-jev-session"], "compaction-session");
-  assert.equal(call.headers["x-jev-agent"], "compaction-session");
-  assert.equal(call.headers["x-jev-control-token"], "fixture");
+  const call = f.allCalls.find(entry => entry.pathname === "/witness/diagnostic-event");
+  assert.equal(call.headers["x-witness-session"], "compaction-session");
+  assert.equal(call.headers["x-witness-agent"], "compaction-session");
+  assert.equal(call.headers["x-witness-control-token"], "fixture");
   assert.doesNotMatch(JSON.stringify(trace), /Refactor the export path/);
 
   const next = await f.step("", 1, f.worker, 1);
@@ -223,10 +223,10 @@ test("successful summary compacts into one bounded anchor with goal, plan, evide
   assert.equal(delivered.messages.length, 1);
   const message = delivered.messages[0];
   assert.equal(message.role, "user");
-  assert.equal(message.source.kind, "jev-bridge");
+  assert.equal(message.source.kind, "witness-bridge");
   assert.equal(message.source.form, "compaction-anchor");
   const text = message.content[0].text;
-  assert.match(text, /\[jev\] Post-compaction anchor \(compaction cmp-ok\)/);
+  assert.match(text, /\[witness\] Post-compaction anchor \(compaction cmp-ok\)/);
   assert.match(text, /Goal: Fix the export bug and verify it/);
   assert.match(text, /Obligations:\n- Complete the current goal: Fix the export bug/);
   assert.match(text, /Plan:\n- \[in_progress\] Fix the export\n- \[pending\] Run the syntax check/);
@@ -424,16 +424,16 @@ test("active diagnostic task obligations, evidence and open checks feed the anch
   assert.match(text, /node verify\.mjs bad\.mjs/);
   assert.match(text, /Open checks:\n- unverified: Run check — no check observed/);
   assert.doesNotMatch(text, /PRIVATE TASK SUMMARY/);
-  // Telemetry stays off when DSH_JEV_DIAGNOSTIC_DIR is absent.
-  assert.equal(f.allCalls.filter(entry => entry.pathname === "/jev/diagnostic-event").length, 0);
+  // Telemetry stays off when DSH_WITNESS_DIAGNOSTIC_DIR is absent.
+  assert.equal(f.allCalls.filter(entry => entry.pathname === "/witness/diagnostic-event").length, 0);
 });
 
-test("anchor is delivered without telemetry when DSH_JEV_DIAGNOSTIC_DIR is unset", async (t) => {
+test("anchor is delivered without telemetry when DSH_WITNESS_DIAGNOSTIC_DIR is unset", async (t) => {
   const f = await fixture(t, { telemetry: false });
   await f.step("Keep working offline");
   f.compact(f.worker, "cmp-offline", 400);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(f.allCalls.filter(entry => entry.pathname === "/jev/diagnostic-event").length, 0);
+  assert.equal(f.allCalls.filter(entry => entry.pathname === "/witness/diagnostic-event").length, 0);
   const delivered = await f.step("", 1, f.worker, 1);
   assert.equal(delivered.messages.length, 1);
   assert.match(delivered.messages[0].content[0].text, /Goal: Keep working offline/);
@@ -452,5 +452,5 @@ test("anchor stays under 3500 UTF-8 bytes even with long requirements and eviden
   assert.equal(delivered.messages.length, 1);
   const text = delivered.messages[0].content[0].text;
   assert.ok(Buffer.byteLength(text, "utf8") <= 3500);
-  assert.match(text, /^\[jev\] Post-compaction anchor/);
+  assert.match(text, /^\[witness\] Post-compaction anchor/);
 });
