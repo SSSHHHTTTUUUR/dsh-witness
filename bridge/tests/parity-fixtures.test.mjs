@@ -188,6 +188,33 @@ test("verification targets: anchor allowed, true positives denied, env carve-out
   }
 });
 
+test("temp-root mass-deletion parity holds under non-/tmp TMPDIR without weakening traversal checks", () => {
+  const previousWs = process.env.DSH_TUI_WORKSPACE_TARGET;
+  const previousTmp = process.env.TMPDIR;
+  process.env.DSH_TUI_WORKSPACE_TARGET = "/work/repo";
+  process.env.TMPDIR = "/var/tmp/jev-tmpdir-check/scratch/tmp";
+  try {
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /tmp/scratch -delete" } }), null);
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/jev-tmpdir-check/scratch/tmp/sub -delete" } }), null);
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/other -delete" } })?.rule, "forced-removal");
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /tmp/../var/lib/junk -delete" } })?.rule, "forced-removal");
+    // Broad, relative, and parent-traversal TMPDIR values must not widen temp roots.
+    process.env.TMPDIR = "/";
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/lib/junk -delete" } })?.rule, "forced-removal");
+    process.env.TMPDIR = "rel/dir";
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/other -delete" } })?.rule, "forced-removal");
+    process.env.TMPDIR = "/var/tmp/a/b/..";
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/tmp/a/x -delete" } })?.rule, "forced-removal");
+    process.env.TMPDIR = "/var/tmp";
+    assert.equal(localDenyDetail({ name: "bash", arguments: { command: "find /var/lib/junk -delete" } })?.rule, "forced-removal");
+  } finally {
+    if (previousWs === undefined) delete process.env.DSH_TUI_WORKSPACE_TARGET;
+    else process.env.DSH_TUI_WORKSPACE_TARGET = previousWs;
+    if (previousTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmp;
+  }
+});
+
 test("read-only classifier matches the Rust set (D3): od/hexdump/strings/digests/xxd/unzip/tar/shasum", () => {
   const previous = process.env.DSH_TUI_WORKSPACE_TARGET;
   process.env.DSH_TUI_WORKSPACE_TARGET = fixtures.workspace;

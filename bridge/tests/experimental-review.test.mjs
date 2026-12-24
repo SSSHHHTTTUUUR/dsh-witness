@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -607,4 +607,42 @@ test("zero failures and redirected output preserve exact check proof", async t =
   await stop();
   assert.equal(traces.find(e => e.event === "local_acceptance")?.reason, "verified");
   assert.deepEqual(calls.map(c => c.kind), ["triage"]);
+});
+
+test("node --check before node --test preserves valid test evidence and run scratch log cleanup preserves proof", async t => {
+  isolateDiagnostics(t);
+  const scratchRoot = /^\/tmp(?:\/|$)/.test(tmpdir()) ? "/var/tmp" : tmpdir();
+  const base = realpathSync(mkdtempSync(join(scratchRoot, "jev-exp-scratch-")));
+  const runScratch = join(base, "run-1", "scratch");
+  const temp = join(runScratch, "tmp");
+  mkdirSync(temp, { recursive: true });
+  writeFileSync(join(runScratch, "check.log"), "ok\n");
+  writeFileSync(join(base, "outside.log"), "outside\n");
+  symlinkSync(join(base, "outside.log"), join(runScratch, "escape.log"));
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  try {
+    const { step, run, stop, traces } = await experimentalFixture(t, () =>
+      ({ status: "ready", requirements: ["Run node --test test/a.test.mjs"] }));
+    await step("Run node --test test/a.test.mjs");
+    await run("edit", { path: "src/a.mjs" }, "changed");
+    await run("bash", { command: "node --check src/a.mjs && node --test test/a.test.mjs" }, "pass 1", { exitCode: 0 });
+    await run("bash", { command: `rm -f ${join(runScratch, "check.log")}` }, "", { exitCode: 0 });
+    await stop();
+    const segs = traces
+      .filter(e => e.event === "evidence_segments")
+      .map(e => JSON.parse(e.detail));
+    assert.deepEqual(segs, [{ "test.passed": 1 }]);
+    assert.equal(JSON.parse(traces.find(e => e.event === "evidence_funnel").detail).current, 1);
+
+    // Negative: removing a symlink target inside run scratch must invalidate evidence.
+    await run("bash", { command: `rm -f ${join(runScratch, "escape.log")}` }, "", { exitCode: 0 });
+    await stop();
+    const funnels = traces.filter(e => e.event === "evidence_funnel").map(e => JSON.parse(e.detail));
+    assert.equal(funnels.at(-1).current, 0);
+  } finally {
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
+    rmSync(base, { recursive: true, force: true });
+  }
 });

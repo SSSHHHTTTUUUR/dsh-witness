@@ -1905,7 +1905,10 @@ fn verification_order(command: &str) -> (bool, bool) {
         }
         if !redirect_write && policy::is_verifier(&part) {
             saw_verifier = true;
-        } else if redirect_write || !read_only_segment(&part) {
+        } else if redirect_write
+            || policy::has_unquoted_gt_or_bg(segment)
+            || !read_only_segment(&part)
+        {
             wrote = true;
             saw_verifier = false;
         }
@@ -1931,7 +1934,69 @@ fn mutating_in_workspace(tool: &str, command: &str, workspace: &str) -> bool {
     !scratch_cleanup(command, workspace) && !read_only_shell(command)
 }
 
+fn scratch_cleanup_roots(
+    run_tmp: Option<&std::path::Path>,
+) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let mut tmp_roots = vec![std::path::PathBuf::from("/tmp")];
+    let mut scratch_dir = None;
+    if let Some(raw) = run_tmp {
+        let Some(text) = raw.to_str() else {
+            return (tmp_roots, scratch_dir);
+        };
+        if !text.is_empty()
+            && !text.contains('\0')
+            && raw.is_absolute()
+            && !raw
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            let trimmed = text.trim_end_matches('/');
+            let norm = if trimmed.is_empty() {
+                std::path::PathBuf::from("/")
+            } else {
+                std::path::Path::new(trimmed)
+                    .components()
+                    .collect::<std::path::PathBuf>()
+            };
+            let normal_count = norm
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count();
+            if norm != std::path::Path::new("/")
+                && norm != std::path::Path::new("/tmp")
+                && norm != std::path::Path::new("/var/tmp")
+                && normal_count >= 2
+            {
+                if let Some(parent) = norm.parent() {
+                    let parent_count = parent
+                        .components()
+                        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                        .count();
+                    if norm.file_name().and_then(|n| n.to_str()) == Some("tmp")
+                        && parent.file_name().and_then(|n| n.to_str()) == Some("scratch")
+                        && parent_count >= 3
+                        && parent != std::path::Path::new("/var/tmp")
+                    {
+                        scratch_dir = Some(parent.to_path_buf());
+                    }
+                }
+                tmp_roots.push(norm);
+            }
+        }
+    }
+    (tmp_roots, scratch_dir)
+}
+
 fn scratch_cleanup(command: &str, workspace: &str) -> bool {
+    let run_tmp = std::env::var_os("DSH_JEV_RUN_TMP").map(std::path::PathBuf::from);
+    scratch_cleanup_with_env(command, workspace, run_tmp.as_deref())
+}
+
+fn scratch_cleanup_with_env(
+    command: &str,
+    workspace: &str,
+    run_tmp: Option<&std::path::Path>,
+) -> bool {
     if command.contains(['\n', '\r']) {
         return false;
     }
@@ -1949,21 +2014,46 @@ fn scratch_cleanup(command: &str, workspace: &str) -> bool {
     } else {
         std::path::PathBuf::from(workspace)
     };
-    let scratch = std::env::var_os("DSH_JEV_RUN_TMP").map(std::path::PathBuf::from);
+    let real_workspace = workspace.canonicalize().ok();
+    let (tmp_roots, scratch_dir) = scratch_cleanup_roots(run_tmp);
     args.peek().is_some()
         && args.all(|arg| {
-            let path = std::path::Path::new(arg);
-            (path.starts_with("/tmp")
-                || scratch.as_ref().is_some_and(|root| path.starts_with(root)))
-                && path
-                    .parent()
-                    .is_some_and(|parent| parent.canonicalize().is_ok_and(|dir| dir == parent))
-                && !arg.split('/').any(|part| part == "..")
-                && !path.starts_with(&workspace)
-                && path.file_name().is_some()
-                && arg
+            if arg.ends_with('/')
+                || arg.contains("//")
+                || !arg
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            {
+                return false;
+            }
+            let path = std::path::Path::new(arg);
+            if !path.is_absolute() || arg.split('/').any(|part| part == "." || part == "..") {
+                return false;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if !file_name.ends_with(".log") || file_name.len() <= 4 {
+                return false;
+            }
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            let in_scratch = scratch_dir.as_deref() == Some(parent);
+            let in_tmp = tmp_roots.iter().any(|root| path.starts_with(root));
+            if (!in_scratch && !in_tmp)
+                || path.starts_with(&workspace)
+                || real_workspace
+                    .as_ref()
+                    .is_some_and(|real| path.starts_with(real))
+                || !parent.canonicalize().is_ok_and(|dir| dir == parent)
+            {
+                return false;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            }
         })
 }
 
@@ -2397,12 +2487,26 @@ fn read_only_segment(segment: &str) -> bool {
         // `echo` / `printf` only write to stdout, but a real `>` was
         // already rejected above and they must not print secret env
         // vars (`echo $OPENROUTER_API_KEY` stays mutating).
-        "echo" | "printf" => !policy::prints_secret_env(segment),
+        "echo" => !policy::prints_secret_env(segment),
+        "printf" => {
+            tokens[0] == "printf"
+                && !policy::prints_secret_env(segment)
+                && !tokens.get(1).is_some_and(|token| token.starts_with("-v"))
+        }
+        "node" => node_check_segment(&tokens),
         "sed" => read_only_sed(&tokens),
         "command" => read_only_command(&tokens),
         "nix" => read_only_nix(&tokens),
         _ => false,
     }
+}
+
+fn node_check_segment(tokens: &[String]) -> bool {
+    tokens.len() == 3
+        && policy::command_base(&tokens[0]) == "node"
+        && matches!(tokens[1].as_str(), "--check" | "-c")
+        && !tokens[2].is_empty()
+        && !tokens[2].starts_with('-')
 }
 
 /// The first file operand is input and the second is output. Count operands
@@ -5101,6 +5205,200 @@ still thinking";
         assert!(
             !state.dirty_since_last_verification,
             "lint still clears dirty when no test failure is unresolved"
+        );
+    }
+
+    #[test]
+    fn scratch_cleanup_hardens_run_tmp_symlinks_and_extensions() {
+        let sys_tmp = std::env::temp_dir();
+        let scratch_root = if sys_tmp.starts_with("/tmp") {
+            std::path::PathBuf::from("/var/tmp")
+        } else {
+            sys_tmp
+        };
+        let base = scratch_root.join(format!("jev-wf-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let run_scratch = base.join("run-1").join("scratch");
+        let run_tmp = run_scratch.join("tmp");
+        let workspace = base.join("workspace");
+        let sub = run_scratch.join("cargo");
+        std::fs::create_dir_all(&run_tmp).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let base = base.canonicalize().unwrap();
+        let run_scratch = base.join("run-1").join("scratch");
+        let run_tmp = run_scratch.join("tmp");
+        let workspace = base.join("workspace");
+        let sub = run_scratch.join("cargo");
+        let outside = base.join("outside.log");
+        let ws_log = workspace.join("check.log");
+        let scratch_log = run_scratch.join("check.log");
+        let tmp_log = run_tmp.join("check.log");
+        let state_json = run_scratch.join("state.json");
+        let sub_log = sub.join("debug.log");
+        let escape_link = run_scratch.join("escape.log");
+        let ws_escape_link = run_scratch.join("ws-escape.log");
+        let link_dir = run_scratch.join("linkdir");
+        let ws_link = base.join("ws-link");
+        let dot_log = run_scratch.join(".log");
+        let dir_log = run_scratch.join("dir.log");
+        std::fs::write(&outside, "outside").unwrap();
+        std::fs::write(&ws_log, "ws").unwrap();
+        std::fs::write(&scratch_log, "ok").unwrap();
+        std::fs::write(&tmp_log, "ok").unwrap();
+        std::fs::write(&state_json, "{}").unwrap();
+        std::fs::write(&sub_log, "sub").unwrap();
+        std::fs::write(&dot_log, "hidden").unwrap();
+        std::fs::create_dir(&dir_log).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            std::os::unix::fs::symlink(&ws_log, &ws_escape_link).unwrap();
+            std::os::unix::fs::symlink(&base, &link_dir).unwrap();
+            std::os::unix::fs::symlink(&workspace, &ws_link).unwrap();
+        }
+
+        let ws = workspace.to_str().unwrap();
+        let tmp_ok = |cmd: &str, env_tmp: Option<&std::path::Path>| {
+            scratch_cleanup_with_env(cmd, ws, env_tmp)
+        };
+        assert!(tmp_ok(
+            &format!("rm -f {}", scratch_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(tmp_ok(
+            &format!("rm -f -- {}", scratch_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(tmp_ok(
+            &format!("rm -f {}", tmp_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(tmp_ok("rm -f /tmp/check.log", Some(&run_tmp)));
+        assert!(tmp_ok(
+            &format!("rm -f {}", scratch_log.display()),
+            Some(std::path::Path::new(&format!("{}/", run_tmp.display())))
+        ));
+
+        assert!(!tmp_ok(
+            &format!("rm -f {}/../outside.log", run_scratch.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}//check.log", run_scratch.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}/./check.log", run_scratch.display()),
+            Some(&run_tmp)
+        ));
+        #[cfg(unix)]
+        {
+            assert!(!tmp_ok(
+                &format!("rm -f {}", escape_link.display()),
+                Some(&run_tmp)
+            ));
+            assert!(!tmp_ok(
+                &format!("rm -f {}", ws_escape_link.display()),
+                Some(&run_tmp)
+            ));
+            assert!(!tmp_ok(
+                &format!("rm -f {}", link_dir.join("check.log").display()),
+                Some(&run_tmp)
+            ));
+            assert!(!scratch_cleanup_with_env(
+                &format!("rm -f {}", ws_log.display()),
+                ws_link.to_str().unwrap(),
+                Some(&run_tmp)
+            ));
+        }
+        assert!(!tmp_ok(
+            &format!("rm -f {}", dot_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", dir_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", state_json.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", sub_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", ws_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {} {}", scratch_log.display(), ws_log.display()),
+            Some(&run_tmp)
+        ));
+        assert!(!tmp_ok("rm -f /tmp/arbitrary.txt", Some(&run_tmp)));
+        assert!(!tmp_ok(&format!("rm -f {}", scratch_log.display()), None));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", scratch_log.display()),
+            Some(std::path::Path::new("scratch/tmp"))
+        ));
+        assert!(!tmp_ok(
+            &format!("rm -f {}", scratch_log.display()),
+            Some(std::path::Path::new(&format!(
+                "{}/../tmp",
+                run_tmp.display()
+            )))
+        ));
+        assert!(!tmp_ok(
+            "rm -f /var/check.log",
+            Some(std::path::Path::new("/var/tmp"))
+        ));
+        assert!(!tmp_ok(
+            "rm -f /var/tmp/check.log",
+            Some(std::path::Path::new("/var/tmp"))
+        ));
+        assert!(!tmp_ok(
+            "rm -f /var/scratch/check.log",
+            Some(std::path::Path::new("/var/scratch/tmp"))
+        ));
+        assert!(!tmp_ok("rm -f /root.log", Some(std::path::Path::new("/"))));
+        assert!(!tmp_ok(
+            "rm -f /root.log",
+            Some(std::path::Path::new("/tmp"))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn node_check_printf_and_redirect_parity() {
+        assert!(!is_mutating("bash", "node --check src/app.js"));
+        assert!(!is_mutating("bash", "node -c src/app.js"));
+        assert!(is_mutating("bash", "node evil.js --check"));
+        assert!(is_mutating("bash", "node evil.js -c"));
+        assert!(is_mutating("bash", "node --check"));
+        assert!(is_mutating("bash", "node --check a.js b.js"));
+        assert!(is_mutating("bash", "node script.js"));
+        assert!(is_mutating("bash", "node -e 'process.exit(0)'"));
+        assert!(is_mutating(
+            "bash",
+            "NODE_OPTIONS=--require=./evil.js node --check src/app.js"
+        ));
+        assert!(is_mutating("bash", "NODE_ENV=test node --check src/app.js"));
+        assert!(is_mutating("bash", "FOO=1 printf ok"));
+        assert!(is_mutating("bash", "/usr/bin/printf ok"));
+        assert!(is_mutating("bash", "printf -v out '%s' ok"));
+        assert_eq!(
+            verification_order("node --test a.test.mjs && printf 'ok' > notes.txt"),
+            (false, false)
+        );
+        assert_eq!(
+            verification_order("printf 'ok' > notes.txt && node --test a.test.mjs"),
+            (false, true)
+        );
+        assert_eq!(
+            verification_order("node --test a.test.mjs && node --check src/a.js"),
+            (true, false)
         );
     }
 }

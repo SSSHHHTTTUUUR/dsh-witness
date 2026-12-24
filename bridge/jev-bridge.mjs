@@ -2157,10 +2157,15 @@ function nonWorkspaceSegment(segment) {
 }
 
 function nonWorkspaceCommand(command) {
-  const parts = andParts(command);
-  if (parts) return parts.every((part) => !part.trim() || nonWorkspaceSegment(part) || readOnlySegment(part));
+  if (hasShellSubstitution(command)) return false;
+  const cleaned = stripSinkRedirects(command);
+  const parts = andParts(cleaned);
+  if (parts) {
+    return parts.every((part) => !part.trim() || nonWorkspaceSegment(part) ||
+      (!hasUnquotedGtOrBg(part) && readOnlySegment(part)));
+  }
   const stages = [];
-  for (const group of pipelineGroups(command)) {
+  for (const group of pipelineGroups(cleaned)) {
     for (const stage of splitStages(group)) stages.push(stage);
   }
   if (!stages.length) return false;
@@ -2170,7 +2175,7 @@ function nonWorkspaceCommand(command) {
       sawVerifier ||= segmentVerifier(stripSinkRedirects(stage), 0);
       continue;
     }
-    if (readOnlySegment(stage)) continue;
+    if (!hasUnquotedGtOrBg(stage) && readOnlySegment(stage)) continue;
     return false;
   }
   return sawVerifier;
@@ -2225,21 +2230,69 @@ function sourceWriterSegment(command) {
   return false;
 }
 
+function nodeCheckSegment(rawList) {
+  if (rawList.length !== 3 || baseName(rawList[0]) !== "node") return false;
+  return (rawList[1] === "--check" || rawList[1] === "-c") &&
+    rawList[2].length > 0 && !rawList[2].startsWith("-");
+}
+
+function scratchCleanupRoots(rawTmp) {
+  const tmpRoots = ["/tmp"];
+  let scratchDir = null;
+  if (typeof rawTmp === "string" && rawTmp.length > 0 && !rawTmp.includes("\0") &&
+      posixPath.isAbsolute(rawTmp) && !rawTmp.split("/").includes("..")) {
+    const normTmp = posixPath.normalize(rawTmp).replace(/\/+$/, "") || "/";
+    const segments = normTmp.split("/").filter(Boolean);
+    if (normTmp !== "/" && normTmp !== "/tmp" && normTmp !== "/var/tmp" && segments.length >= 2) {
+      tmpRoots.push(normTmp);
+      const parentDir = posixPath.dirname(normTmp);
+      if (posixPath.basename(normTmp) === "tmp" && posixPath.basename(parentDir) === "scratch" &&
+          parentDir.split("/").filter(Boolean).length >= 3 && parentDir !== "/var/tmp") {
+        scratchDir = parentDir;
+      }
+    }
+  }
+  return { tmpRoots, scratchDir };
+}
+
 function scratchCleanup(command) {
   const match = /^rm[ \t]+(?:-f[ \t]+)?(?:--[ \t]+)?(\/[\w./-]+(?:[ \t]+\/[\w./-]+)*)$/.exec(command.trim());
   if (!match) return false;
-  return match[1].split(/[ \t]+/).every(target => {
+  const { tmpRoots, scratchDir } = scratchCleanupRoots(process.env.TMPDIR);
+  const ws = workspaceOf();
+  let realWs = ws;
+  try {
+    realWs = realpathSync(ws);
+  } catch {
+    // Workspace may be virtual in unit tests; lexical check below still applies.
+  }
+  return match[1].split(/[ \t]+/).every((target) => {
+    if (target.endsWith("/") || target.includes("\0") || target.split("/").includes("..") ||
+        posixPath.normalize(target) !== target) {
+      return false;
+    }
+    const base = posixPath.basename(target);
+    if (!base.endsWith(".log") || base.length <= 4) return false;
     const parent = posixPath.dirname(target);
-    const tmp = process.env.TMPDIR;
-    const roots = ["/tmp", tmp, tmp ? posixPath.dirname(tmp) : null]
-      .filter(root => root && root !== "/");
-    if (!roots.some(root => target.startsWith(root + "/")) ||
-        !targetOutsideWorkspace(target, workspaceOf()) || target.split("/").includes("..")) return false;
+    const inScratch = scratchDir !== null && parent === scratchDir;
+    const inTmp = tmpRoots.some((root) => target.startsWith(root + "/"));
+    if ((!inScratch && !inTmp) ||
+        !targetOutsideWorkspace(target, ws) ||
+        (realWs !== ws && !targetOutsideWorkspace(target, realWs))) {
+      return false;
+    }
     try {
-      return realpathSync(parent) === parent;
+      if (realpathSync(parent) !== parent) return false;
     } catch {
       return false;
     }
+    try {
+      const info = lstatSync(target);
+      if (info.isSymbolicLink() || !info.isFile()) return false;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return false;
+    }
+    return true;
   });
 }
 
@@ -3742,12 +3795,14 @@ function targetOutsideSafeArea(target, workspace) {
 function underPlatformTemp(target) {
   const text = String(target || "");
   if (!text.startsWith("/")) return false;
-  const root = posixPath.normalize(String(tmpdir() || "/tmp"));
-  if (root !== "/") {
-    const normalized = posixPath.normalize(text);
-    return normalized === root || normalized.startsWith(`${root}/`);
+  const normalized = posixPath.normalize(text);
+  const roots = ["/tmp"];
+  const rawEnvTemp = String(tmpdir() || "/tmp");
+  if (!rawEnvTemp.includes("\0") && posixPath.isAbsolute(rawEnvTemp) && !rawEnvTemp.split("/").includes("..")) {
+    const envTemp = posixPath.normalize(rawEnvTemp).replace(/\/+$/, "") || "/";
+    if (envTemp !== "/" && envTemp !== "/tmp") roots.push(envTemp);
   }
-  return false;
+  return roots.some((root) => normalized === root || normalized.startsWith(`${root}/`));
 }
 
 function dangerousRm(command, workspace) {
@@ -4105,7 +4160,9 @@ function readOnlySegment(segment) {
   if (head === "xxd") return readOnlyXxd(segment, list);
   if (head === "unzip") return readOnlyUnzip(list);
   if (head === "tar") return readOnlyTar(list);
-  if (head === "echo" || head === "printf") return !printsSecretEnv(segment);
+  if (head === "echo") return !printsSecretEnv(segment);
+  if (head === "printf") return list[0] === "printf" && !printsSecretEnv(segment) && !(list[1] || "").startsWith("-v");
+  if (head === "node") return nodeCheckSegment(list);
   if (head === "sed") return readOnlySed(list);
   if (head === "command") {
     return (
@@ -4736,7 +4793,7 @@ function mixedChecks(command) {
     if (["exit", "exec", "return"].includes(tokens(part)[0])) return null;
     const redirectWrite = unsafeOutputRedirect(raw);
     if (!redirectWrite && segmentVerifier(part, 0)) tail.push(part);
-    else if (redirectWrite || (!readOnlySegment(part) && !segmentReadOnly(part))) {
+    else if (redirectWrite || hasRedirect(raw) || (!readOnlySegment(part) && !segmentReadOnly(part))) {
       wrote = true;
       before += tail.length;
       tail.length = 0;
@@ -4753,15 +4810,14 @@ export function verificationKind(command, exitCode) {
   if (unsafeOutputRedirect(command)) return null;
   // Output redirection (including `2>&1`, `>/dev/null`, and `> log`) does
   // not replace the command's exit status; pipes and `;`/`||` still do.
-  const cleaned = stripOutputRedirects(stripSinkRedirects(command));
-  const parts = andParts(cleaned);
+  const parts = andParts(stripSinkRedirects(command));
   if (!parts || parts.length === 0) return null;
   let saw = false;
   for (const rawPart of parts) {
-    const part = stripOutputRedirects(stripSinkRedirects(rawPart));
+    const part = stripOutputRedirects(rawPart);
     if (!part.trim() || hasRedirect(part)) return null;
     if (segmentVerifier(part, 0)) saw = true;
-    else if (!segmentReadOnly(part)) return null;
+    else if (hasRedirect(rawPart) || !segmentReadOnly(part)) return null;
   }
   if (!saw) return null;
   return exitCode === 0 ? "passed" : "failed";
@@ -5004,18 +5060,21 @@ function nodeVerifier(list) {
 }
 
 function segmentReadOnly(segment) {
-  const list = unwrapCommandTokens(tokens(segment));
+  const raw = tokens(segment);
+  const list = unwrapCommandTokens(raw);
   const head = baseName(list[0] || "");
   if (["true", "pwd", "ls", "echo"].includes(head)) return true;
-  if (head === "printf") return !printsSecretEnv(segment);
+  if (head === "printf") {
+    return raw[0] === "printf" &&
+      !hasRedirect(stripSinkRedirects(segment)) &&
+      !hasShellSubstitution(segment) &&
+      !printsSecretEnv(segment) &&
+      !(raw[1] || "").startsWith("-v");
+  }
   if (head === "node") {
-    const args = list.slice(1);
-    const check = args.some((token) => token === "--check" || token === "-c");
-    const unsafe = args.some((token) =>
-      token === "--" ||
-      (token.startsWith("-") && token !== "--check" && token !== "-c"));
-    const file = args.some((token) => !token.startsWith("-"));
-    return check && !unsafe && file;
+    return !hasRedirect(stripSinkRedirects(segment)) &&
+      !hasShellSubstitution(segment) &&
+      nodeCheckSegment(raw);
   }
   return head === "git" && readOnlyGit(list) && ["status", "diff", "log", "show"].includes(list[gitIndex(list)]);
 }

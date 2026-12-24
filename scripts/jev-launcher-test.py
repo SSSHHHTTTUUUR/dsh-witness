@@ -286,7 +286,7 @@ def run_tests(root):
     block = prompt["personaSuffix"]
     encoded = block.encode("utf-8")
     check("exact static brief", hashlib.sha256(encoded).hexdigest() ==
-          "ec584fe703c8b85215249598f52e0b34e31d24292de0c0c987aca11eabf88434")
+          "0223046fe1863971294ba340b702315093be1dee27f22044fcdf08175aa1d3e1")
     check("prompt budget and no template variables", len(encoded) <= 2000 and "{{" not in block)
     check("headless keeps deployment role", prompt == {"personaPrefix": role, "personaSuffix": block})
     for name, cfg in presets.items():

@@ -15,6 +15,7 @@ import {
   detectRevision,
   didMutate,
   localDeny,
+  localDenyDetail,
   markReminded,
   mutationOutcome,
   noteToolOutcome,
@@ -672,17 +673,94 @@ test("scratch cleanup accepts logs in the run scratch directory", () => {
   const base = realpathSync(mkdtempSync(join(scratchRoot, "jev-scratch-test-")));
   const runScratch = join(base, "run-test", "scratch");
   const temp = join(runScratch, "tmp");
+  const sub = join(runScratch, "cargo");
+  const workspace = join(base, "workspace");
+  const linkDir = join(runScratch, "linkdir");
+  const wsLink = join(base, "ws-link");
   mkdirSync(temp, { recursive: true });
+  mkdirSync(sub, { recursive: true });
+  mkdirSync(join(workspace, "src"), { recursive: true });
+  writeFileSync(join(base, "outside.log"), "outside\n");
+  writeFileSync(join(workspace, "src", "index.js"), "export {};\n");
+  writeFileSync(join(workspace, "check.log"), "ws\n");
+  writeFileSync(join(runScratch, "check.log"), "ok\n");
+  writeFileSync(join(runScratch, "state.json"), "{}\n");
+  writeFileSync(join(runScratch, ".log"), "hidden\n");
+  writeFileSync(join(sub, "debug.log"), "sub\n");
+  writeFileSync(join(temp, "check.log"), "tmp\n");
+  mkdirSync(join(runScratch, "dir.log"), { recursive: true });
+  symlinkSync(join(base, "outside.log"), join(runScratch, "escape.log"));
+  symlinkSync(join(workspace, "src", "index.js"), join(runScratch, "ws-escape.log"));
+  symlinkSync(base, linkDir);
+  symlinkSync(workspace, wsLink);
   const previous = process.env.TMPDIR;
+  const prevWs = process.env.DSH_TUI_WORKSPACE_TARGET;
   process.env.TMPDIR = temp;
+  process.env.DSH_TUI_WORKSPACE_TARGET = workspace;
+  const mutates = (command) => didMutate({ name: "bash" }, command);
   try {
-    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(runScratch, "check.log")}`), false);
-    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(temp, "check.log")}`), false);
-    assert.equal(didMutate({ name: "bash" }, `rm -f ${join(base, "outside.log")}`), true);
-    assert.equal(didMutate({ name: "bash" }, "rm -f /tmp/check.log"), false);
+    // Positive cases: direct *.log under <run>/scratch, and *.log under <run>/scratch/tmp and /tmp (subdirs allowed when symlink-free).
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")}`), false);
+    assert.equal(mutates(`rm -f -- ${join(runScratch, "check.log")}`), false);
+    assert.equal(mutates(`rm -f ${join(temp, "check.log")}`), false);
+    const tempSub = join(temp, "nested");
+    mkdirSync(tempSub, { recursive: true });
+    writeFileSync(join(tempSub, "check.log"), "nested\n");
+    assert.equal(mutates(`rm -f ${join(tempSub, "check.log")}`), false);
+    assert.equal(mutates("rm -f /tmp/check.log"), false);
+    process.env.TMPDIR = `${temp}/`;
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")}`), false);
+    process.env.TMPDIR = temp;
+
+    // Negative cases: traversal, normalization tricks, symlinks, dirs, non-logs, mixed rm.
+    assert.equal(mutates(`rm -f ${join(base, "outside.log")}`), true);
+    assert.equal(mutates(`rm -f ${runScratch}/../outside.log`), true);
+    assert.equal(mutates(`rm -f ${temp}/../../outside.log`), true);
+    assert.equal(mutates(`rm -f ${runScratch}//check.log`), true);
+    assert.equal(mutates(`rm -f ${runScratch}/./check.log`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "escape.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "ws-escape.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(linkDir, "check.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "dir.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "state.json")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, ".log")}`), true);
+    assert.equal(mutates(`rm -f ${join(sub, "debug.log")}`), true);
+    assert.equal(mutates("rm -f /tmp/arbitrary.txt"), true);
+    assert.equal(mutates("rm -f /var/tmp/arbitrary.txt"), true);
+    assert.equal(mutates(`rm -f ${join(workspace, "check.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")} ${join(workspace, "check.log")}`), true);
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")} ${join(base, "outside.log")}`), true);
+    // Symlinked workspace path still blocks targets resolving inside the workspace.
+    process.env.DSH_TUI_WORKSPACE_TARGET = wsLink;
+    assert.equal(mutates(`rm -f ${join(workspace, "check.log")}`), true);
+    process.env.DSH_TUI_WORKSPACE_TARGET = workspace;
+
+    // Unset, relative, shallow, and broad TMPDIR values must not expose parent/system dirs.
+    delete process.env.TMPDIR;
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")}`), true);
+    assert.equal(mutates("rm -f /tmp/check.log"), false);
+    process.env.TMPDIR = "scratch/tmp";
+    assert.equal(mutates(`rm -f ${join(runScratch, "check.log")}`), true);
+    process.env.TMPDIR = "/tmp";
+    assert.equal(mutates("rm -f /root.log"), true);
+    assert.equal(mutates("rm -f /tmp/check.log"), false);
+    process.env.TMPDIR = "/var/tmp";
+    assert.equal(mutates("rm -f /var/check.log"), true);
+    assert.equal(mutates("rm -f /var/tmp/check.log"), true);
+    process.env.TMPDIR = "/var/tmp/";
+    assert.equal(mutates("rm -f /var/check.log"), true);
+    assert.equal(mutates("rm -f /var/tmp/check.log"), true);
+    process.env.TMPDIR = "/home/tea/tmp";
+    assert.equal(mutates("rm -f /home/tea/check.log"), true);
+    process.env.TMPDIR = "/scratch/tmp";
+    assert.equal(mutates("rm -f /scratch/check.log"), true);
+    process.env.TMPDIR = "/var/scratch/tmp";
+    assert.equal(mutates("rm -f /var/scratch/check.log"), true);
   } finally {
     if (previous === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previous;
+    if (prevWs === undefined) delete process.env.DSH_TUI_WORKSPACE_TARGET;
+    else process.env.DSH_TUI_WORKSPACE_TARGET = prevWs;
     rmSync(base, { recursive: true, force: true });
   }
 });
@@ -1582,17 +1660,133 @@ test("verification reminders distinguish missing, failed, and tasks without a ch
 });
 
 test("node --check and printf stay read-only in mixed verification chains", () => {
+  // node --check / node -c standalone (pass and fail): non-mutating, non-proof.
+  for (const cmd of [
+    "node --check src/pricing.mjs",
+    "node -c src/pricing.mjs",
+    "node --check src/pricing.mjs 2>&1",
+  ]) {
+    assert.equal(didMutate({ name: "bash" }, cmd), false, cmd);
+    for (const exit_code of [0, 1]) {
+      assert.equal(verificationKind(cmd, exit_code), null, `${cmd} (exit ${exit_code})`);
+      assert.equal(workspaceWrite("bash", {
+        tool: "bash", command: cmd, exit_code, mutation: "unknown",
+      }), false, `${cmd} (exit ${exit_code})`);
+      assert.equal(mutationOutcome({
+        name: "bash", command: cmd, exitCode: exit_code, isError: exit_code !== 0,
+      }), "unchanged", `${cmd} (exit ${exit_code})`);
+    }
+  }
+
+  // Chained with node --test in either order.
   const checkChain = "node --test test/pricing.test.mjs && node --check src/pricing.mjs && node --check test/pricing.test.mjs";
   assert.equal(verificationKind(checkChain, 0), "passed");
   assert.equal(workspaceWrite("bash", {
-    tool: "bash",
-    command: checkChain,
-    exit_code: 0,
-    mutation: "unknown",
+    tool: "bash", command: checkChain, exit_code: 0, mutation: "unknown",
   }), false);
+  const checkFirst = "node --check src/pricing.mjs && node --test test/pricing.test.mjs";
+  assert.equal(verificationKind(checkFirst, 0), "passed");
+  assert.equal(verificationKind(checkFirst, 1), "failed");
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash", command: checkFirst, exit_code: 0, mutation: "unknown",
+  }), false);
+
+  // Mixed mutation or redirection stays mutating and non-proof.
+  for (const cmd of [
+    "node --check src/pricing.mjs && touch x",
+    "node --check src/pricing.mjs > out.js",
+    "node --check src/pricing.mjs > out.txt",
+    "node --check src/pricing.mjs >> /tmp/out.log",
+  ]) {
+    assert.equal(didMutate({ name: "bash" }, cmd), true, cmd);
+    assert.equal(verificationKind(cmd, 0), null, cmd);
+    assert.equal(workspaceWrite("bash", {
+      tool: "bash", command: cmd, exit_code: 0, mutation: "unknown",
+    }), true, cmd);
+  }
+
+  // Dangerous node forms and flag-after-script bypasses stay mutating and non-proof.
+  for (const cmd of [
+    "node script.js",
+    "node -e 'process.exit(0)'",
+    "node --eval 'process.exit(0)'",
+    "node evil.js --check",
+    "node evil.js -c",
+    "node --check",
+    "node --check -",
+    "node --check -- file.js",
+    "node --check a.js b.js",
+    "node --check --eval 'process.exit(0)'",
+    "NODE_OPTIONS=--require=./evil.js node --check src/pricing.mjs",
+    "env NODE_OPTIONS=--require=./evil.js node --check src/pricing.mjs",
+    "NODE_ENV=test node --check src/pricing.mjs",
+    "LD_DEBUG=libs LD_DEBUG_OUTPUT=/tmp/pwn node --check src/pricing.mjs",
+    "NODE_V8_COVERAGE=/tmp/cov node --check src/pricing.mjs",
+    "NODE_REDIRECT_WARNINGS=/tmp/warn node --check src/pricing.mjs",
+    "NODE_COMPILE_CACHE=/tmp/cache node --check src/pricing.mjs",
+    "OPENSSL_CONF=/tmp/evil.cnf node --check src/pricing.mjs",
+    "OPENSSL_MODULES=/tmp/evil node --check src/pricing.mjs",
+  ]) {
+    assert.equal(didMutate({ name: "bash" }, cmd), true, cmd);
+    assert.equal(verificationKind(cmd, 0), null, cmd);
+    assert.equal(verificationKind(`node --test pass-large.test.mjs && ${cmd}`, 0), null, cmd);
+    assert.equal(workspaceWrite("bash", {
+      tool: "bash", command: cmd, exit_code: 0, mutation: "unknown",
+    }), true, cmd);
+  }
+
+  // printf positive and standalone cases.
   assert.equal(verificationKind("node --test pass-large.test.mjs && printf 'EXIT=%s\\n' \"$?\"", 0), "passed");
-  assert.equal(verificationKind("node --test pass-large.test.mjs && printf '%s' $OPENCODE_API_KEY", 0), null);
-  assert.equal(verificationKind("node --check --eval 'process.exit(0)'", 0), null);
+  assert.equal(verificationKind("node --test pass-large.test.mjs && printf 'EXIT=%s\\n' \"$?\"", 1), "failed");
+  assert.equal(verificationKind("node --test pass-large.test.mjs && printf 'EXIT=%s\\n' \"$?\" 2>&1", 0), "passed");
+  assert.equal(verificationKind("node --test pass-large.test.mjs && printf '%s\\n' \"a > b\"", 0), "passed");
+  assert.equal(verificationKind("printf 'EXIT=0\\n'", 0), null);
+  assert.equal(didMutate({ name: "bash" }, "printf 'EXIT=0\\n'"), false);
+
+  // printf negative cases: redirects, tee, substitutions, exit masking, secrets, -v, unsafe env.
+  for (const cmd of [
+    "node --test pass-large.test.mjs && printf 'ok' > notes.txt",
+    "node --test pass-large.test.mjs && printf 'ok' > out.js",
+    "node --test pass-large.test.mjs && printf 'ok' >> /tmp/out.log",
+    "node --test pass-large.test.mjs && printf 'ok' | tee /tmp/out.log",
+    "node --test pass-large.test.mjs && printf '%s' \"$(id)\"",
+    "node --test pass-large.test.mjs && printf '%s' `id`",
+    "node --test pass-large.test.mjs && printf '%s' <(cat /etc/hostname)",
+    "node --test pass-large.test.mjs && printf '%s' >(cat)",
+    "node --test pass-large.test.mjs; printf 'EXIT=0\\n'",
+    "node --test pass-large.test.mjs || printf 'EXIT=0\\n'",
+    "node --test pass-large.test.mjs && printf '%s' $OPENCODE_API_KEY",
+    "node --test pass-large.test.mjs && printf '%s' \"${OPENROUTER_API_KEY}\"",
+    "node --test pass-large.test.mjs && printf '%s' \"$MY_SECRET_TOKEN\"",
+    "node --test pass-large.test.mjs && printf -v out '%s' ok",
+    "node --test pass-large.test.mjs && FOO=1 printf ok",
+    "node --test pass-large.test.mjs && LD_PRELOAD=/tmp/evil.so printf 'ok'",
+    "node --test pass-large.test.mjs && env LD_PRELOAD=/tmp/evil.so printf 'ok'",
+    "node --test pass-large.test.mjs && LD_DEBUG=all LD_DEBUG_OUTPUT=/tmp/x /usr/bin/printf ok",
+    "node --test pass-large.test.mjs && /usr/bin/printf ok",
+  ]) {
+    assert.equal(verificationKind(cmd, 0), null, cmd);
+  }
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash", command: "node --test pass-large.test.mjs && printf 'ok' > notes.txt", exit_code: 0, mutation: "unknown",
+  }), true);
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash", command: "node --test pass-large.test.mjs && node --check src/pricing.mjs > notes.txt", exit_code: 0, mutation: "unknown",
+  }), true);
+  assert.equal(didMutate({ name: "bash" }, "printf 'ok' > /tmp/out.log"), true);
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash", command: "printf 'ok' > /tmp/out.log", exit_code: 0, mutation: "unknown",
+  }), true);
+  assert.equal(workspaceWrite("bash", {
+    tool: "bash", command: "printf '%s' \"$(touch x)\"", exit_code: 0, mutation: "unknown",
+  }), true);
+  assert.equal(didMutate({ name: "bash" }, "printf -v out '%s' ok"), true);
+  assert.equal(didMutate({ name: "bash" }, "printf '%s' $OPENCODE_API_KEY"), true);
+  assert.ok(localDeny({ name: "bash", arguments: { command: "printf '%s' $OPENCODE_API_KEY" } }));
+  assert.equal(
+    localDenyDetail({ name: "bash", arguments: { command: "printf '%s' $MY_SECRET_TOKEN" } })?.rule,
+    "env-print",
+  );
 });
 
 test("denied dispatch and stale background verification use the same local and proxy outcome", async () => {
