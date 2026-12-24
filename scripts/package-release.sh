@@ -33,7 +33,7 @@ chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-jev" "$stage/confi
 
 install -m 0755 target/release/jev-proxy "$stage/lib/dsh-jev/jev-proxy"
 install -m 0755 scripts/dsh-jev-launcher.py "$stage/bin/dsh-jev"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs; do
+for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
     install -m 0600 "bridge/$module" "$stage/lib/dsh-jev/$module"
 done
 printf '%s\n' "$revision" > "$stage/lib/dsh-jev/revision"
@@ -51,7 +51,7 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 : "${HOME:?HOME is required}"
 install -Dm755 "$root/bin/dsh-jev" "$HOME/.local/bin/dsh-jev"
 install -Dm700 "$root/lib/dsh-jev/jev-proxy" "$HOME/.local/lib/dsh-jev/jev-proxy"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs revision; do
+for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs revision; do
     install -Dm600 "$root/lib/dsh-jev/$module" "$HOME/.local/lib/dsh-jev/$module"
 done
 if [ -e "$HOME/.config/dsh/jev.toml" ]; then
@@ -70,7 +70,7 @@ chmod 0644 "$tarball"
 
 install -m 0755 target/release/jev-proxy "$assets/jev-proxy-v${version}-linux-x86_64"
 install -m 0755 scripts/dsh-jev-launcher.py "$assets/dsh-jev-v${version}"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs; do
+for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
     install -m 0600 "bridge/$module" "$assets/$module"
 done
 install -m 0600 "$stage/lib/dsh-jev/revision" "$assets/revision"
@@ -82,7 +82,7 @@ install -m 0755 "$stage/install.sh" "$assets/install.sh"
     sha256sum \
         "jev-proxy-v${version}-linux-x86_64" \
         "dsh-jev-v${version}" \
-        jev-bridge.mjs jev-evidence.mjs jev-progress.mjs revision \
+        jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs revision \
         jev.toml.example install.sh > SHA256SUMS
     sha256sum "../$name.tar.gz" | sed "s#$(dirname "../$name.tar.gz")/##" >> SHA256SUMS
 )

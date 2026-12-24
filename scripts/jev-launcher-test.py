@@ -60,7 +60,7 @@ def build_home(base):
     runtime.mkdir(parents=True)
     shutil.copy2(os.environ["REAL_PROXY"], runtime / "jev-proxy")
     shutil.copy2(os.environ["REAL_BRIDGE"], runtime / "jev-bridge.mjs")
-    for name in ("jev-progress.mjs", "jev-evidence.mjs"):
+    for name in ("jev-progress.mjs", "jev-evidence.mjs", "jev-verifier.mjs", "jev-check.mjs"):
         shutil.copy2(Path(os.environ["REAL_BRIDGE"]).with_name(name), runtime / name)
         os.chmod(runtime / name, 0o600)
     os.chmod(runtime / "jev-proxy", 0o700)
@@ -361,6 +361,14 @@ def run_tests(root):
         check("npm cache redirected", env.get("npm_config_cache", "").endswith("/scratch/npm-cache"))
         check("rustup passed through read-only", env.get("RUSTUP_HOME") == str(home / ".rustup"))
         check("disk scratch", env["TMPDIR"].startswith("/var/tmp/dsh-jev-"))
+        check_log_dir = Path(env.get("DSH_JEV_CHECK_LOG_DIR", "/nonexistent"))
+        scratch_dir = Path(env.get("TMPDIR", "/nonexistent")).parent
+        check("check log dir private outside scratch",
+              check_log_dir.is_dir()
+              and check_log_dir.lstat().st_uid == os.getuid()
+              and stat.S_IMODE(check_log_dir.lstat().st_mode) == 0o700
+              and check_log_dir != scratch_dir
+              and scratch_dir not in check_log_dir.parents)
         check("scratch cleaned after exit", not Path(env.get("XDG_CACHE_HOME", "/nonexistent")).exists())
         check("no host gh config by default", "GH_CONFIG_DIR" not in env)
 
@@ -461,6 +469,18 @@ def run_tests(root):
         check("rejects group-writable evidence manager", result.returncode != 0 and "evidence manager" in result.stderr)
         evidence.chmod(mode)
 
+        verifier = bridge.with_name("jev-verifier.mjs")
+        verifier.chmod(mode | stat.S_IWGRP)
+        result = run_launcher(home, ["--check"])
+        check("rejects group-writable verifier", result.returncode != 0 and "verifier" in result.stderr)
+        verifier.chmod(mode)
+
+        check_engine = bridge.with_name("jev-check.mjs")
+        check_engine.chmod(mode | stat.S_IWGRP)
+        result = run_launcher(home, ["--check"])
+        check("rejects group-writable check engine", result.returncode != 0 and "check engine" in result.stderr)
+        check_engine.chmod(mode)
+
         result = run_launcher(home, ["--check"])
         check("check exits 0", result.returncode == 0, result.stderr[-400:])
         check("check prints health line", "healthy" in result.stdout)
@@ -472,6 +492,14 @@ def run_tests(root):
         link.symlink_to(home)
         result = run_launcher(home, ["probe"], DSH_JEV_SCRATCH_DIR=str(link))
         check("scratch rejects symlinks", result.returncode != 0 and "symlinks" in result.stderr)
+        checks_root = base / "checks-scratch"
+        checks_root.mkdir(mode=0o700)
+        checks_root.chmod(0o700)
+        checks_link = base / "checks-link"
+        checks_link.mkdir(mode=0o700)
+        (checks_root / "checks").symlink_to(checks_link)
+        result = run_launcher(home, ["probe"], DSH_JEV_SCRATCH_DIR=str(checks_root))
+        check("checks rejects symlinks", result.returncode != 0 and "check log root" in result.stderr)
 
         rev_file = home / ".local" / "lib" / "dsh-jev" / "revision"
         installed_launcher = home / ".local" / "bin" / "dsh-jev"

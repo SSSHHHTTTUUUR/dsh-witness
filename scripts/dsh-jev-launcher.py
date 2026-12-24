@@ -383,6 +383,8 @@ def main(args):
         (RUNTIME / "jev-bridge.mjs", "bridge"),
         (RUNTIME / "jev-progress.mjs", "progress detector"),
         (RUNTIME / "jev-evidence.mjs", "evidence manager"),
+        (RUNTIME / "jev-verifier.mjs", "verifier"),
+        (RUNTIME / "jev-check.mjs", "check engine"),
         (CONFIG / "jev.toml", "config"),
     ):
         if not path.is_file() or (path.stat().st_mode & 0o022):
@@ -422,7 +424,18 @@ def main(args):
             command.extend(["--upstream-proxy", upstream])
         proxy_env.pop("DSH_JEV_RUN_TMP", None)
         if args != ["--check"]:
-            run = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=scratch_root()))
+            scratch_base = scratch_root()
+            checks_dir = scratch_base / "checks"
+            if checks_dir.is_symlink():
+                raise ValueError("check log root must be absolute and free of symlinks")
+            if checks_dir.exists() and not checks_dir.is_dir():
+                raise ValueError("check log root must be a private directory owned by the current user")
+            checks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = checks_dir.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("check log root must be a private directory owned by the current user")
+            dsh_env["DSH_JEV_CHECK_LOG_DIR"] = str(checks_dir)
+            run = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=scratch_base))
             scratch = Path(run) / "scratch"
             for name in ("cache", "state", "share", "cargo", "npm-cache", "tmp"):
                 (scratch / name).mkdir(parents=True)

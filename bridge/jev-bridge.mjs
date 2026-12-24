@@ -34,6 +34,8 @@ import {
   rememberVerdict, removeDiagnostic, saveDiagnostic, selectAddressableEvidence, selectEvidence,
 } from "./jev-evidence.mjs";
 import { createProgressDetector } from "./jev-progress.mjs";
+import { createCheckRuntime } from "./jev-check.mjs";
+import { classifyCheckInvocation, createTestOutcomeTracker } from "./jev-verifier.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -222,6 +224,12 @@ export function apply(ctx, config) {
   };
   const diagnostics = taskDiagnostics(registration);
   const compaction = createCompactionRuntime(registration, controlToken, diagnostics);
+  const checkRuntime = createCheckRuntime({
+    ctx,
+    verifier: { classifyCheckInvocation, createTestOutcomeTracker },
+    authorize: (exec) => localDenyDetail(exec, registration.config?.host_policy ?? registration.initialPolicy),
+    getRevision: (agent) => epochOf(agent),
+  });
 
   // Bridge-local denial audit trail (design A5): fire-and-forget, bounded
   // payload (never argument content), silently dropped when the proxy is
@@ -275,14 +283,23 @@ export function apply(ctx, config) {
     const decision = await next();
     if (!decision || decision.kind !== "allow") return decision;
     if (!base) return decision;
+    const checkTool = isCheckTool(exec?.name);
+    const checkInvocation = checkTool ? checkInvocationOf(exec) : null;
     const operands = isFsOrSearchTool(exec?.name) ? fsOperands(exec) : [];
     const remote = await postJson(
       base,
       "/jev/pre-execute",
       {
         tool: String(exec?.name || ""),
-        command: commandOf(exec),
-        paths: operands,
+        command: checkTool ? "" : commandOf(exec),
+        paths: checkTool ? [] : operands,
+        ...(checkTool ? {
+          args: {
+            program: checkInvocation.program,
+            args: checkInvocation.args,
+            workdir: checkInvocation.workdir,
+          },
+        } : {}),
         workspace: workspaceOf(),
       },
       TIMEOUT_MS,
@@ -321,8 +338,11 @@ export function apply(ctx, config) {
     if (stashed) notes.push(userNotice(stashed));
     const toolName = String(exec?.name || "");
     const startEpoch = dispatchEpochs.get(exec);
+    const epochMismatch = startEpoch !== undefined && !!exec?.agent &&
+      startEpoch !== epochOf(exec.agent);
     const resultBody = backgroundJobBody(
-      exec, result, backgroundJobs, backgroundJobsCap, awaitingDispatch.delete(exec), startEpoch,
+      exec, result, backgroundJobs, backgroundJobsCap, awaitingDispatch.delete(exec),
+      startEpoch, epochMismatch,
     );
     const mutatingResult = !!resultBody?.mutation && resultBody.mutation !== "unchanged";
     const jobEpoch = resultBody?.[JOB_START_EPOCH];
@@ -340,13 +360,30 @@ export function apply(ctx, config) {
     }
     if (remindersOn && resultBody && exec?.agent && (!stale || mutatingResult)) {
       const current = verification.get(exec.agent) || freshVerification();
+      const checkCommand = isCheckTool(resultBody.tool)
+        ? normalizedCheckInvocation(result?.value?.normalized_invocation, {
+          program: resultBody.program,
+          args: resultBody.args,
+        })
+        : resultBody.command;
       verification.set(
         exec.agent,
         noteToolOutcome(current, {
           name: resultBody.tool,
-          command: resultBody.command,
+          command: checkCommand,
           exitCode: stale ? null : resultBody.exit_code,
           mutation: resultBody.mutation,
+          checkId: resultBody.check_id,
+          checkStatus: resultBody.check_status,
+          checkScope: resultBody.check_scope,
+          proofEligible: resultBody.proof_eligible,
+          zeroTests: resultBody.zero_tests,
+          checkSeq: resultBody.check_seq,
+          freshness: stale || resultBody.stale ? "stale" : "fresh",
+          authorization: result?.value?.authorization,
+          signal: resultBody.signal,
+          checkProgram: resultBody.program,
+          checkArgs: resultBody.args,
         }),
       );
     }
@@ -374,6 +411,18 @@ export function apply(ctx, config) {
       enable_consult_tool: config?.enable_consult_tool !== false,
       enable_doc_tools: config?.enable_doc_tools === true,
     };
+    // Structured checks are part of every workflow profile: they are
+    // registered unconditionally so the first model request already sees
+    // run_check/read_check_log before any /jev/config response.
+    for (const definition of [checkRuntime.runCheckTool, checkRuntime.readCheckLogTool]) {
+      if (!definition || !definition.name || registration.names.has(definition.name)) continue;
+      try {
+        ctx.tools.register(definition);
+        registration.names.add(definition.name);
+      } catch (error) {
+        bridgeWarning(ctx, `Could not register tool ${definition.name}: ${error?.message || String(error)}. Check the bridge row and tool name.`);
+      }
+    }
 
     // DSH snapshots registered definitions before evaluating conditions.
     // Register the whole catalog up front and await the config inside when().
@@ -593,6 +642,8 @@ const linuxPolicy = {
 
 export function localDenyDetail(exec, host = linuxPolicy) {
   const toolName = String(exec?.name || "");
+  if (isCheckLogTool(toolName)) return null;
+  if (isCheckTool(toolName)) return checkDenyDetail(exec, host);
   if (isShell(toolName)) {
     const command = commandOf(exec);
     if (!command.trim()) return null;
@@ -603,6 +654,276 @@ export function localDenyDetail(exec, host = linuxPolicy) {
       const secret = secretMarkerIn(operand, host) || (sshComponent(operand) ? "ssh" : null);
       const msg = secretMessage(secret);
       if (msg) return { rule: "secret-path", message: msg };
+    }
+  }
+  return null;
+}
+
+function safeHostPolicy(host) {
+  const raw = host && typeof host === "object" ? host : {};
+  return {
+    ...raw,
+    blocked_paths: Array.isArray(raw.blocked_paths) ? raw.blocked_paths.map(String) : [],
+    blocked_commands: Array.isArray(raw.blocked_commands)
+      ? raw.blocked_commands
+        .filter((rule) => Array.isArray(rule) && rule.length > 0)
+        .map((rule) => rule.map(String))
+      : [],
+  };
+}
+
+function structuredCheckArgs(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // Unparseable raw arguments are handled by the proxy parser.
+    }
+  }
+  return null;
+}
+
+function rawCheckArgsOf(exec) {
+  const out = {};
+  for (const source of [exec?.arguments, exec?.input, exec?.args]) {
+    const object = structuredCheckArgs(source);
+    if (!object) continue;
+    for (const key of ["program", "args", "workdir"]) {
+      if (out[key] === undefined && object[key] !== undefined) out[key] = object[key];
+    }
+  }
+  return out;
+}
+
+function checkInvocationOf(exec) {
+  const raw = rawCheckArgsOf(exec);
+  const workspace = workspaceOf();
+  const program = typeof raw.program === "string" ? raw.program : "";
+  const args = Array.isArray(raw.args)
+    ? raw.args.map((arg) => (typeof arg === "string" ? arg : String(arg)))
+    : [];
+  const rawWorkdir = typeof raw.workdir === "string" ? raw.workdir : "";
+  const workdir = rawWorkdir
+    ? (posixPath.isAbsolute(rawWorkdir) ? rawWorkdir : posixPath.resolve(workspace, rawWorkdir))
+    : workspace;
+  return { program, args, workdir };
+}
+
+function checkInvocationFromResult(exec, value) {
+  const raw = rawCheckArgsOf(exec);
+  const invocation = checkInvocationOf(exec);
+  let program = invocation.program;
+  let args = invocation.args;
+  let workdir = invocation.workdir;
+  const normalized = value?.normalized_invocation;
+  if (normalized && typeof normalized === "object") {
+    if (!(typeof raw.program === "string" && raw.program.trim()) &&
+        typeof normalized.program === "string") {
+      program = normalized.program;
+    }
+    if (!Array.isArray(raw.args) && Array.isArray(normalized.args)) {
+      args = normalized.args.map((arg) => String(arg));
+    }
+  } else if (typeof normalized === "string" && normalized.trim()) {
+    const parts = tokens(normalized);
+    if (!(typeof raw.program === "string" && raw.program.trim()) && parts.length) {
+      program = parts[0];
+      if (!Array.isArray(raw.args)) args = parts.slice(1);
+    }
+  }
+  if (raw.workdir === undefined && typeof value?.workdir === "string" && value.workdir) {
+    workdir = value.workdir;
+  }
+  return { program, args, workdir };
+}
+
+function checkInvocationText(program, args) {
+  const base = baseName(String(program || "").trim());
+  const words = Array.isArray(args) ? args.map((arg) => String(arg)) : [];
+  return [base, ...words].filter(Boolean).join(" ");
+}
+
+function normalizedCheckInvocation(normalized, invocation) {
+  if (typeof normalized === "string" && normalized.trim()) return normalized.trim();
+  if (normalized && typeof normalized === "object") {
+    const text = checkInvocationText(normalized.program, normalized.args);
+    if (text) return text;
+  }
+  return checkInvocationText(invocation?.program, invocation?.args);
+}
+
+function checkSecretKind(text, host) {
+  const value = String(text ?? "");
+  return secretMarkerIn(value, host) ||
+    (sshComponent(value) ? "ssh" : null) ||
+    (gnupgComponent(value) ? "gnupg" : null) ||
+    (dshCredentialsBasename(value.toLowerCase()) ? "credentials" : null);
+}
+
+function checkShellCScript(tokensList) {
+  const shells = new Set(["bash", "sh", "dash", "zsh", "ksh", "fish"]);
+  if (!shells.has(baseName(tokensList[0] || "").toLowerCase())) return null;
+  let sawC = false;
+  let index = 1;
+  while (index < tokensList.length) {
+    const arg = tokensList[index];
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-o" || arg === "+o") {
+      index += 2;
+      continue;
+    }
+    if (arg.length > 1 && (arg.startsWith("-") || arg.startsWith("+")) &&
+        !arg.startsWith("--")) {
+      if (arg.slice(1).includes("c")) sawC = true;
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return sawC && index < tokensList.length ? tokensList[index] : null;
+}
+
+function checkForcePushArgv(unwrapped) {
+  const git = baseName(unwrapped[0] || "");
+  if (git !== "git") return false;
+  const pushAt = unwrapped.findIndex((token, index) => index > 0 && token === "push");
+  if (pushAt < 0) return false;
+  return unwrapped.slice(pushAt + 1).some((token) =>
+    token === "--force" || token === "--force-with-lease" ||
+    token.startsWith("--force-with-lease=") || token === "-f" ||
+    (token.startsWith("-") && !token.startsWith("--") && token.includes("f")));
+}
+
+function checkDenyDetail(exec, host = linuxPolicy) {
+  const policy = safeHostPolicy(host);
+  const structured = [exec?.arguments, exec?.input, exec?.args]
+    .map(structuredCheckArgs).find((value) => value !== null);
+  if (!structured) {
+    return {
+      rule: "invalid-args",
+      message:
+        "Blocked by jev-proxy: run_check requires structured args with string program, string array args, and string workdir.",
+    };
+  }
+  const raw = rawCheckArgsOf(exec);
+  const invalid = (message) => ({ rule: "invalid-args", message });
+  if (typeof raw.program === "string" && raw.program.includes("\0") ||
+      Array.isArray(raw.args) && raw.args.some((arg) => typeof arg === "string" && arg.includes("\0")) ||
+      typeof raw.workdir === "string" && raw.workdir.includes("\0")) {
+    return invalid("Blocked by jev-proxy: run_check arguments must not contain NUL bytes.");
+  }
+  if ((raw.program !== undefined && typeof raw.program !== "string") ||
+      (raw.args !== undefined && (!Array.isArray(raw.args) ||
+        raw.args.some((arg) => typeof arg !== "string"))) ||
+      (raw.workdir !== undefined && typeof raw.workdir !== "string") ||
+      typeof raw.program !== "string" || !raw.program.trim()) {
+    return invalid(
+      "Blocked by jev-proxy: run_check requires structured args with string program, string array args, and string workdir.",
+    );
+  }
+  if (typeof raw.workdir === "string") {
+    const rawKind = checkSecretKind(raw.workdir, policy);
+    if (rawKind) return { rule: "secret-path", message: secretMessage(rawKind) };
+  }
+  const invocation = checkInvocationOf(exec);
+  const { program, args, workdir } = invocation;
+  const workdirKind = checkSecretKind(workdir, policy);
+  if (workdirKind) return { rule: "secret-path", message: secretMessage(workdirKind) };
+  const programKind = checkSecretKind(program, policy);
+  if (programKind) return { rule: "secret-path", message: secretMessage(programKind) };
+  const list = [program, ...args];
+  const base = baseName(program.trim()).toLowerCase();
+  const script = checkShellCScript(list);
+  if (script !== null) {
+    const denied = classifyLocal(script, workspaceOf(), policy);
+    if (denied) return denied;
+  }
+  let envSplit = false;
+  let unwrapped = unwrapCommandTokens(list);
+  const envHead = baseName(unwrapped[0] || "").toLowerCase();
+  if (envHead === "env") {
+    const payload = envSplitStringCommand(list);
+    if (payload !== null) {
+      envSplit = true;
+      const denied = classifyLocal(payload, workspaceOf(), policy);
+      if (denied) return denied;
+    }
+  }
+  const head = baseName(unwrapped[0] || "").toLowerCase();
+  if (isSearchCommand(head)) {
+    for (const target of searchTargets(unwrapped)) {
+      const kind = checkSecretKind(target, policy);
+      if (kind) return { rule: "secret-path", message: secretMessage(kind) };
+    }
+    for (const pre of searchPreCommands(unwrapped)) {
+      const denied = classifyLocal(pre, workspaceOf(), policy);
+      if (denied) return denied;
+    }
+    return null;
+  }
+  for (const arg of args) {
+    const kind = checkSecretKind(arg, policy);
+    if (kind) return { rule: "secret-path", message: secretMessage(kind) };
+  }
+  const quoted = unwrapped.map(singleQuote).join(" ");
+  if (head === "env" && !envSplit) {
+    return {
+      rule: "env-print",
+      message:
+        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+    };
+  }
+  if (head === "printenv") {
+    const names = unwrapped.slice(1).filter((token) => !token.startsWith("-"));
+    if (names.length === 0 ||
+        names.some((name) => secretName(name.replace(/^['"]|['"]$/g, "").replace(/^\$|\{|\}/g, "")))) {
+      return {
+        rule: "env-print",
+        message:
+          "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+      };
+    }
+  }
+  if ((head === "echo" || head === "printf") &&
+      unwrapped.slice(1).some((token) => segmentExpandsSecretEnv(token))) {
+    return {
+      rule: "env-print",
+      message:
+        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
+    };
+  }
+  if (checkForcePushArgv(unwrapped) || forcePush(quoted)) {
+    return {
+      rule: "history-rewrite",
+      message:
+        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
+    };
+  }
+  if (blockedCommand(quoted, policy)) {
+    return {
+      rule: "blocked-command",
+      message: "Blocked by jev-proxy: this command is forbidden by host policy.",
+    };
+  }
+  if (["rm", "find", "xargs", "shred", "rsync"].includes(head)) {
+    if (dangerousRm(quoted, workspaceOf())) {
+      return {
+        rule: "forced-removal",
+        message:
+          "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.",
+      };
+    }
+    if (massDeletionOutside(quoted, workspaceOf())) {
+      return {
+        rule: "forced-removal",
+        message:
+          "Blocked by jev-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
+      };
     }
   }
   return null;
@@ -1460,15 +1781,105 @@ function workspaceOf() {
   return process.env.DSH_TUI_WORKSPACE_TARGET || process.cwd();
 }
 
-function progressBody(exec, result, beforeDispatch) {
+function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = false) {
+  const name = String(exec?.name || "").toLowerCase();
+  const tool = String(exec?.name || "");
+  const workspace = workspaceOf();
+  const callId = typeof exec?.callId === "string" ? exec.callId : null;
+  const raw = typeof exec?.raw === "string" ? exec.raw : "";
+  if (isCheckLogTool(name)) {
+    return {
+      tool,
+      command: "",
+      mutated: false,
+      mutation: "unchanged",
+      call_id: callId,
+      exit_code: null,
+      output_tail: "",
+      raw,
+      workspace,
+    };
+  }
+  if (isCheckTool(name)) {
+    const value = result?.value;
+    const aborted = resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH";
+    if (!value || typeof value !== "object" || beforeDispatch || aborted) {
+      return {
+        tool,
+        command: "",
+        // A check that never ran cannot clear verification or count as a
+        // mutation. Mark it cancelled so the proxy's check path stays inert.
+        mutated: false,
+        mutation: "unchanged",
+        check_status: "cancelled",
+        call_id: callId,
+        exit_code: null,
+        output_tail: "",
+        raw,
+        workspace,
+      };
+    }
+    const invocation = checkInvocationFromResult(exec, value);
+    let classification = null;
+    try {
+      classification = classifyCheckInvocation({
+        program: invocation.program,
+        args: invocation.args,
+        workdir: invocation.workdir,
+        workspace,
+      });
+    } catch {
+      classification = null;
+    }
+    const mayMutate = classification?.may_mutate !== false;
+    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
+      .includes(value.status);
+    const mutating = !preLaunch && value.authorization !== "denied" && mayMutate;
+    const classScope = typeof classification?.verification_scope === "string"
+      ? classification.verification_scope : "non_proof";
+    const rawScope = typeof value.verification_scope === "string"
+      ? value.verification_scope
+      : (typeof value.check_scope === "string" ? value.check_scope : "");
+    const checkScope = ["filtered", "non_proof"].includes(rawScope)
+      ? rawScope : classScope;
+    const effectiveProof = classification?.proof_eligible === true &&
+      value.proof_eligible === true;
+    const stale = value.freshness === "stale" || epochMismatch;
+    const exitCode = typeof value.exit_code === "number" && Number.isFinite(value.exit_code)
+      ? value.exit_code : null;
+    const body = {
+      tool,
+      command: "",
+      mutated: mutating,
+      mutation: !mutating ? "unchanged"
+        : (value.status === "passed" && value.exit_code === 0 ? "changed" : "unknown"),
+      call_id: callId,
+      exit_code: exitCode,
+      output_tail: typeof value.output_tail === "string"
+        ? clipUtf8Tail(value.output_tail, 1500) : "",
+      check_id: typeof value.check_id === "string" ? value.check_id : null,
+      check_status: typeof value.status === "string" ? value.status : null,
+      check_scope: checkScope,
+      proof_eligible: effectiveProof,
+      zero_tests: value.zero_tests === true,
+      program: invocation.program,
+      args: invocation.args.slice(),
+      workdir: invocation.workdir,
+      check_seq: Number.isFinite(value.check_seq) ? value.check_seq : null,
+      signal: typeof value.signal === "string" && value.signal ? value.signal : null,
+      raw,
+      workspace,
+    };
+    if (stale) body.stale = true;
+    return body;
+  }
   const command = commandOf(exec);
   const didNotRun = beforeDispatch || resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH"
     || result?.value?.sandbox?.runnerFailed === true;
   const code = didNotRun ? null : result?.value?.exitCode;
-  const name = String(exec?.name || "").toLowerCase();
   const output = resultText(result);
   return {
-    tool: String(exec?.name || ""),
+    tool,
     command,
     // Legacy boolean for older proxies. The mutation outcome below is the
     // authoritative changed|unknown|unchanged signal.
@@ -1481,11 +1892,11 @@ function progressBody(exec, result, beforeDispatch) {
       errorCode: resultErrorCode(result),
       beforeDispatch: didNotRun,
     }),
-    call_id: typeof exec?.callId === "string" ? exec.callId : null,
+    call_id: callId,
     exit_code: typeof code === "number" ? code : null,
     output_tail: output.slice(-1500),
-    raw: typeof exec?.raw === "string" ? exec.raw : "",
-    workspace: workspaceOf(),
+    raw,
+    workspace,
   };
 }
 
@@ -1500,7 +1911,7 @@ function resultErrorCode(result) {
 // The launch itself is still forwarded with exit_code null so the spawn is
 // recorded; a later job_output completion is replayed as the original bash
 // command and its real exit code.
-function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch) {
+function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch, epochMismatch = false) {
   const name = String(exec?.name || "").toLowerCase();
   const text = resultText(result);
   if (name === "job_output") {
@@ -1530,7 +1941,7 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch) 
       }
       return body;
     }
-    return progressBody(exec, result, beforeDispatch);
+    return progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch);
   }
   if (isShell(name)) {
     const value = result?.value;
@@ -1539,7 +1950,7 @@ function backgroundJobBody(exec, result, jobs, cap, beforeDispatch, startEpoch) 
       : backgroundLaunch(text);
     if (jobId) rememberBackgroundJob(jobs, cap, jobId, exec, startEpoch);
   }
-  return progressBody(exec, result, beforeDispatch);
+  return progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch);
 }
 
 function backgroundLaunch(text) {
@@ -1852,6 +2263,21 @@ function clipUtf8(value, maxBytes) {
   return text.slice(0, end);
 }
 
+function clipUtf8Tail(value, maxBytes) {
+  const text = String(value || "");
+  if (maxBytes <= 0 || !text) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  const out = [];
+  for (const ch of Array.from(text).reverse()) {
+    const len = Buffer.byteLength(ch, "utf8");
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    out.push(ch);
+  }
+  return out.reverse().join("");
+}
+
 function isFsOrSearchTool(name) {
   return FS_SEARCH_TOOLS.has(String(name || "").toLowerCase());
 }
@@ -1932,6 +2358,14 @@ function argsOf(exec) {
 
 function isShell(name) {
   return ["bash", "shell", "exec", "terminal"].includes(String(name || "").toLowerCase());
+}
+
+function isCheckTool(name) {
+  return String(name || "").toLowerCase() === "run_check";
+}
+
+function isCheckLogTool(name) {
+  return String(name || "").toLowerCase() === "read_check_log";
 }
 
 function resultText(result) {
@@ -2946,6 +3380,7 @@ function forcePush(command) {
         return (
           token === "--force" ||
           token === "--force-with-lease" ||
+          token.startsWith("--force-with-lease=") ||
           token === "-f" ||
           (token.startsWith("-") && !token.startsWith("--") && token.includes("f"))
         );
@@ -3972,6 +4407,9 @@ export function freshVerification() {
     remindedMissing: false,
     remindedFailure: "",
     reminders: 0,
+    seenCheckIds: [],
+    lastCheckSeq: null,
+    lastFailedCheckSeq: null,
   };
 }
 
@@ -4004,6 +4442,15 @@ export function noteUserInstruction(text) {
 
 export function noteToolOutcome(state, note) {
   const next = { ...state };
+  if (!Array.isArray(next.seenCheckIds)) next.seenCheckIds = [];
+  const checkNote = isCheckTool(note?.name);
+  if (checkNote) {
+    const checkId = typeof note?.checkId === "string" && note.checkId ? note.checkId : "";
+    if (checkId) {
+      if (next.seenCheckIds.includes(checkId)) return next;
+      next.seenCheckIds = [...next.seenCheckIds, checkId].slice(-512);
+    }
+  }
   const outcome = note?.mutation ?? mutationOutcome(note);
   const kind = outcome === "unchanged" && isShell(note?.name)
     ? verificationKind(note.command || "", note.exitCode)
@@ -4018,6 +4465,54 @@ export function noteToolOutcome(state, note) {
       next.failedExit = null;
       next.remindedMissing = false;
     }
+  }
+  if (checkNote) {
+    const status = String(note?.checkStatus || "").toLowerCase();
+    const seq = typeof note?.checkSeq === "number" && Number.isFinite(note.checkSeq)
+      ? note.checkSeq : null;
+    const previousLastCheck = typeof next.lastCheckSeq === "number" ? next.lastCheckSeq : null;
+    if (seq !== null) {
+      next.lastCheckSeq = previousLastCheck === null ? seq : Math.max(previousLastCheck, seq);
+    }
+    const freshness = note?.freshness === undefined ? "fresh" : String(note.freshness);
+    if (freshness !== "fresh") return next;
+    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
+      .includes(status);
+    const zeroTests = note?.zeroTests === true || status === "zero_tests";
+    const failureSignal = ["failed", "signaled", "timeout"].includes(status) ||
+      (typeof note?.exitCode === "number" && note.exitCode !== 0 && !preLaunch &&
+        !zeroTests && status !== "unknown");
+    const outOfOrder = seq !== null && (
+      (previousLastCheck !== null && seq < previousLastCheck) ||
+      (typeof next.lastFailedCheckSeq === "number" && seq < next.lastFailedCheckSeq));
+    if (failureSignal) {
+      if (seq !== null && !outOfOrder) {
+        next.lastFailedCheckSeq = typeof next.lastFailedCheckSeq === "number"
+          ? Math.max(next.lastFailedCheckSeq, seq) : seq;
+      }
+      if (!outOfOrder) {
+        next.verification = "failed";
+        next.failedExit = typeof note?.exitCode === "number" ? note.exitCode : null;
+        const label = note?.command ||
+          checkInvocationText(note?.checkProgram, note?.checkArgs);
+        next.failedCommand = String(label || "").trim().slice(0, 180);
+      }
+      return next;
+    }
+    const allowedScope = ["full", "compile_only", "format", "lint", "diff"]
+      .includes(String(note?.checkScope || ""));
+    const clear = outcome === "unchanged" && status === "passed" &&
+      note?.exitCode === 0 && !note?.signal && note?.proofEligible === true &&
+      !zeroTests && allowedScope && !outOfOrder && note?.authorization === "allowed" &&
+      !(seq !== null && typeof next.lastFailedCheckSeq === "number" &&
+        seq < next.lastFailedCheckSeq);
+    if (clear) {
+      next.verification = "passed";
+      next.failedCommand = "";
+      next.failedExit = null;
+      next.remindedMissing = false;
+    }
+    return next;
   }
   if (kind === "passed" || (outcome === "changed" && isShell(note.name) &&
       note.exitCode === 0 && !note.isError && mixedChecks(note.command || "")?.tail.length)) {
@@ -4473,6 +4968,7 @@ function taskDiagnostics(registration) {
 
   function wireEvidence(entries) {
     return entries.map((entry) => {
+      const originalTimestamp = entry?.timestamp ?? entry?.ts;
       const normalized = normalizeEvidence(entry);
       const out = {
         id: normalized.id,
@@ -4484,7 +4980,7 @@ function taskDiagnostics(registration) {
       for (const key of ["requirement_id", "source", "revision", "fingerprint", "artifact", "reason"]) {
         if (typeof normalized[key] === "string" && normalized[key]) out[key] = normalized[key].slice(0, 1024);
       }
-      if (normalized.timestamp != null) {
+      if (originalTimestamp != null && normalized.timestamp != null) {
         if (typeof normalized.timestamp === "number" && Number.isFinite(normalized.timestamp)) out.timestamp = normalized.timestamp;
         else if (typeof normalized.timestamp === "string") out.timestamp = normalized.timestamp.slice(0, 128);
       }
@@ -4694,7 +5190,7 @@ function taskDiagnostics(registration) {
     const body = {
       kind, goal: task.goal, partial_goal: task.partial,
       requirements: task.requirements, plan: task.plan,
-      evidence: experimental ? wireEvidence(evidence) : evidence,
+      evidence: wireEvidence(evidence),
       context: diagnosticText(context, 4000), items,
       diagnostic_id: id,
       metadata: sessionMetadata(),
@@ -4887,9 +5383,214 @@ function taskDiagnostics(registration) {
     }).finally(() => { task.checking = false; });
   }
 
+  function observeCheckResult(task, counters, exec, result, { experimental, start }) {
+    const value = result?.value;
+    if (!value || typeof value !== "object") return;
+    const invocation = checkInvocationFromResult(exec, value);
+    let classification = null;
+    try {
+      classification = classifyCheckInvocation({
+        program: invocation.program,
+        args: invocation.args,
+        workdir: invocation.workdir,
+        workspace: workspaceOf(),
+      });
+    } catch {
+      classification = null;
+    }
+    if (!classification || typeof classification !== "object") {
+      classification = {
+        verifier_kind: "unknown",
+        verification_scope: "non_proof",
+        proof_eligible: false,
+        eligibility_reason: "classification_error",
+        may_mutate: true,
+        test_runner: null,
+        normalized_invocation: "",
+      };
+    }
+    const statusRaw = typeof value.status === "string" ? value.status : "";
+    const authorization = typeof value.authorization === "string" ? value.authorization : "";
+    const effectiveEligible = classification.proof_eligible === true && value.proof_eligible === true;
+    const classScope = typeof classification.verification_scope === "string"
+      ? classification.verification_scope : "non_proof";
+    const effectiveScope = ["filtered", "non_proof"].includes(value.verification_scope)
+      ? value.verification_scope : classScope;
+    const pendingWriter = task.unknownWriter === true ||
+      Array.from(task.jobs.values()).some((job) => job.mayWrite);
+    const revisionChanged = Number.isFinite(value.start_revision) &&
+      Number.isFinite(value.end_revision) && value.start_revision !== value.end_revision;
+    const dispatchStale = !!start && typeof start.revision === "number" &&
+      start.revision !== task.revision;
+    const stale = value.freshness === "stale" || revisionChanged || dispatchStale;
+    let status = "unverified";
+    let ok = false;
+    let reason = "";
+    let discardedReason = "";
+    if (stale) {
+      status = "stale";
+      reason = "stale";
+      discardedReason = typeof value.invalidation_reason === "string" && value.invalidation_reason
+        ? value.invalidation_reason
+        : (revisionChanged ? "concurrent_mutation" : "stale");
+    } else if (["failed", "signaled", "timeout"].includes(statusRaw)) {
+      status = "failed";
+      reason = statusRaw === "failed" ? "check_failed" : `check_${statusRaw}`;
+    } else if (statusRaw === "zero_tests" || value.zero_tests === true) {
+      status = "unverified";
+      reason = "zero_tests";
+    } else if (["cancelled", "denied", "spawn_error", "infrastructure_error"]
+      .includes(statusRaw) || authorization === "denied") {
+      status = "unavailable";
+      reason = statusRaw || "denied";
+    } else if (authorization !== "allowed") {
+      status = "unavailable";
+      reason = "authorization_not_allowed";
+    } else if (statusRaw === "passed") {
+      if (value.freshness === "fresh" && effectiveEligible &&
+          effectiveScope !== "non_proof" && !pendingWriter &&
+          value.zero_tests !== true && value.exit_code === 0 && !value.signal) {
+        status = "verified";
+        ok = true;
+        reason = "observed_success";
+      } else {
+        status = "unverified";
+        reason = value.freshness !== "fresh" ? "freshness_unknown" :
+          pendingWriter ? "pending_writer" :
+          value.exit_code !== 0 ? "nonzero_exit" :
+          value.signal ? "signaled" :
+          !effectiveEligible
+            ? (classification.eligibility_reason || value.eligibility_reason || "not_proof_eligible")
+            : "unverified";
+      }
+    } else {
+      status = "unverified";
+      reason = statusRaw ? `check_${statusRaw}` : "unknown_check_status";
+    }
+    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
+      .includes(statusRaw);
+    const mutating = !preLaunch && authorization === "allowed" &&
+      classification.may_mutate !== false;
+    if (mutating) {
+      if (experimental) {
+        const impact = applyAddressableMutation(task, {
+          tool: "bash",
+          name: "run_check",
+          command: normalizedCheckInvocation(value.normalized_invocation, invocation),
+          sourceWrite: true,
+          paths: [],
+        });
+        counters.invalidated_stale += impact.invalidated.length;
+      } else {
+        counters.invalidated_stale += task.evidence.length;
+        task.evidence = [];
+      }
+      task.revision++;
+      task.sourceRevision++;
+      task.trace = [];
+      clearNotice(task, "source_changed");
+      task.course = null;
+      task.outcome = null;
+      task.finished = false;
+    }
+    counters.eligible++;
+    const checkSeq = typeof value.check_seq === "number" && Number.isFinite(value.check_seq)
+      ? value.check_seq : null;
+    const exitCode = typeof value.exit_code === "number" && Number.isFinite(value.exit_code)
+      ? value.exit_code : null;
+    const checkId = typeof value.check_id === "string" && value.check_id
+      ? value.check_id : (exec?.callId != null ? String(exec.callId) : "");
+    const normalizedInvocation = normalizedCheckInvocation(value.normalized_invocation, invocation);
+    const taskId = task.taskId || (task.taskId = createHash("sha256")
+      .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+      .digest("hex").slice(0, 16));
+    const eligibilityReason = !effectiveEligible
+      ? (classification.eligibility_reason || value.eligibility_reason || "not_proof_eligible")
+      : (value.eligibility_reason ?? classification.eligibility_reason ?? null);
+    const provenance = {
+      check_id: checkId,
+      task_id: taskId,
+      session_id: task.headers?.["x-jev-session"] || "",
+      agent_id: task.headers?.["x-jev-agent"] || "",
+      verifier_kind: classification.verifier_kind || value.verifier_kind || "unknown",
+      normalized_invocation: normalizedInvocation,
+      workdir: typeof value.workdir === "string" && value.workdir
+        ? value.workdir : invocation.workdir,
+      verification_scope: effectiveScope,
+      start_revision: Number.isFinite(value.start_revision) ? value.start_revision : null,
+      end_revision: Number.isFinite(value.end_revision) ? value.end_revision : null,
+      check_seq: checkSeq,
+      status: statusRaw || "unknown",
+      exit_code: exitCode,
+      signal: typeof value.signal === "string" && value.signal ? value.signal : null,
+      duration_ms: typeof value.duration_ms === "number" && Number.isFinite(value.duration_ms)
+        ? value.duration_ms : null,
+      log_path: typeof value.log_path === "string" ? value.log_path : null,
+      log_status: typeof value.log_status === "string" ? value.log_status : null,
+      log_complete: value.log_complete === true,
+      truncated: value.truncated === true,
+      log_truncated: value.log_truncated === true,
+      zero_tests: value.zero_tests === true,
+      freshness: stale ? "stale" : (typeof value.freshness === "string" ? value.freshness : "unknown"),
+      invalidation_reason: stale ? discardedReason :
+        (typeof value.invalidation_reason === "string" ? value.invalidation_reason : null),
+      authorization: authorization || null,
+      proof_eligible: effectiveEligible,
+      eligibility_reason: eligibilityReason,
+    };
+    const commandText = normalizedInvocation || checkInvocationText(invocation.program, invocation.args);
+    const meta = [
+      statusRaw || status,
+      exitCode !== null ? `exit ${exitCode}` : "",
+      checkSeq !== null ? `seq ${checkSeq}` : "",
+      reason,
+    ].filter(Boolean).join(" ");
+    const text = diagnosticText(`${commandText} [${meta}]`, 380);
+    let entry = normalizeEvidence({
+      id: `r${task.revision}-${++task.seq}`,
+      tool: "run_check",
+      text,
+      ok,
+      status,
+      reason,
+      ...(discardedReason ? { discarded_reason: discardedReason } : {}),
+      command: commandText,
+      path: "",
+      check: provenance,
+    }, 0, Date.now());
+    recordEvidence(task, entry, commandText);
+    const applied = task.evidence.includes(entry);
+    if (applied) {
+      counters.recorded++;
+      task.outcome = null;
+      task.finished = false;
+      task.trace.push(entry);
+      if (task.trace.length > 12) task.trace.shift();
+    }
+  }
+
   function observe(exec, result) {
     const task = tasks.get(key(exec.agent));
     if (!task || task.cancelled || exec.name.startsWith("jev_")) return;
+    const rawName = String(exec.name || "").toLowerCase();
+    if (isCheckLogTool(rawName)) return;
+    let checkRecordKey = "";
+    if (isCheckTool(rawName)) {
+      const checkValue = result?.value;
+      const checkId = checkValue && typeof checkValue === "object" &&
+        typeof checkValue.check_id === "string" && checkValue.check_id
+        ? checkValue.check_id : "";
+      checkRecordKey = checkId || (exec?.callId != null ? String(exec.callId) : "");
+      if (checkRecordKey) {
+        task.recordedChecks = task.recordedChecks instanceof Set
+          ? task.recordedChecks : new Set();
+        if (task.recordedChecks.has(checkRecordKey)) return;
+        task.recordedChecks.add(checkRecordKey);
+        if (task.recordedChecks.size > 512) {
+          task.recordedChecks.delete(task.recordedChecks.values().next().value);
+        }
+      }
+    }
     const counters = funnelCounters(task);
     counters.tool_results++;
     // A call skipped before dispatch never ran; it is not a failure,
@@ -4900,11 +5601,16 @@ function taskDiagnostics(registration) {
       return;
     }
     const experimental = experimentalMode(registration.config);
-    const name = String(exec.name).toLowerCase();
+    const name = rawName;
     const args = argsOf(exec);
     const start = starts.get(exec);
     const late = start && start.task !== task;
     if (late && !isShell(name) && name !== "job_output" && !EDIT_TOOLS.has(name)) return;
+    if (isCheckTool(name)) {
+      observeCheckResult(task, counters, exec, result, { experimental, start });
+      checkpoint(task);
+      return;
+    }
     const dispatched = !!start;
     const origin = name === "job_output" ? task.jobs.get(jobIdOf(exec)) : start;
     const priorWriters = isShell(name) && task.jobs.size >= 64
@@ -5860,6 +6566,68 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
       return;
     }
     if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") return;
+    if (isCheckLogTool(toolName)) return;
+    if (isCheckTool(toolName)) {
+      if (stale) return;
+      const value = result?.value;
+      if (!value || typeof value !== "object") return;
+      const checkId = typeof value.check_id === "string" && value.check_id ? value.check_id : "";
+      if (checkId) {
+        state.seenCheckIds = Array.isArray(state.seenCheckIds) ? state.seenCheckIds : [];
+        if (state.seenCheckIds.includes(checkId)) return;
+        state.seenCheckIds.push(checkId);
+        if (state.seenCheckIds.length > 512) state.seenCheckIds.shift();
+      }
+      const invocation = checkInvocationFromResult(exec, value);
+      let classification = null;
+      try {
+        classification = classifyCheckInvocation({
+          program: invocation.program,
+          args: invocation.args,
+          workdir: invocation.workdir,
+          workspace: workspaceOf(),
+        });
+      } catch {
+        classification = null;
+      }
+      const statusRaw = typeof value.status === "string" ? value.status : "";
+      const authorization = typeof value.authorization === "string" ? value.authorization : "";
+      const effectiveEligible = classification?.proof_eligible === true &&
+        value.proof_eligible === true;
+      const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
+        .includes(statusRaw);
+      const mutating = !preLaunch && authorization === "allowed" &&
+        classification?.may_mutate !== false;
+      if (mutating) state.evidence = [];
+      const label = diagnosticText(
+        normalizedCheckInvocation(value.normalized_invocation, invocation), 380);
+      const nonzeroExit = statusRaw === "passed" &&
+        typeof value.exit_code === "number" && value.exit_code !== 0;
+      if (["failed", "signaled", "timeout"].includes(statusRaw) || nonzeroExit) {
+        const exit = typeof value.exit_code === "number" ? ` exit ${value.exit_code}` : "";
+        state.evidence = state.evidence.filter((item) =>
+          !(item?.kind === "check" && item?.tool === "run_check" &&
+            String(item?.text || "").startsWith(`${label} [`)));
+        addFailure(state, {
+          kind: "failed_check",
+          tool: "run_check",
+          label,
+          text: diagnosticText(`${label} [${nonzeroExit ? "failed" : statusRaw}${exit}]`, 420),
+        });
+        return;
+      }
+      const passed = value.freshness === "fresh" && statusRaw === "passed" &&
+        value.exit_code === 0 && !value.signal && effectiveEligible &&
+        value.zero_tests !== true && authorization === "allowed" && !mutating;
+      if (!passed) return;
+      state.failures = state.failures.filter((item) => item?.label !== label);
+      addEvidence(state, {
+        kind: "check",
+        tool: "run_check",
+        text: diagnosticText(`${label} [exit 0]`, 380),
+      });
+      return;
+    }
     // A result produced before a later mutation observed the old workspace;
     // it must neither add proof nor erase a dead end.
     if (stale) {

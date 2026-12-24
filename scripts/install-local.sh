@@ -115,7 +115,7 @@ printf '%s\n' "$revision" > "$rev_tmp"
 mkdir -p -m 0755 -- "$bin_dir" "$lib_dir"
 atomic_install 0755 "$root/scripts/dsh-jev-launcher.py" "$bin_dir/dsh-jev"
 atomic_install 0700 "$root/target/release/jev-proxy" "$lib_dir/jev-proxy"
-for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs; do
+for module in jev-bridge.mjs jev-evidence.mjs jev-progress.mjs jev-verifier.mjs jev-check.mjs; do
     atomic_install 0600 "$root/bridge/$module" "$lib_dir/$module"
 done
 atomic_install 0600 "$rev_tmp" "$lib_dir/revision"
@@ -135,6 +135,8 @@ sha256sum \
     "$lib_dir/jev-bridge.mjs" \
     "$lib_dir/jev-evidence.mjs" \
     "$lib_dir/jev-progress.mjs" \
+    "$lib_dir/jev-verifier.mjs" \
+    "$lib_dir/jev-check.mjs" \
     "$lib_dir/revision"
 
 if [ "$skip_check" -eq 0 ]; then

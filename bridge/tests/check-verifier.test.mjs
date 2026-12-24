@@ -307,7 +307,7 @@ test("git scopes and diff", () => {
   );
   assertClassification(classify("git", ["-c", "core.pager=cat", "status"]), {
     eligibility_reason: "external_scope",
-    may_mutate: false,
+    may_mutate: true,
   });
   assertClassification(classify("git", ["status"]), {
     verifier_kind: "unknown",

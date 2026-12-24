@@ -192,7 +192,7 @@ test("optional registration converges on enabled and disabled proxy routes", asy
         enable_consult_tool: !consult,
         enable_doc_tools: consult,
       });
-      assert.equal(ctx.toolsMap.size, 13);
+      assert.equal(ctx.toolsMap.size, 15);
       for (const name of ["acceptance", "fact_check", "context", "review", "search_relevance"]) {
         assert.equal(await ctx.whensMap.get("jev_" + name)({}), false);
       }

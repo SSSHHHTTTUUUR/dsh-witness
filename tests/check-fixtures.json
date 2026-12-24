@@ -11,7 +11,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -24,7 +24,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -37,7 +37,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -50,7 +50,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -63,7 +63,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -76,7 +76,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -89,7 +89,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -102,7 +102,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -115,7 +115,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -128,7 +128,7 @@
       "verifier_kind": "compile",
       "verification_scope": "compile_only",
       "proof_eligible": false,
-      "eligibility_reason": "no_run",
+      "eligibility_reason": "compile_only",
       "may_mutate": false,
       "test_runner": null
     },
@@ -138,12 +138,12 @@
       "args": ["test", "--", "--list"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-list",
@@ -151,12 +151,12 @@
       "args": ["test", "--list"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-h",
@@ -164,12 +164,12 @@
       "args": ["test", "-h"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-help",
@@ -177,12 +177,12 @@
       "args": ["test", "--help"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-qh",
@@ -190,12 +190,12 @@
       "args": ["test", "-qh"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-qV",
@@ -203,12 +203,12 @@
       "args": ["test", "-qV"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-list-after-help",
@@ -216,12 +216,12 @@
       "args": ["test", "--", "--help"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-manifest-ok",
@@ -232,7 +232,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_test"
     },
@@ -242,12 +242,12 @@
       "args": ["test", "--manifest-path", "../ext/Cargo.toml"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
       "may_mutate": true,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-c-escape",
@@ -255,12 +255,12 @@
       "args": ["-C", "../ext", "test"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
       "may_mutate": true,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-c-escape-after",
@@ -268,12 +268,12 @@
       "args": ["test", "-C", "../ext"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
       "may_mutate": true,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-config",
@@ -281,12 +281,12 @@
       "args": ["test", "--config", "foo=bar"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
       "may_mutate": true,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-test-config-equals",
@@ -294,12 +294,12 @@
       "args": ["test", "--config=foo=bar"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
       "may_mutate": true,
-      "test_runner": "cargo_test"
+      "test_runner": null
     },
     {
       "id": "cargo-nextest-run-full",
@@ -310,7 +310,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_nextest"
     },
@@ -323,7 +323,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_nextest"
     },
@@ -336,7 +336,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "cargo_nextest"
     },
@@ -349,7 +349,7 @@
       "verifier_kind": "compile",
       "verification_scope": "compile_only",
       "proof_eligible": false,
-      "eligibility_reason": "no_run",
+      "eligibility_reason": "compile_only",
       "may_mutate": false,
       "test_runner": null
     },
@@ -359,12 +359,12 @@
       "args": ["nextest", "run", "--list"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "cargo_nextest"
+      "test_runner": null
     },
     {
       "id": "cargo-nextest-list-subcommand",
@@ -372,12 +372,12 @@
       "args": ["nextest", "list"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "cargo_nextest"
+      "test_runner": null
     },
     {
       "id": "cargo-nextest-extract",
@@ -385,12 +385,12 @@
       "args": ["nextest", "run", "--extract-to", "out"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "cargo_nextest"
+      "test_runner": null
     },
     {
       "id": "cargo-nextest-archive",
@@ -398,12 +398,12 @@
       "args": ["nextest", "run", "--archive-file", "a.tar"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "cargo_nextest"
+      "test_runner": null
     },
     {
       "id": "cargo-nextest-junit",
@@ -411,12 +411,12 @@
       "args": ["nextest", "run", "--junit-path", "out.xml"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "cargo_nextest"
+      "test_runner": null
     },
     {
       "id": "cargo-check",
@@ -427,7 +427,7 @@
       "verifier_kind": "compile",
       "verification_scope": "compile_only",
       "proof_eligible": true,
-      "eligibility_reason": "compile_only",
+      "eligibility_reason": "eligible_compile",
       "may_mutate": false,
       "test_runner": null
     },
@@ -437,7 +437,7 @@
       "args": ["check", "-qh"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "compile",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
@@ -453,7 +453,7 @@
       "verifier_kind": "lint",
       "verification_scope": "lint",
       "proof_eligible": true,
-      "eligibility_reason": "lint",
+      "eligibility_reason": "eligible_lint",
       "may_mutate": false,
       "test_runner": null
     },
@@ -463,7 +463,7 @@
       "args": ["clippy", "--fix"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "lint",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -479,7 +479,7 @@
       "verifier_kind": "format",
       "verification_scope": "format",
       "proof_eligible": true,
-      "eligibility_reason": "format",
+      "eligibility_reason": "eligible_format",
       "may_mutate": false,
       "test_runner": null
     },
@@ -492,7 +492,7 @@
       "verifier_kind": "format",
       "verification_scope": "format",
       "proof_eligible": true,
-      "eligibility_reason": "format",
+      "eligibility_reason": "eligible_format",
       "may_mutate": false,
       "test_runner": null
     },
@@ -502,7 +502,7 @@
       "args": ["fmt"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "format",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -515,7 +515,7 @@
       "args": ["fmt", "--", "--", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "format",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -530,7 +530,7 @@
       "workspace": "/work/repo",
       "verifier_kind": "compile",
       "verification_scope": "compile_only",
-      "proof_eligible": true,
+      "proof_eligible": false,
       "eligibility_reason": "compile_only",
       "may_mutate": false,
       "test_runner": null
@@ -544,7 +544,7 @@
       "verifier_kind": "format",
       "verification_scope": "format",
       "proof_eligible": true,
-      "eligibility_reason": "format",
+      "eligibility_reason": "eligible_format",
       "may_mutate": false,
       "test_runner": null
     },
@@ -554,7 +554,7 @@
       "args": ["src/lib.rs"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "format",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -567,7 +567,7 @@
       "args": ["-qh"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "format",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
@@ -583,7 +583,7 @@
       "verifier_kind": "diff",
       "verification_scope": "diff",
       "proof_eligible": true,
-      "eligibility_reason": "diff",
+      "eligibility_reason": "eligible_diff",
       "may_mutate": false,
       "test_runner": null
     },
@@ -596,7 +596,7 @@
       "verifier_kind": "diff",
       "verification_scope": "diff",
       "proof_eligible": true,
-      "eligibility_reason": "diff",
+      "eligibility_reason": "eligible_diff",
       "may_mutate": false,
       "test_runner": null
     },
@@ -606,11 +606,11 @@
       "args": ["-C", "../other", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -619,11 +619,11 @@
       "args": ["-C../other", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -632,7 +632,7 @@
       "args": ["-c", "foo=bar", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
@@ -645,11 +645,11 @@
       "args": ["--git-dir=/tmp/g", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -658,11 +658,11 @@
       "args": ["--work-tree=/tmp/w", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -671,7 +671,7 @@
       "args": ["--exec-path=/tmp/x", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
@@ -684,11 +684,11 @@
       "args": ["--namespace=ns", "diff", "--check"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "external_scope",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -697,7 +697,7 @@
       "args": ["diff", "--check", "--output=out.txt"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -710,7 +710,7 @@
       "args": ["diff", "--check", "-qh"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "diff",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
@@ -727,7 +727,7 @@
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "unsupported_invocation",
-      "may_mutate": true,
+      "may_mutate": false,
       "test_runner": null
     },
     {
@@ -739,7 +739,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "node_test"
     },
@@ -752,7 +752,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "node_test"
     },
@@ -765,7 +765,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "node_test"
     },
@@ -775,12 +775,12 @@
       "args": ["--test", "--test-update-snapshots"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "node_test"
+      "test_runner": null
     },
     {
       "id": "node-test-rerun-failures",
@@ -788,12 +788,12 @@
       "args": ["--test", "--test-rerun-failures"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "node_test"
+      "test_runner": null
     },
     {
       "id": "node-test-reporter-destination",
@@ -801,12 +801,12 @@
       "args": ["--test", "--test-reporter-destination=out.tap"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "node_test"
+      "test_runner": null
     },
     {
       "id": "node-test-watch",
@@ -814,12 +814,12 @@
       "args": ["--test", "--watch"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "unsupported_invocation",
-      "may_mutate": false,
-      "test_runner": "node_test"
+      "eligibility_reason": "mutating_flag",
+      "may_mutate": true,
+      "test_runner": null
     },
     {
       "id": "node-test-watch-path",
@@ -827,12 +827,12 @@
       "args": ["--test", "--watch-path", "src"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "unsupported_invocation",
-      "may_mutate": false,
-      "test_runner": "node_test"
+      "eligibility_reason": "mutating_flag",
+      "may_mutate": true,
+      "test_runner": null
     },
     {
       "id": "node-verify",
@@ -843,9 +843,9 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
-      "test_runner": "node_test"
+      "test_runner": null
     },
     {
       "id": "node-eval",
@@ -882,7 +882,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -895,7 +895,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -908,7 +908,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -921,7 +921,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -934,7 +934,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -947,7 +947,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -960,7 +960,7 @@
       "verifier_kind": "test",
       "verification_scope": "filtered",
       "proof_eligible": true,
-      "eligibility_reason": "filtered",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -970,12 +970,12 @@
       "args": ["--collect-only"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-co",
@@ -983,12 +983,12 @@
       "args": ["--co"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-setup-plan",
@@ -996,12 +996,12 @@
       "args": ["--setup-plan"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "dry_run",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-setup-only",
@@ -1009,12 +1009,12 @@
       "args": ["--setup-only"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "dry_run",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-fixtures",
@@ -1022,12 +1022,12 @@
       "args": ["--fixtures"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-fixtures-per-test",
@@ -1035,12 +1035,12 @@
       "args": ["--fixtures-per-test"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-markers",
@@ -1048,12 +1048,12 @@
       "args": ["--markers"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-trace-config",
@@ -1061,12 +1061,12 @@
       "args": ["--trace-config"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "collection_only",
+      "eligibility_reason": "list_only",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-junitxml",
@@ -1074,12 +1074,12 @@
       "args": ["--junitxml=out.xml"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-log-file",
@@ -1087,12 +1087,12 @@
       "args": ["--log-file=a.log"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-resultlog",
@@ -1100,12 +1100,12 @@
       "args": ["--resultlog=out.txt"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-html",
@@ -1113,12 +1113,12 @@
       "args": ["--html=out.html"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-cache-clear",
@@ -1126,12 +1126,12 @@
       "args": ["--cache-clear"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-basetemp",
@@ -1139,12 +1139,12 @@
       "args": ["--basetemp=tmp"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-o",
@@ -1152,12 +1152,12 @@
       "args": ["-o", "foo=bar"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-override-ini",
@@ -1165,12 +1165,12 @@
       "args": ["--override-ini=foo=bar"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "pytest-qh",
@@ -1178,12 +1178,12 @@
       "args": ["-qh"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "help_or_version",
       "may_mutate": false,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "python3-m-pytest",
@@ -1194,7 +1194,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -1204,12 +1204,12 @@
       "args": ["-m", "pytest", "--cov-report=xml"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
-      "test_runner": "pytest"
+      "test_runner": null
     },
     {
       "id": "python3-m-pytest-cov-term",
@@ -1220,7 +1220,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": "pytest"
     },
@@ -1233,7 +1233,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1246,7 +1246,7 @@
       "verifier_kind": "lint",
       "verification_scope": "lint",
       "proof_eligible": true,
-      "eligibility_reason": "lint",
+      "eligibility_reason": "eligible_lint",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1256,7 +1256,7 @@
       "args": ["check", "--fix"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "lint",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "mutating_flag",
@@ -1272,7 +1272,7 @@
       "verifier_kind": "format",
       "verification_scope": "format",
       "proof_eligible": true,
-      "eligibility_reason": "format",
+      "eligibility_reason": "eligible_format",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1285,7 +1285,7 @@
       "verifier_kind": "format",
       "verification_scope": "format",
       "proof_eligible": true,
-      "eligibility_reason": "format",
+      "eligibility_reason": "eligible_format",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1298,7 +1298,7 @@
       "verifier_kind": "lint",
       "verification_scope": "lint",
       "proof_eligible": true,
-      "eligibility_reason": "lint",
+      "eligibility_reason": "eligible_lint",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1311,7 +1311,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1321,7 +1321,7 @@
       "args": ["test", "-list=."],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "list_only",
@@ -1337,7 +1337,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1350,7 +1350,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1360,7 +1360,7 @@
       "args": ["test", "-n"],
       "workdir": "/work/repo",
       "workspace": "/work/repo",
-      "verifier_kind": "test",
+      "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
       "eligibility_reason": "dry_run",
@@ -1376,7 +1376,7 @@
       "verifier_kind": "test",
       "verification_scope": "full",
       "proof_eligible": true,
-      "eligibility_reason": "eligible",
+      "eligibility_reason": "eligible_test",
       "may_mutate": false,
       "test_runner": null
     },
@@ -1428,7 +1428,7 @@
       "verifier_kind": "unknown",
       "verification_scope": "non_proof",
       "proof_eligible": false,
-      "eligibility_reason": "unsupported_invocation",
+      "eligibility_reason": "empty_invocation",
       "may_mutate": true,
       "test_runner": null
     }

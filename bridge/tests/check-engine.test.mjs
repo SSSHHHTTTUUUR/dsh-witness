@@ -2084,3 +2084,59 @@ test("renderCheckValue and tool renderers produce a concise single text block", 
   assert.match(readBlocks[0].text, /log_status=complete/);
   assert.match(readBlocks[0].text, /rendered/);
 });
+
+test("run_check passes completeOutput=false when stdout drain times out", async (t) => {
+  const seen = [];
+  const verifier = {
+    classifyCheckInvocation() {
+      return {
+        verifier_kind: "test",
+        verification_scope: "full",
+        proof_eligible: true,
+        may_mutate: false,
+        test_runner: "cargo_test",
+      };
+    },
+    createTestOutcomeTracker() {
+      return {
+        push() {},
+        finish(exitCode, options) {
+          seen.push({ exitCode, options });
+          const completeOutput = options?.completeOutput !== false;
+          return completeOutput
+            ? { zero_tests: true, reason: "missing_test_summary" }
+            : { zero_tests: false, reason: null };
+        },
+      };
+    },
+  };
+  const h = makeHarness(t, {
+    verifier,
+    limits: { graceMs: 40 },
+    onSpawn() {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stderr.end();
+      // Leave stdout open after process exit so drain hits graceMs.
+      const done = Promise.resolve({ exitCode: 0, signal: null });
+      return {
+        stdout,
+        stderr,
+        done,
+        terminate() {},
+        waitForExit() {
+          return done;
+        },
+      };
+    },
+  });
+  const result = await h.runtime.runCheck(
+    { program: "cargo", args: ["test"] },
+    h.exec,
+  );
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].exitCode, 0);
+  assert.deepEqual(seen[0].options, { completeOutput: false });
+  assert.equal(result.status, "passed");
+  assert.equal(result.zero_tests, false);
+});

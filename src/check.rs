@@ -59,11 +59,17 @@ fn static_str(value: String) -> &'static str {
         "compile_only" => "compile_only",
         "non_proof" => "non_proof",
         "eligible" => "eligible",
+        "eligible_test" => "eligible_test",
+        "eligible_compile" => "eligible_compile",
+        "eligible_lint" => "eligible_lint",
+        "eligible_format" => "eligible_format",
+        "eligible_diff" => "eligible_diff",
         "help_or_version" => "help_or_version",
         "list_only" => "list_only",
         "collection_only" => "collection_only",
         "dry_run" => "dry_run",
         "no_run" => "no_run",
+        "empty_invocation" => "empty_invocation",
         "external_scope" => "external_scope",
         "mutating_flag" => "mutating_flag",
         "unsupported_invocation" => "unsupported_invocation",
@@ -94,12 +100,40 @@ fn classification(
 }
 
 fn unknown() -> CheckClassification {
+    rejected("unsupported_invocation", true)
+}
+
+fn rejected(reason: &'static str, may_mutate: bool) -> CheckClassification {
+    classification("unknown", "non_proof", false, reason, may_mutate, None)
+}
+
+fn eligible(
+    verifier_kind: &'static str,
+    verification_scope: &'static str,
+    eligibility_reason: &'static str,
+    test_runner: Option<&'static str>,
+) -> CheckClassification {
     classification(
-        "unknown",
-        "non_proof",
-        false,
-        "unsupported_invocation",
+        verifier_kind,
+        verification_scope,
         true,
+        eligibility_reason,
+        false,
+        test_runner,
+    )
+}
+
+fn compile_only(proof_eligible: bool) -> CheckClassification {
+    classification(
+        "compile",
+        "compile_only",
+        proof_eligible,
+        if proof_eligible {
+            "eligible_compile"
+        } else {
+            "compile_only"
+        },
+        false,
         None,
     )
 }
@@ -127,6 +161,9 @@ pub fn classify_check_invocation(
     workspace: &str,
 ) -> CheckClassification {
     let program = program.trim();
+    if program.is_empty() {
+        return rejected("empty_invocation", true);
+    }
     let base = policy::command_base(program);
     match base {
         "cargo" => classify_cargo(args, workdir, workspace),
@@ -270,7 +307,9 @@ fn cargo_scope_blocked(args: &[String], workdir: &str, workspace: &str) -> bool 
 }
 
 fn classify_cargo(args: &[String], workdir: &str, workspace: &str) -> CheckClassification {
-    let scope_blocked = cargo_scope_blocked(args, workdir, workspace);
+    if cargo_scope_blocked(args, workdir, workspace) {
+        return rejected("external_scope", true);
+    }
     let Some(index) = cargo_subcommand_index(args) else {
         return unknown();
     };
@@ -281,105 +320,58 @@ fn classify_cargo(args: &[String], workdir: &str, workspace: &str) -> CheckClass
         .iter()
         .any(|token| token == "--list" || token.starts_with("--list="));
     let no_run = args.iter().any(|token| token == "--no-run");
-    let preliminary = match sub {
+    match sub {
         "test" => {
             if help {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    Some("cargo_test"),
-                )
+                rejected("help_or_version", false)
             } else if list {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "list_only",
-                    false,
-                    Some("cargo_test"),
-                )
+                rejected("list_only", false)
             } else if no_run {
-                classification("compile", "compile_only", false, "no_run", false, None)
+                compile_only(false)
             } else if cargo_test_filtered(sub_args) {
-                classification(
-                    "test",
-                    "filtered",
-                    true,
-                    "filtered",
-                    false,
-                    Some("cargo_test"),
-                )
+                eligible("test", "filtered", "eligible_test", Some("cargo_test"))
             } else {
-                classification("test", "full", true, "eligible", false, Some("cargo_test"))
+                eligible("test", "full", "eligible_test", Some("cargo_test"))
             }
         }
         "nextest" => classify_cargo_nextest(sub_args, help, list, no_run),
         "check" => {
             if help {
-                classification(
-                    "compile",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    None,
-                )
+                rejected("help_or_version", false)
             } else {
-                classification("compile", "compile_only", true, "compile_only", false, None)
+                compile_only(true)
             }
         }
         "clippy" => {
             if help {
-                classification("lint", "non_proof", false, "help_or_version", false, None)
+                rejected("help_or_version", false)
             } else if args.iter().any(|token| {
                 matches!(token.as_str(), "--fix" | "--fix-only")
                     || token.starts_with("--fix=")
                     || token.starts_with("--fix-only=")
             }) {
-                classification("lint", "non_proof", false, "mutating_flag", true, None)
+                rejected("mutating_flag", true)
             } else {
-                classification("lint", "lint", true, "lint", false, None)
+                eligible("lint", "lint", "eligible_lint", None)
             }
         }
         "fmt" => {
             if help {
-                classification("format", "non_proof", false, "help_or_version", false, None)
+                rejected("help_or_version", false)
             } else if policy::check_flag(sub_args, true) {
-                classification("format", "format", true, "format", false, None)
+                eligible("format", "format", "eligible_format", None)
             } else {
-                classification("format", "non_proof", false, "mutating_flag", true, None)
+                rejected("mutating_flag", true)
             }
         }
         "build" => {
             if help {
-                classification(
-                    "compile",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    None,
-                )
+                rejected("help_or_version", false)
             } else {
-                classification("compile", "compile_only", true, "compile_only", false, None)
+                compile_only(false)
             }
         }
-        _ => return unknown(),
-    };
-    if scope_blocked && preliminary.verifier_kind != "unknown" {
-        classification(
-            preliminary.verifier_kind,
-            "non_proof",
-            false,
-            "external_scope",
-            true,
-            preliminary.test_runner,
-        )
-    } else {
-        preliminary
+        _ => unknown(),
     }
 }
 
@@ -393,35 +385,14 @@ fn classify_cargo_nextest(
         return unknown();
     };
     match action {
-        "list" => classification(
-            "test",
-            "non_proof",
-            false,
-            "list_only",
-            false,
-            Some("cargo_nextest"),
-        ),
+        "list" => rejected("list_only", false),
         "run" => {
             if help {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    Some("cargo_nextest"),
-                )
+                rejected("help_or_version", false)
             } else if list {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "list_only",
-                    false,
-                    Some("cargo_nextest"),
-                )
+                rejected("list_only", false)
             } else if no_run {
-                classification("compile", "compile_only", false, "no_run", false, None)
+                compile_only(false)
             } else if sub_args.iter().skip(1).any(|token| {
                 matches!(
                     token.as_str(),
@@ -430,32 +401,11 @@ fn classify_cargo_nextest(
                     || token.starts_with("--archive-file=")
                     || token.starts_with("--junit-path=")
             }) {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "mutating_flag",
-                    true,
-                    Some("cargo_nextest"),
-                )
+                rejected("mutating_flag", true)
             } else if nextest_filtered(&sub_args[1..]) {
-                classification(
-                    "test",
-                    "filtered",
-                    true,
-                    "filtered",
-                    false,
-                    Some("cargo_nextest"),
-                )
+                eligible("test", "filtered", "eligible_test", Some("cargo_nextest"))
             } else {
-                classification(
-                    "test",
-                    "full",
-                    true,
-                    "eligible",
-                    false,
-                    Some("cargo_nextest"),
-                )
+                eligible("test", "full", "eligible_test", Some("cargo_nextest"))
             }
         }
         _ => unknown(),
@@ -715,12 +665,12 @@ fn nextest_filtered(args: &[String]) -> bool {
 
 fn classify_rustfmt(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification("format", "non_proof", false, "help_or_version", false, None);
+        return rejected("help_or_version", false);
     }
     if policy::check_flag(args, false) {
-        classification("format", "format", true, "format", false, None)
+        eligible("format", "format", "eligible_format", None)
     } else {
-        classification("format", "non_proof", false, "mutating_flag", true, None)
+        rejected("mutating_flag", true)
     }
 }
 
@@ -771,39 +721,83 @@ fn git_external_scope(args: &[String]) -> bool {
     false
 }
 
+fn git_has_dangerous_config(args: &[String]) -> bool {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if token == "-c"
+            || (token.starts_with("-c") && token.len() > 2 && !token.starts_with("--"))
+            || token == "--exec-path"
+            || token.starts_with("--exec-path=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_has_output(args: &[String]) -> bool {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if token == "--output" || token.starts_with("--output=") {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_git(args: &[String]) -> CheckClassification {
     let sub_index = git_subcommand_index(args);
     let sub = sub_index.map(|index| args[index].as_str());
-    let is_diff = sub == Some("diff");
-    if has_help_or_version(args) {
-        return classification(
-            if is_diff { "diff" } else { "unknown" },
-            "non_proof",
-            false,
-            "help_or_version",
-            false,
-            None,
-        );
+    let sub_args = sub_index.map(|index| &args[index + 1..]).unwrap_or(&[]);
+    if git_external_scope(args) {
+        let may_mutate = git_has_output(args) || git_has_dangerous_config(args);
+        return rejected("external_scope", may_mutate);
     }
-    let external = git_external_scope(args);
-    if !is_diff {
-        if external {
-            return classification("unknown", "non_proof", false, "external_scope", true, None);
+    if sub == Some("diff") {
+        if git_has_output(sub_args) {
+            return rejected("mutating_flag", true);
         }
-        return unknown();
+        if has_help_or_version(args) {
+            return rejected("help_or_version", false);
+        }
+        if policy::diff_check_flag(sub_args) {
+            return eligible("diff", "diff", "eligible_diff", None);
+        }
+        return rejected("unsupported_invocation", false);
     }
-    let diff_args = &args[sub_index.unwrap_or(0) + 1..];
-    let has_check = policy::diff_check_flag(diff_args);
-    if external {
-        return classification("diff", "non_proof", false, "external_scope", true, None);
+    if has_help_or_version(args) {
+        return rejected("help_or_version", false);
     }
-    if diff_args.iter().any(|token| token.starts_with("--output")) {
-        return classification("diff", "non_proof", false, "mutating_flag", true, None);
-    }
-    if has_check {
-        classification("diff", "diff", true, "diff", false, None)
-    } else {
-        unknown()
+    const READ_ONLY_SUBCOMMANDS: &[&str] = &[
+        "status",
+        "log",
+        "show",
+        "rev-parse",
+        "rev-list",
+        "ls-files",
+        "blame",
+        "merge-base",
+    ];
+    match sub {
+        Some(name) if READ_ONLY_SUBCOMMANDS.contains(&name) => {
+            if git_has_output(sub_args) {
+                rejected("mutating_flag", true)
+            } else {
+                rejected("unsupported_invocation", false)
+            }
+        }
+        Some(_) => {
+            if git_has_output(sub_args) {
+                rejected("mutating_flag", true)
+            } else {
+                rejected("unsupported_invocation", true)
+            }
+        }
+        None => unknown(),
     }
 }
 
@@ -831,36 +825,18 @@ fn classify_node(args: &[String]) -> CheckClassification {
             index += 1;
             continue;
         }
+        if token == "--test-only" {
+            filtered = true;
+            index += 1;
+            continue;
+        }
         if token.starts_with("--test=") {
             invalid_test_flag = true;
             index += 1;
             continue;
         }
-        let has_test_context = saw_test
-            || args.iter().any(|arg| arg == "--test")
-            || args
-                .iter()
-                .any(|arg| arg == "verify.mjs" || arg.ends_with("/verify.mjs"));
         if matches!(token, "-h" | "--help" | "-v" | "--version") || bundled_short_help(token) {
-            return if has_test_context {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    Some("node_test"),
-                )
-            } else {
-                classification(
-                    "unknown",
-                    "non_proof",
-                    false,
-                    "help_or_version",
-                    false,
-                    None,
-                )
-            };
+            return rejected("help_or_version", false);
         }
         if token == "--test-update-snapshots"
             || token == "--test-rerun-failures"
@@ -951,67 +927,24 @@ fn classify_node(args: &[String]) -> CheckClassification {
         return unknown();
     }
     if rejected_mutating || watch {
-        if has_test_context_args(args, saw_test) {
-            return if rejected_mutating {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "mutating_flag",
-                    true,
-                    Some("node_test"),
-                )
-            } else {
-                classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "unsupported_invocation",
-                    false,
-                    Some("node_test"),
-                )
-            };
-        }
-        return unknown();
+        return rejected("mutating_flag", true);
     }
     if saw_test {
         if filtered {
-            classification(
-                "test",
-                "filtered",
-                true,
-                "filtered",
-                false,
-                Some("node_test"),
-            )
+            eligible("test", "filtered", "eligible_test", Some("node_test"))
         } else {
-            classification("test", "full", true, "eligible", false, Some("node_test"))
+            eligible("test", "full", "eligible_test", Some("node_test"))
         }
     } else if verify_script {
-        classification("test", "full", true, "eligible", false, Some("node_test"))
+        eligible("test", "full", "eligible_test", None)
     } else {
         unknown()
     }
 }
 
-fn has_test_context_args(args: &[String], saw_test: bool) -> bool {
-    saw_test
-        || args.iter().any(|arg| arg == "--test")
-        || args
-            .iter()
-            .any(|arg| arg == "verify.mjs" || arg.ends_with("/verify.mjs"))
-}
-
 fn classify_pytest(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification(
-            "test",
-            "non_proof",
-            false,
-            "help_or_version",
-            false,
-            Some("pytest"),
-        );
+        return rejected("help_or_version", false);
     }
     let mut filtered = false;
     let mut index = 0;
@@ -1032,21 +965,15 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
                 name,
                 "collect-only"
                     | "co"
-                    | "setup-plan"
-                    | "setup-only"
                     | "fixtures"
                     | "fixtures-per-test"
                     | "markers"
                     | "trace-config"
             ) {
-                return classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "collection_only",
-                    false,
-                    Some("pytest"),
-                );
+                return rejected("list_only", false);
+            }
+            if matches!(name, "setup-plan" | "setup-only") {
+                return rejected("dry_run", false);
             }
             if matches!(
                 name,
@@ -1060,14 +987,7 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
                     | "basetemp"
                     | "override-ini"
             ) {
-                return classification(
-                    "test",
-                    "non_proof",
-                    false,
-                    "mutating_flag",
-                    true,
-                    Some("pytest"),
-                );
+                return rejected("mutating_flag", true);
             }
             if name == "cov-report" {
                 let mut consumed = false;
@@ -1082,14 +1002,7 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
                     },
                 };
                 if report.is_some_and(|value| !value.starts_with("term")) {
-                    return classification(
-                        "test",
-                        "non_proof",
-                        false,
-                        "mutating_flag",
-                        true,
-                        Some("pytest"),
-                    );
+                    return rejected("mutating_flag", true);
                 }
                 index += 1 + usize::from(consumed);
                 continue;
@@ -1147,14 +1060,7 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
             continue;
         }
         if token == "-o" || (token.starts_with("-o") && token.len() > 2) {
-            return classification(
-                "test",
-                "non_proof",
-                false,
-                "mutating_flag",
-                true,
-                Some("pytest"),
-            );
+            return rejected("mutating_flag", true);
         }
         if matches!(token, "-k" | "-m" | "-c" | "-n") {
             if matches!(token, "-k" | "-m") {
@@ -1192,9 +1098,9 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
         index += 1;
     }
     if filtered {
-        classification("test", "filtered", true, "filtered", false, Some("pytest"))
+        eligible("test", "filtered", "eligible_test", Some("pytest"))
     } else {
-        classification("test", "full", true, "eligible", false, Some("pytest"))
+        eligible("test", "full", "eligible_test", Some("pytest"))
     }
 }
 
@@ -1210,15 +1116,15 @@ fn classify_python(args: &[String]) -> CheckClassification {
         "pytest" => classify_pytest(rest),
         "unittest" => {
             if has_help_or_version(rest) {
-                return classification("test", "non_proof", false, "help_or_version", false, None);
+                return rejected("help_or_version", false);
             }
             let filtered = rest
                 .iter()
                 .any(|token| !token.starts_with('-') && token != "discover");
             if filtered {
-                classification("test", "filtered", true, "filtered", false, None)
+                eligible("test", "filtered", "eligible_test", None)
             } else {
-                classification("test", "full", true, "eligible", false, None)
+                eligible("test", "full", "eligible_test", None)
             }
         }
         "ruff" => classify_ruff(rest, true),
@@ -1230,14 +1136,7 @@ fn classify_python(args: &[String]) -> CheckClassification {
 
 fn classify_ruff(args: &[String], _via_python: bool) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification(
-            "unknown",
-            "non_proof",
-            false,
-            "help_or_version",
-            false,
-            None,
-        );
+        return rejected("help_or_version", false);
     }
     match args.first().map(String::as_str) {
         Some("check") => {
@@ -1246,16 +1145,16 @@ fn classify_ruff(args: &[String], _via_python: bool) -> CheckClassification {
                     || token.starts_with("--fix=")
                     || token.starts_with("--fix-only=")
             }) {
-                classification("lint", "non_proof", false, "mutating_flag", true, None)
+                rejected("mutating_flag", true)
             } else {
-                classification("lint", "lint", true, "lint", false, None)
+                eligible("lint", "lint", "eligible_lint", None)
             }
         }
         Some("format") => {
             if args.iter().skip(1).any(|token| token == "--check") {
-                classification("format", "format", true, "format", false, None)
+                eligible("format", "format", "eligible_format", None)
             } else {
-                classification("format", "non_proof", false, "mutating_flag", true, None)
+                rejected("mutating_flag", true)
             }
         }
         _ => unknown(),
@@ -1264,37 +1163,23 @@ fn classify_ruff(args: &[String], _via_python: bool) -> CheckClassification {
 
 fn classify_black(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification(
-            "unknown",
-            "non_proof",
-            false,
-            "help_or_version",
-            false,
-            None,
-        );
+        return rejected("help_or_version", false);
     }
     if args
         .iter()
         .any(|token| matches!(token.as_str(), "--check" | "--diff"))
     {
-        classification("format", "format", true, "format", false, None)
+        eligible("format", "format", "eligible_format", None)
     } else {
-        classification("format", "non_proof", false, "mutating_flag", true, None)
+        rejected("mutating_flag", true)
     }
 }
 
 fn classify_mypy(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification(
-            "unknown",
-            "non_proof",
-            false,
-            "help_or_version",
-            false,
-            None,
-        );
+        return rejected("help_or_version", false);
     }
-    classification("lint", "lint", true, "lint", false, None)
+    eligible("lint", "lint", "eligible_lint", None)
 }
 
 fn classify_go(args: &[String]) -> CheckClassification {
@@ -1303,7 +1188,7 @@ fn classify_go(args: &[String]) -> CheckClassification {
     }
     let rest = &args[1..];
     if has_help_or_version(rest) {
-        return classification("test", "non_proof", false, "help_or_version", false, None);
+        return rejected("help_or_version", false);
     }
     if rest.iter().any(|token| {
         matches!(
@@ -1314,7 +1199,7 @@ fn classify_go(args: &[String]) -> CheckClassification {
             || token.starts_with("-test.list=")
             || token.starts_with("--test.list=")
     }) {
-        return classification("test", "non_proof", false, "list_only", false, None);
+        return rejected("list_only", false);
     }
     let filtered = rest.iter().any(|token| {
         matches!(token.as_str(), "-run" | "--run" | "-bench" | "--bench")
@@ -1324,9 +1209,9 @@ fn classify_go(args: &[String]) -> CheckClassification {
             || token.starts_with("--bench=")
     });
     if filtered {
-        classification("test", "filtered", true, "filtered", false, None)
+        eligible("test", "filtered", "eligible_test", None)
     } else {
-        classification("test", "full", true, "eligible", false, None)
+        eligible("test", "full", "eligible_test", None)
     }
 }
 
@@ -1343,20 +1228,20 @@ fn classify_npm(args: &[String]) -> CheckClassification {
         &args[1..]
     };
     if has_help_or_version(rest) {
-        return classification("test", "non_proof", false, "help_or_version", false, None);
+        return rejected("help_or_version", false);
     }
     if rest
         .iter()
         .any(|token| matches!(token.as_str(), "--listTests" | "--list-tests" | "--list"))
     {
-        return classification("test", "non_proof", false, "list_only", false, None);
+        return rejected("list_only", false);
     }
-    classification("test", "full", true, "eligible", false, None)
+    eligible("test", "full", "eligible_test", None)
 }
 
 fn classify_make(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification("test", "non_proof", false, "help_or_version", false, None);
+        return rejected("help_or_version", false);
     }
     const DRY_RUN: &[&str] = &[
         "-n",
@@ -1367,7 +1252,7 @@ fn classify_make(args: &[String]) -> CheckClassification {
         "--question",
     ];
     if args.iter().any(|token| DRY_RUN.contains(&token.as_str())) {
-        return classification("test", "non_proof", false, "dry_run", false, None);
+        return rejected("dry_run", false);
     }
     const VALUED: &[&str] = &[
         "-C",
@@ -1400,7 +1285,7 @@ fn classify_make(args: &[String]) -> CheckClassification {
         return unknown();
     };
     if target == "test" || target == "check" {
-        classification("test", "full", true, "eligible", false, None)
+        eligible("test", "full", "eligible_test", None)
     } else {
         unknown()
     }
@@ -1408,9 +1293,9 @@ fn classify_make(args: &[String]) -> CheckClassification {
 
 fn classify_check_local(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
-        return classification("test", "non_proof", false, "help_or_version", false, None);
+        return rejected("help_or_version", false);
     }
-    classification("test", "full", true, "eligible", false, None)
+    eligible("test", "full", "eligible_test", None)
 }
 
 pub fn is_check_tool(tool: &str) -> bool {

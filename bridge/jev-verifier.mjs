@@ -818,7 +818,10 @@ function classifyGit(ctx, args) {
   }
 
   if (external) {
-    return reject(ctx, "external_scope", gitHasOutput(args));
+    const mayMutate = args.some((token) =>
+      token === "-c" || token.startsWith("-c") ||
+      token === "--exec-path" || token.startsWith("--exec-path="));
+    return reject(ctx, "external_scope", mayMutate || gitHasOutput(args));
   }
   if (topHelp) return reject(ctx, "help_or_version", false);
 

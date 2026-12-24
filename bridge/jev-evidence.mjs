@@ -170,9 +170,21 @@ function checkScope(entry) {
 }
 
 export function recordEvidence(task, entry, command = "") {
+  if (!Array.isArray(task.evidence)) task.evidence = [];
+  const incomingSeq = entry?.check?.check_seq;
+  if (typeof incomingSeq === "number" && Number.isFinite(incomingSeq)) {
+    const incomingScope = checkScope(entry);
+    const superseded = task.evidence.some((existing) => {
+      const seq = existing?.check?.check_seq;
+      return typeof seq === "number" && Number.isFinite(seq) && seq > incomingSeq &&
+        existing?.tool === entry?.tool && checkScope(existing) === incomingScope;
+    });
+    if (superseded) return;
+  }
+  const inert = entry?.status === "stale" || entry?.status === "unavailable";
   const check = command && digest(command.trim());
   // A failed or empty rerun supersedes the old success too.
-  if (check) task.evidence = task.evidence.filter(e => verifiers.get(e) !== check ||
+  if (check && !inert) task.evidence = task.evidence.filter(e => verifiers.get(e) !== check ||
     (entry && (checkScope(e) !== checkScope(entry) || e.requirement_id !== entry.requirement_id)));
   if (!entry) return;
   if (check) verifiers.set(entry, check);
@@ -499,6 +511,23 @@ export function classifyEvidenceScope(entry) {
   const command = String(entry?.command || entry?.scope?.command || "");
   const hint = entry?.scope && typeof entry.scope === "object" ? entry.scope : null;
   const explicitPath = String(entry?.path || entry?.scope?.path || "");
+  if (tool === "run_check") {
+    const check = entry?.check && typeof entry.check === "object" ? entry.check : {};
+    const normalized = check.normalized_invocation;
+    const invocation = typeof normalized === "string"
+      ? normalized
+      : normalized && typeof normalized === "object"
+        ? [normalized.program, ...(Array.isArray(normalized.args) ? normalized.args : [])]
+          .filter(Boolean).join(" ")
+        : "";
+    return {
+      kind: "local_check",
+      resource: "code",
+      command: String(entry?.command || invocation || ""),
+      path: String(entry?.path || ""),
+      verification_scope: String(check.verification_scope || hint?.verification_scope || "full"),
+    };
+  }
   if (hint?.kind) return { ...hint };
   if (["gui", "screenshot", "computer", "browser", "desktop", "window", "click", "screen"].some(name => tool.includes(name)) ||
       /\b(?:gui|screenshot|dialog|button|window|applied|rendered)\b/i.test(text) && !/\b(?:cargo|pytest|go test|node --test)\b/.test(command)) {
@@ -551,9 +580,31 @@ function evidenceFingerprint(entry) {
 export function normalizeEvidence(entry, index = 0, now = Date.now()) {
   if (!entry || typeof entry !== "object") return null;
   const scope = classifyEvidenceScope(entry);
-  const status = entry.status && EVIDENCE_STATUSES.has(entry.status)
+  let status = entry.status && EVIDENCE_STATUSES.has(entry.status)
     ? entry.status
     : entry.ok ? "verified" : "unverified";
+  let reason = String(entry.reason || (status === "verified" ? "observed_success" : "observation_failed"));
+  if (String(entry.tool || "").toLowerCase() === "run_check" &&
+      entry.check && typeof entry.check === "object") {
+    const check = entry.check;
+    const badStatus = String(check.status || "") !== "passed";
+    const badProof = check.zero_tests === true || check.proof_eligible !== true ||
+      check.verification_scope === "non_proof" || check.verifier_kind === "unknown" ||
+      (typeof check.verifier_kind !== "string" || !check.verifier_kind) ||
+      check.authorization !== "allowed";
+    if (check.freshness === "stale" || status === "stale") {
+      status = "stale";
+      reason = "stale";
+    } else if (status === "verified" &&
+        (badStatus || badProof || check.freshness !== "fresh")) {
+      status = ["failed", "signaled", "timeout"].includes(check.status) ? "failed" : "unverified";
+      reason = check.zero_tests === true || check.status === "zero_tests"
+        ? "zero_tests"
+        : check.freshness !== "fresh"
+          ? "freshness_unknown"
+          : (check.eligibility_reason || (badStatus ? `check_${check.status || "unknown"}` : "not_proof_eligible"));
+    }
+  }
   // Only verified observations may support a requirement. Conditional
   // not_applicable results and unavailable checks are outcomes, not proof.
   const ok = status === "verified";
@@ -576,7 +627,7 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
     revision: entry.revision ?? null,
     fingerprint: String(entry.fingerprint || evidenceFingerprint(entry)),
     artifact: entry.artifact ?? entry.artifactPath ?? null,
-    reason: String(entry.reason || (ok ? "observed_success" : "observation_failed")),
+    reason,
     selected_reason: entry.selected_reason || "",
     discarded_reason: entry.discarded_reason || "",
   };
@@ -877,6 +928,8 @@ function chronological(entries) {
 
 function checkCommand(entry) {
   return String(entry.command || entry.scope.command ||
+    (typeof entry.check?.normalized_invocation === "string"
+      ? entry.check.normalized_invocation : "") ||
     entry.text.match(/^([^\n]+?) \[exit \d+\]/)?.[1] || "").trim();
 }
 
@@ -887,6 +940,17 @@ function checkTarget(req, entry) {
 }
 
 function typedProof(req, entry) {
+  if (String(entry.tool || "").toLowerCase() === "run_check" &&
+      entry.check && typeof entry.check === "object") {
+    const check = entry.check;
+    if (check.freshness === "stale" || check.zero_tests === true ||
+        check.status === "zero_tests" || check.status === "unknown" ||
+        check.proof_eligible === false || check.verification_scope === "non_proof" ||
+        check.verifier_kind === "unknown" ||
+        (typeof check.authorization === "string" && check.authorization !== "allowed")) {
+      return false;
+    }
+  }
   const text = entry.scope.kind === "local_check" ? entry.text
     .replace(/\b0 (?:failed|cancelled|aborted|pending)\b/gi, "")
     .replace(/^(?:ℹ|#)?\s*(?:failed|cancelled|aborted|pending)\s+0\s*$/gim, "") : entry.text;

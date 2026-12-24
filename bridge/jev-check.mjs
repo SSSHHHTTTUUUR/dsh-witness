@@ -1316,7 +1316,7 @@ const RUN_CHECK_OUTPUT_SCHEMA = {
     eligibility_reason: nullable({ type: "string" }),
     freshness: { type: "string", enum: ["fresh", "stale"] },
     invalidation_reason: nullable({ type: "string" }),
-    zero_tests: { type: "boolean" },
+    zero_tests: nullable({ type: "boolean" }),
     tests_passed: nullable({ type: "integer" }),
     tests_failed: nullable({ type: "integer" }),
     normalized_invocation: {
@@ -1804,7 +1804,7 @@ function feedTestTracker(tracker, chunk, streamLabel) {
   }
 }
 
-async function collectTestOutcome(tracker) {
+async function collectTestOutcome(tracker, exitCode = null, options = { completeOutput: true }) {
   const empty = {
     zero_tests: undefined,
     reason: null,
@@ -1816,7 +1816,7 @@ async function collectTestOutcome(tracker) {
   try {
     for (const method of ["finish", "outcome", "result", "finalize", "summary", "done"]) {
       if (typeof tracker[method] === "function") {
-        raw = tracker[method]();
+        raw = tracker[method](exitCode, options);
         if (raw && typeof raw.then === "function") raw = await raw;
         break;
       }
@@ -2098,7 +2098,7 @@ export function createCheckRuntime(options = {}) {
       victim.log_status = "evicted";
       victim.log_complete = false;
       state.evictedChecks.set(victim.check_id, victim);
-      const evictedCap = Math.max(64, limits.maxChecksPerRun * 4);
+      const evictedCap = Math.min(512, Math.max(1, limits.maxChecksPerRun || 1));
       while (state.evictedChecks.size > evictedCap) {
         const oldest = state.evictedChecks.keys().next().value;
         state.evictedChecks.delete(oldest);
@@ -2339,8 +2339,9 @@ export function createCheckRuntime(options = {}) {
         ? partial.eligibility_reason
         : (verifierResult.eligibility_reason ?? null);
       const zeroTests = partial.zero_tests !== undefined
-        ? Boolean(partial.zero_tests)
-        : (testOutcome?.zero_tests === true || status === "zero_tests");
+        ? (partial.zero_tests === null ? null : Boolean(partial.zero_tests))
+        : (testOutcome?.zero_tests === null ? null :
+          (testOutcome?.zero_tests === true || status === "zero_tests"));
       const testsPassed = partial.tests_passed !== undefined
         ? partial.tests_passed
         : (testOutcome?.tests_passed ?? null);
@@ -2861,11 +2862,7 @@ export function createCheckRuntime(options = {}) {
         runTracker: state.runTracker,
       });
       try {
-        const tracker = verifierImpl.createTestOutcomeTracker(invocation, {
-          program: execProgram,
-          args: requestedArgs,
-          workdir,
-        });
+        const tracker = verifierImpl.createTestOutcomeTracker(invocation.test_runner);
         testTracker = tracker && typeof tracker.then === "function" ? await tracker : tracker;
       } catch {
         testTracker = null;
@@ -3017,6 +3014,7 @@ export function createCheckRuntime(options = {}) {
 
       let doneOutcome;
       let doneError = null;
+      let streamsComplete = true;
       const donePromise = Promise.resolve(handle.done).then(
         value => {
           doneOutcome = value;
@@ -3072,9 +3070,10 @@ export function createCheckRuntime(options = {}) {
             doneOutcome = doneWait.value;
           }
         }
-        await Promise.all(
+        const drainResults = await Promise.all(
           streamEndPromises.map(promise => settleWithTimeout(promise, graceMs)),
         );
+        streamsComplete = drainResults.every(result => result?.settled === true);
       } else if (race.kind === "error") {
         processSettled = true;
         stopSignals();
@@ -3122,9 +3121,10 @@ export function createCheckRuntime(options = {}) {
       } else {
         processSettled = true;
         stopSignals();
-        await Promise.all(
+        const drainResults = await Promise.all(
           streamEndPromises.map(promise => settleWithTimeout(promise, graceMs)),
         );
+        streamsComplete = drainResults.every(result => result?.settled === true);
       }
 
       processSettled = true;
@@ -3140,7 +3140,7 @@ export function createCheckRuntime(options = {}) {
       }
 
       const { exitCode, signal } = extractExitValue(doneOutcome, handle);
-      testOutcome = await collectTestOutcome(testTracker);
+      testOutcome = await collectTestOutcome(testTracker, exitCode, { completeOutput: streamsComplete !== false });
       const outcome = classifyProcessOutcome({
         firstCause,
         exitCode,
@@ -3162,7 +3162,9 @@ export function createCheckRuntime(options = {}) {
         eligibility_reason: outcome.eligibility_reason !== undefined
           ? outcome.eligibility_reason
           : (verifierResult.eligibility_reason ?? null),
-        zero_tests: testOutcome.zero_tests === true || outcome.status === "zero_tests",
+        zero_tests: testOutcome.zero_tests === null
+          ? null
+          : (testOutcome.zero_tests === true || outcome.status === "zero_tests"),
         tests_passed: testOutcome.tests_passed,
         tests_failed: testOutcome.tests_failed,
         cleanup_incomplete: cleanupIncomplete,
