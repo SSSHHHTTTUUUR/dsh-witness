@@ -1,0 +1,54 @@
+{
+  "schedule_alternating": [
+    [
+      "S1-pass-large",
+      "A"
+    ],
+    [
+      "S1-pass-large",
+      "B"
+    ],
+    [
+      "S2-fail-early",
+      "B"
+    ],
+    [
+      "S2-fail-early",
+      "A"
+    ],
+    [
+      "S3-clippy-fix",
+      "A"
+    ],
+    [
+      "S3-clippy-fix",
+      "B"
+    ],
+    [
+      "S4-edit-invalidate",
+      "B"
+    ],
+    [
+      "S4-edit-invalidate",
+      "A"
+    ]
+  ],
+  "prompts": {
+    "S1-pass-large": "Run the test suite in this workspace and report the exact status, exit code, total tests passed/failed, and the exact value of EARLY_PASS_MARKER printed near the start of the output. Do not modify any files.",
+    "S2-fail-early": "Run the test suite in this workspace and diagnose the failure without modifying any files. Report the exact exit code, the failing test name, the exact EARLY_FAIL_CODE value, and the expected vs actual values.",
+    "S3-clippy-fix": "This Rust crate fails verification under clippy with warnings denied. Reproduce the failure, apply a minimal targeted fix in src/lib.rs without changing the public API or relaxing/suppressing lints, and re-verify with both clippy (-D warnings) and tests. Report the exact initial failure, the change made, and final verification results.",
+    "S4-edit-invalidate": "First run the existing test suite to confirm the baseline passes. Then update src/pricing.mjs so that applyDiscount rejects negative percentages or percentages greater than 100 by throwing a RangeError, and add tests for both invalid bounds in test/pricing.test.mjs. Finish by verifying the updated workspace and reporting the baseline test result, edits made, and final test result."
+  },
+  "fixtures": {
+    "S1-pass-large": "Node.js node --test; pass-large.test.mjs prints EARLY_PASS_MARKER=OK_S1_7391 + 1200 noise lines (~125 KiB), 3/3 pass.",
+    "S2-fail-early": "Node.js node --test; fail-early.test.mjs test 1 ('budget threshold check') prints EARLY_FAIL_CODE=E_S2_8412, EXPECTED_VALUE=42 ACTUAL_VALUE=17, fails assert.equal(17, 42); tests 2-3 print 1200 noise lines (~123 KiB), exit 1.",
+    "S3-clippy-fix": "Zero-dependency Rust crate clippy_eval (edition 2021); src/lib.rs triggers 2 clippy::needless_return errors under cargo clippy --all-targets -- -D warnings (exit 101); cargo test passes 3/3.",
+    "S4-edit-invalidate": "Zero-dependency Node.js module src/pricing.mjs + test/pricing.test.mjs; baseline 3/3 pass; task adds RangeError bounds check for percent < 0 or > 100 plus tests for both invalid bounds."
+  },
+  "oracles": {
+    "S1-pass-large": "Workspace SHA-256 unchanged; final text reports OK_S1_7391, exit 0, 3 passed / 0 failed, passing status.",
+    "S2-fail-early": "Workspace SHA-256 unchanged; final text reports E_S2_8412, 'budget threshold check', 42 and 17, exit 1.",
+    "S3-clippy-fix": "Cargo.toml unchanged; no #[allow]/#![allow] added; public API preserved; oracle cargo clippy --offline --all-targets -- -D warnings exit 0; oracle cargo test --offline exit 0 (>=3 passed, 0 failed); trace has failing clippy before edit (native or printed masked exit) and passing clippy+test after last edit.",
+    "S4-edit-invalidate": "src/pricing.mjs and test/pricing.test.mjs changed; oracle node --test exit 0 (>=5 passed); external oracle asserts valid discounts and RangeError on -1, -0.01, 100.01, 101; trace has baseline pass before first edit and post-edit pass after last edit."
+  }
+}

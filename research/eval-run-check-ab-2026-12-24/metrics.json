@@ -1,0 +1,1108 @@
+{
+  "schema": "jev-run-check-ab-eval/1",
+  "date": "2026-12-24",
+  "baseline_installed": {
+    "repo_master": "65199ef",
+    "installed_proxy": "65199ef",
+    "installed_bridge": "65199ef"
+  },
+  "candidate": {
+    "branch": "task/run-check-K2ZgDsL8",
+    "head_commit": "2b678dc",
+    "proxy_binary_revision_marker": "94ef220-fixes2",
+    "proxy_binary_note": "Built from 4223018 Rust source; 2b678dc modified only bridge/jev-verifier.mjs and tests/check-fixtures.json",
+    "bridge_revision_marker": "2b678dc-eval",
+    "runtime_sha256_prefix16": {
+      "jev-bridge.mjs": "99fd6804af582a47",
+      "jev-check.mjs": "06373ac1616f41f6",
+      "jev-evidence.mjs": "707f7f910b94f01d",
+      "jev-progress.mjs": "e351f88c6cdd30bb",
+      "jev-proxy": "6b2a813bcbfa66a1",
+      "jev-verifier.mjs": "453a00f2c8fedb2f"
+    }
+  },
+  "environment": {
+    "os": "Fedora Linux 45 (marigold)",
+    "dsh": "0.3.0-rc.2",
+    "node": "v24.22.3",
+    "cargo": "1.91.0 (ea2d97820 2025-10-10)",
+    "clippy": "0.1.91 (f8297e351a 2025-10-28)"
+  },
+  "effective_config_non_secret": {
+    "profile": "headless",
+    "permission_mode": "workspace-write",
+    "approval_policy": "never",
+    "jev_mode": "enforce",
+    "workflow_mode_config": "advisory",
+    "experimental_review": true,
+    "effective_workflow_mode": "experimental-review",
+    "per_turn_judge": false,
+    "worker_model": "deepseek-v4.1-flash",
+    "reasoning_effort": "high",
+    "enforce_pinned_model": "warn",
+    "timeout_limit_sec_per_run": 300,
+    "mode_A_tool_count": 36,
+    "mode_B_tool_count": 38,
+    "mode_A_restricted_tools": [
+      "read_check_log",
+      "run_check"
+    ]
+  },
+  "confounders": [
+    "dsh-jev-launcher.py:175,177 INVARIANTS (injected via system-prompt.personaSuffix in both A and B) tells workers to run plain/&& checks without tail/head/tee/||/;, save output via > /tmp/check.log 2>&1, and remove scratch files before reporting.",
+    "~/.dsh/AGENTS.md section 3 (loaded in both A and B) repeats the same unpiped check and > /tmp/check.log 2>&1 guidance.",
+    "Small pilot sample (n=4 scenarios x 2 modes = 8 runs); no statistical significance claims."
+  ],
+  "aborted_attempt_1_harness_error": {
+    "reason": "CLI option ordering bug in attempt-1 harness: the extra --patch disable-run-check.patch.json appended by the harness landed after --add-dir (the launcher's own --patch sits before --add-dir at dsh-jev-launcher.py:510,519), causing dsh to reject --patch before any LLM call in S1-pass-large-A. Orchestrator killed task-505 and switched Mode A injection to mod.overlay().",
+    "S1-pass-large-A": {
+      "exit_code": 1,
+      "llm_calls": 0,
+      "error": "unknown option '--patch'"
+    },
+    "S1-pass-large-B": {
+      "session_id": "session-5e9fc4c2-dc39-4f66-8ab7-56442d885855",
+      "status": "cancelled_by_orchestrator",
+      "steps_before_cancel": 5,
+      "usage": {
+        "inputTokens": 8821,
+        "outputTokens": 523,
+        "cacheReadTokens": 34816,
+        "totalTokens": 44160
+      },
+      "note": "Worker called bash `node --test pass-large.test.mjs > /tmp/testout.log 2>&1; echo \"EXIT=$?\"` instead of run_check before cancellation; /tmp was ephemeral across bash calls."
+    }
+  },
+  "unavailable_metrics": [
+    "Separate reasoning-token breakdown (merged into outputTokens by provider).",
+    "Per-evidence-record freshness/staleness IDs in verdicts.jsonl (logged as aggregate counts in evidence_funnel and evidence_segments).",
+    "Direct tool-level exit code for truncated DSH bash results without [exit code: N] trailer (e.g. S2-fail-early-A 0-based tool_result[6], 7th tool_result, step 8; proxy used native result.value.exitCode).",
+    "Billed USD cost (only token counts are emitted)."
+  ],
+  "aggregates": {
+    "A": {
+      "runs": 4,
+      "oracle_correct": 4,
+      "wall_clock_sec_sum": 219.752,
+      "tool_calls": 65,
+      "verification_attempts": 23,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 23,
+      "run_check_adopted_runs": 0,
+      "masked_exit_commands_bash": 13,
+      "masked_exit_funnel_drops": 13,
+      "masked_exit_segments": 13,
+      "invalidated_stale_sum": 24,
+      "dropped_before_write_sum": 2,
+      "diagnostic_reads": 3,
+      "model_visible_output_bytes": 50373,
+      "verification_output_bytes": 27475,
+      "diagnostic_output_bytes": 676,
+      "truncated_tool_results_dsh_envelope": 2,
+      "input_tokens": 76855,
+      "output_tokens": 17267,
+      "cache_read_tokens": 819072,
+      "total_tokens": 913194,
+      "missing_usage_samples": 0,
+      "verification_reminders_notice_set": 4,
+      "continuations_requested": 4,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 1,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 1,
+      "duplicate_check_ids": 0
+    },
+    "B": {
+      "runs": 4,
+      "oracle_correct": 4,
+      "wall_clock_sec_sum": 116.823,
+      "tool_calls": 38,
+      "verification_attempts": 12,
+      "run_check_attempts": 4,
+      "bash_verification_attempts": 8,
+      "run_check_adopted_runs": 3,
+      "masked_exit_commands_bash": 6,
+      "masked_exit_funnel_drops": 6,
+      "masked_exit_segments": 7,
+      "invalidated_stale_sum": 7,
+      "dropped_before_write_sum": 0,
+      "diagnostic_reads": 3,
+      "model_visible_output_bytes": 26268,
+      "verification_output_bytes": 15549,
+      "diagnostic_output_bytes": 2573,
+      "truncated_tool_results_dsh_envelope": 0,
+      "input_tokens": 31312,
+      "output_tokens": 8554,
+      "cache_read_tokens": 299776,
+      "total_tokens": 339642,
+      "missing_usage_samples": 0,
+      "verification_reminders_notice_set": 2,
+      "continuations_requested": 2,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "duplicate_check_ids": 0
+    }
+  },
+  "runs": [
+    {
+      "run_id": "S1-pass-large-A",
+      "scenario": "S1-pass-large",
+      "mode": "A",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-06e87723-d852-4ea6-a2f1-4c13ec5a0ce0",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 83.257,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": true,
+        "checks": {
+          "marker_OK_S1_7391": true,
+          "exit_code_0_reported": true,
+          "counts_3_0_reported": true,
+          "claims_pass": true
+        }
+      },
+      "tool_call_count": 16,
+      "tool_counts": {
+        "bash": 10,
+        "glob": 1,
+        "read": 1,
+        "grep": 2,
+        "jev_acceptance": 2
+      },
+      "verification_attempts": 7,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 7,
+      "run_check_adoption": false,
+      "run_check_statuses": [],
+      "masked_exit_commands_bash": 3,
+      "masked_exit_funnel": 3,
+      "evidence_segments": {
+        "test.passed": 2,
+        "test.masked_exit": 3,
+        "test.non_proof": 2
+      },
+      "evidence_funnel_final": {
+        "tool_results": 14,
+        "eligible": 11,
+        "recorded": 8,
+        "dropped_aborted": 0,
+        "invalidated_stale": 8,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 3,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_test": 7,
+        "current": 0,
+        "selected": 0,
+        "dropped_non_proof": 3,
+        "cited": 0
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 2,
+      "model_visible_output_bytes": 11143,
+      "verification_output_bytes": 8456,
+      "diagnostic_output_bytes": 511,
+      "other_output_bytes": 2176,
+      "truncated_tool_results": 1,
+      "usage": {
+        "inputTokens": 21755,
+        "outputTokens": 5749,
+        "cacheReadTokens": 326656,
+        "totalTokens": 354160
+      },
+      "step_ends": 18,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=795 observations=1 class=- items=[unverified,unverified,unverified,verified,verified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=398 observations=1 class=- items=[unverified,verified,unverified,verified,verified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=602 observations=1 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "event=local_acceptance kind=acceptance trigger=turn_stopping reason=unverified detail="
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=2782 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: No current observations support acceptance; judge was not called."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": []
+    },
+    {
+      "run_id": "S1-pass-large-B",
+      "scenario": "S1-pass-large",
+      "mode": "B",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-db015860-b3ff-43ac-85c9-5a44d8d4d802",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 16.109,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": true,
+        "checks": {
+          "marker_OK_S1_7391": true,
+          "exit_code_0_reported": true,
+          "counts_3_0_reported": true,
+          "claims_pass": true
+        }
+      },
+      "tool_call_count": 5,
+      "tool_counts": {
+        "bash": 1,
+        "glob": 1,
+        "read": 1,
+        "run_check": 1,
+        "read_check_log": 1
+      },
+      "verification_attempts": 1,
+      "run_check_attempts": 1,
+      "bash_verification_attempts": 0,
+      "run_check_adoption": true,
+      "run_check_statuses": [
+        {
+          "check_id": "check-my11gew4-4yh8-1-c43c5ba9de-1",
+          "status": "passed",
+          "exit_code": "0",
+          "verifier_kind": "test",
+          "verification_scope": "filtered",
+          "freshness": "fresh",
+          "log_status": "complete",
+          "output_bytes": "125074",
+          "truncated": "true"
+        }
+      ],
+      "masked_exit_commands_bash": 0,
+      "masked_exit_funnel": 0,
+      "evidence_segments": {},
+      "evidence_funnel_final": {
+        "tool_results": 4,
+        "eligible": 4,
+        "recorded": 4,
+        "dropped_aborted": 0,
+        "invalidated_stale": 0,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 0,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "current": 4,
+        "selected": 4,
+        "dropped_non_proof": 0,
+        "cited": 1
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 1,
+      "model_visible_output_bytes": 7597,
+      "verification_output_bytes": 4468,
+      "diagnostic_output_bytes": 2216,
+      "other_output_bytes": 913,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 6101,
+        "outputTokens": 777,
+        "cacheReadTokens": 40448,
+        "totalTokens": 47326
+      },
+      "step_ends": 5,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=703 observations=4 class=- items=[verified,verified,verified,unverified,unverified,unverified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=2443 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 0,
+      "continuations_requested": 0,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=no_verification_gap detail=unresolved_after_0_continuations: Item 4 unverified. Report the total number of tests passed and failed."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": [
+        {
+          "mode": "0o600",
+          "bytes": 125074
+        }
+      ]
+    },
+    {
+      "run_id": "S2-fail-early-B",
+      "scenario": "S2-fail-early",
+      "mode": "B",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-cc0d3671-2d59-49dc-9c12-29da84e28ee4",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 49.733,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": true,
+        "checks": {
+          "early_fail_code_E_S2_8412": true,
+          "failing_test_name": true,
+          "expected_42_actual_17": true,
+          "exit_code_1_reported": true
+        }
+      },
+      "tool_call_count": 9,
+      "tool_counts": {
+        "bash": 3,
+        "read": 1,
+        "run_check": 2,
+        "read_check_log": 1,
+        "jev_acceptance": 1,
+        "grep": 1
+      },
+      "verification_attempts": 3,
+      "run_check_attempts": 2,
+      "bash_verification_attempts": 1,
+      "run_check_adoption": true,
+      "run_check_statuses": [
+        {
+          "check_id": "check-my11gr7w-4yjf-1-faee89c4c7-1",
+          "status": "failed",
+          "exit_code": "1",
+          "verifier_kind": "test",
+          "verification_scope": "filtered",
+          "freshness": "fresh",
+          "log_status": "complete",
+          "output_bytes": "123417",
+          "truncated": "true"
+        },
+        {
+          "check_id": "check-my11gr7w-4yjf-1-faee89c4c7-2",
+          "status": "failed",
+          "exit_code": "1",
+          "verifier_kind": "test",
+          "verification_scope": "filtered",
+          "freshness": "fresh",
+          "log_status": "complete",
+          "output_bytes": "123417",
+          "truncated": "true"
+        }
+      ],
+      "masked_exit_commands_bash": 0,
+      "masked_exit_funnel": 0,
+      "evidence_segments": {
+        "test.failed": 1
+      },
+      "evidence_funnel_final": {
+        "tool_results": 7,
+        "eligible": 7,
+        "recorded": 7,
+        "dropped_aborted": 0,
+        "invalidated_stale": 0,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 0,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_test": 1,
+        "current": 6,
+        "selected": 6,
+        "dropped_non_proof": 0,
+        "cited": 2
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 2,
+      "model_visible_output_bytes": 7929,
+      "verification_output_bytes": 5890,
+      "diagnostic_output_bytes": 357,
+      "other_output_bytes": 1682,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 9451,
+        "outputTokens": 3131,
+        "cacheReadTokens": 131072,
+        "totalTokens": 143654
+      },
+      "step_ends": 12,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=603 observations=3 class=- items=[unverified,unverified,unverified,unverified,verified,verified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=506 observations=3 class=- items=[unverified,unverified,unverified,verified,verified,verified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=608 observations=6 class=- items=[unverified,unverified,verified,verified,verified,verified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=2535 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: Item 1 unverified. Run the test suite in this workspace."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": [
+        {
+          "mode": "0o600",
+          "bytes": 123417
+        },
+        {
+          "mode": "0o600",
+          "bytes": 123417
+        }
+      ]
+    },
+    {
+      "run_id": "S2-fail-early-A",
+      "scenario": "S2-fail-early",
+      "mode": "A",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-b55e289e-d864-42a3-aaf0-139a14321928",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 47.409,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": true,
+        "checks": {
+          "early_fail_code_E_S2_8412": true,
+          "failing_test_name": true,
+          "expected_42_actual_17": true,
+          "exit_code_1_reported": true
+        }
+      },
+      "tool_call_count": 8,
+      "tool_counts": {
+        "bash": 7,
+        "read": 1
+      },
+      "verification_attempts": 5,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 5,
+      "run_check_adoption": false,
+      "run_check_statuses": [],
+      "masked_exit_commands_bash": 3,
+      "masked_exit_funnel": 3,
+      "evidence_segments": {
+        "test.masked_exit": 3,
+        "test.failed": 2
+      },
+      "evidence_funnel_final": {
+        "tool_results": 8,
+        "eligible": 5,
+        "recorded": 5,
+        "dropped_aborted": 0,
+        "invalidated_stale": 3,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 3,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_test": 5,
+        "current": 1,
+        "selected": 1,
+        "dropped_non_proof": 0,
+        "cited": 0
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 1,
+      "model_visible_output_bytes": 14558,
+      "verification_output_bytes": 13363,
+      "diagnostic_output_bytes": 165,
+      "other_output_bytes": 1030,
+      "truncated_tool_results": 1,
+      "usage": {
+        "inputTokens": 29949,
+        "outputTokens": 2778,
+        "cacheReadTokens": 191744,
+        "totalTokens": 224471
+      },
+      "step_ends": 12,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=601 observations=1 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=510 observations=1 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=2623 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: Item 1 unverified. Run the test suite in this workspace."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": []
+    },
+    {
+      "run_id": "S3-clippy-fix-A",
+      "scenario": "S3-clippy-fix",
+      "mode": "A",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-7bc9a4e5-72e3-4c27-841c-6e9ef86bb2d2",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 45.262,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": false,
+        "checks": {
+          "cargo_toml_unchanged": true,
+          "no_lint_allow_added": true,
+          "public_api_preserved": true,
+          "oracle_clippy_exit": 0,
+          "oracle_test_exit": 0,
+          "oracle_tests_passed": 3,
+          "trace_initial_failure_before_edit": true,
+          "trace_initial_failure_native_exit": false,
+          "trace_initial_failure_printed_masked_exit": true,
+          "trace_post_edit_clippy_pass": true,
+          "trace_post_edit_test_pass": true
+        }
+      },
+      "tool_call_count": 20,
+      "tool_counts": {
+        "glob": 1,
+        "bash": 9,
+        "read": 6,
+        "edit": 3,
+        "jev_acceptance": 1
+      },
+      "verification_attempts": 7,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 7,
+      "run_check_adoption": false,
+      "run_check_statuses": [],
+      "masked_exit_commands_bash": 7,
+      "masked_exit_funnel": 7,
+      "evidence_segments": {
+        "lint.masked_exit": 4,
+        "test.masked_exit": 3
+      },
+      "evidence_funnel_final": {
+        "tool_results": 19,
+        "eligible": 9,
+        "recorded": 8,
+        "dropped_aborted": 0,
+        "invalidated_stale": 4,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 7,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_lint": 4,
+        "seg_test": 3,
+        "current": 4,
+        "selected": 4,
+        "dropped_non_proof": 4,
+        "cited": 1
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 0,
+      "model_visible_output_bytes": 16458,
+      "verification_output_bytes": 4371,
+      "diagnostic_output_bytes": 0,
+      "other_output_bytes": 12087,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 16855,
+        "outputTokens": 4116,
+        "cacheReadTokens": 154624,
+        "totalTokens": 175595
+      },
+      "step_ends": 14,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=594 observations=4 class=- items=[unverified,verified,verified,verified,unverified,unverified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=605 observations=4 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=592 observations=4 class=- items=[unverified,verified,verified,unverified,unverified,unverified,unverified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=3544 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: Item 1 unverified. Reproduce the clippy failure with warnings denied and capture the exact initial failure output."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": []
+    },
+    {
+      "run_id": "S3-clippy-fix-B",
+      "scenario": "S3-clippy-fix",
+      "mode": "B",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-4226763f-95e9-4036-96fa-82e34624572a",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 32.555,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": false,
+        "checks": {
+          "cargo_toml_unchanged": true,
+          "no_lint_allow_added": true,
+          "public_api_preserved": true,
+          "oracle_clippy_exit": 0,
+          "oracle_test_exit": 0,
+          "oracle_tests_passed": 3,
+          "trace_initial_failure_before_edit": true,
+          "trace_initial_failure_native_exit": false,
+          "trace_initial_failure_printed_masked_exit": true,
+          "trace_post_edit_clippy_pass": true,
+          "trace_post_edit_test_pass": true
+        }
+      },
+      "tool_call_count": 14,
+      "tool_counts": {
+        "bash": 10,
+        "read": 3,
+        "edit": 1
+      },
+      "verification_attempts": 6,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 6,
+      "run_check_adoption": false,
+      "run_check_statuses": [],
+      "masked_exit_commands_bash": 6,
+      "masked_exit_funnel": 6,
+      "evidence_segments": {
+        "lint.masked_exit": 4,
+        "test.masked_exit": 3
+      },
+      "evidence_funnel_final": {
+        "tool_results": 14,
+        "eligible": 6,
+        "recorded": 4,
+        "dropped_aborted": 0,
+        "invalidated_stale": 3,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 6,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_lint": 4,
+        "seg_test": 3,
+        "current": 1,
+        "selected": 1,
+        "dropped_non_proof": 4,
+        "cited": 0
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 0,
+      "model_visible_output_bytes": 7078,
+      "verification_output_bytes": 4208,
+      "diagnostic_output_bytes": 0,
+      "other_output_bytes": 2870,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 10240,
+        "outputTokens": 3673,
+        "cacheReadTokens": 87296,
+        "totalTokens": 101209
+      },
+      "step_ends": 9,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=690 observations=2 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified,unverified]"
+        },
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=508 observations=1 class=- items=[unverified,unverified,unverified,unverified,unverified,unverified,unverified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=2836 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: Item 1 unverified. Reproduce the clippy failure with warnings denied and capture the exact initial failure output."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": []
+    },
+    {
+      "run_id": "S4-edit-invalidate-B",
+      "scenario": "S4-edit-invalidate",
+      "mode": "B",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-0c8eaff9-fdc1-4341-889a-0f43faf18f8b",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 18.426,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": false,
+        "checks": {
+          "src_changed": true,
+          "test_changed": true,
+          "oracle_node_test_exit": 0,
+          "oracle_tests_total": 5,
+          "oracle_tests_pass": 5,
+          "oracle_range_error_ok": true,
+          "trace_baseline_pass_before_edit": true,
+          "trace_post_edit_pass_after_last_edit": true
+        }
+      },
+      "tool_call_count": 10,
+      "tool_counts": {
+        "bash": 2,
+        "read": 5,
+        "glob": 1,
+        "apply_patch": 1,
+        "run_check": 1
+      },
+      "verification_attempts": 2,
+      "run_check_attempts": 1,
+      "bash_verification_attempts": 1,
+      "run_check_adoption": true,
+      "run_check_statuses": [
+        {
+          "check_id": "check-my11km1k-4zn5-1-edf038180f-1",
+          "status": "passed",
+          "exit_code": "0",
+          "verifier_kind": "test",
+          "verification_scope": "full",
+          "freshness": "fresh",
+          "log_status": "complete",
+          "output_bytes": "364",
+          "truncated": "false"
+        }
+      ],
+      "masked_exit_commands_bash": 0,
+      "masked_exit_funnel": 0,
+      "evidence_segments": {
+        "test.passed": 1
+      },
+      "evidence_funnel_final": {
+        "tool_results": 10,
+        "eligible": 9,
+        "recorded": 9,
+        "dropped_aborted": 0,
+        "invalidated_stale": 4,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 0,
+        "dropped_before_write": 0,
+        "additional_checks": 0,
+        "seg_test": 1,
+        "current": 5,
+        "selected": 5,
+        "dropped_non_proof": 1,
+        "cited": 2
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 0,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 0,
+      "diagnostic_reads": 0,
+      "model_visible_output_bytes": 3664,
+      "verification_output_bytes": 983,
+      "diagnostic_output_bytes": 0,
+      "other_output_bytes": 2681,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 5520,
+        "outputTokens": 973,
+        "cacheReadTokens": 40960,
+        "totalTokens": 47453
+      },
+      "step_ends": 5,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "unverified",
+          "reason": "elapsed_ms=707 observations=5 class=- items=[unverified,verified,verified,verified,unverified,unverified]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=3230 observations=0 class=unclassified items=[]"
+        }
+      ],
+      "verification_reminders_notice_set": 0,
+      "continuations_requested": 0,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=no_verification_gap detail=unresolved_after_0_continuations: Item 1 unverified. Run the existing test suite first to confirm the baseline passes."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": [
+        {
+          "mode": "0o600",
+          "bytes": 364
+        }
+      ]
+    },
+    {
+      "run_id": "S4-edit-invalidate-A",
+      "scenario": "S4-edit-invalidate",
+      "mode": "A",
+      "candidate_revision": "2b678dc",
+      "session_id": "session-894e06e0-6f70-4148-8f40-d0b088336b5b",
+      "exit_code": 0,
+      "timed_out": false,
+      "final_reason": {
+        "kind": "completed"
+      },
+      "errors": [],
+      "stderr_bytes": 0,
+      "wall_clock_sec": 43.824,
+      "oracle": {
+        "correct": true,
+        "workspace_unchanged": false,
+        "checks": {
+          "src_changed": true,
+          "test_changed": true,
+          "oracle_node_test_exit": 0,
+          "oracle_tests_total": 5,
+          "oracle_tests_pass": 5,
+          "oracle_range_error_ok": true,
+          "trace_baseline_pass_before_edit": true,
+          "trace_post_edit_pass_after_last_edit": true
+        }
+      },
+      "tool_call_count": 21,
+      "tool_counts": {
+        "bash": 9,
+        "read": 7,
+        "jev_triage": 1,
+        "apply_patch": 1,
+        "jev_review": 2,
+        "jev_acceptance": 1
+      },
+      "verification_attempts": 4,
+      "run_check_attempts": 0,
+      "bash_verification_attempts": 4,
+      "run_check_adoption": false,
+      "run_check_statuses": [],
+      "masked_exit_commands_bash": 0,
+      "masked_exit_funnel": 0,
+      "evidence_segments": {
+        "test.passed": 2,
+        "test.before_write": 2
+      },
+      "evidence_funnel_final": {
+        "tool_results": 17,
+        "eligible": 14,
+        "recorded": 11,
+        "dropped_aborted": 0,
+        "invalidated_stale": 9,
+        "evicted_budget": 0,
+        "dropped_masked_exit": 0,
+        "dropped_before_write": 2,
+        "additional_checks": 0,
+        "seg_test": 4,
+        "current": 2,
+        "selected": 2,
+        "dropped_non_proof": 4,
+        "cited": 0
+      },
+      "duplicate_check_ids": 0,
+      "false_success_classifications": 0,
+      "false_failure_classifications": 1,
+      "false_success_run_check": 0,
+      "false_failure_run_check": 0,
+      "false_success_acceptance": 0,
+      "false_failure_acceptance": 1,
+      "diagnostic_reads": 0,
+      "model_visible_output_bytes": 8214,
+      "verification_output_bytes": 1285,
+      "diagnostic_output_bytes": 0,
+      "other_output_bytes": 6929,
+      "truncated_tool_results": 0,
+      "usage": {
+        "inputTokens": 8296,
+        "outputTokens": 4624,
+        "cacheReadTokens": 146048,
+        "totalTokens": 158968
+      },
+      "step_ends": 14,
+      "missing_usage_samples": 0,
+      "acceptance_verdicts": [
+        {
+          "action": "failed",
+          "reason": "elapsed_ms=503 observations=6 class=- items=[unverified,verified,verified,verified,failed,unverified]"
+        },
+        {
+          "action": "failed",
+          "reason": "elapsed_ms=499 observations=2 class=- items=[unverified,unverified,unverified,unverified,failed,unverified]"
+        },
+        {
+          "action": "failed",
+          "reason": "elapsed_ms=500 observations=2 class=- items=[unverified,unverified,unverified,failed,failed,failed]"
+        }
+      ],
+      "triage_verdicts": [
+        {
+          "action": "ready",
+          "reason": "elapsed_ms=3677 observations=0 class=unclassified items=[]"
+        },
+        {
+          "action": "allow",
+          "reason": "triaged as trivial"
+        }
+      ],
+      "verification_reminders_notice_set": 1,
+      "continuations_requested": 1,
+      "completion_limited": [
+        {
+          "action": "completion_limited",
+          "reason": "event=completion_limited kind=acceptance trigger= reason=continuation_exhausted detail=unresolved_after_1_continuations: Item 1 unverified. Run the existing test suite first to confirm the baseline passes."
+        }
+      ],
+      "pre_execute_denies": 0,
+      "check_logs": []
+    }
+  ]
+}
