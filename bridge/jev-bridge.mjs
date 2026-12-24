@@ -431,8 +431,12 @@ export function apply(ctx, config) {
     };
     // Structured checks are part of every workflow profile: they are
     // registered unconditionally so the first model request already sees
-    // run_check/read_check_log before any /jev/config response.
-    for (const definition of [checkRuntime.runCheckTool, checkRuntime.readCheckLogTool]) {
+    // run_check/read_check_log/jev_goals before any /jev/config response.
+    for (const definition of [
+      checkRuntime.runCheckTool,
+      checkRuntime.readCheckLogTool,
+      goalsTool(base, controlToken, diagnostics),
+    ]) {
       if (!definition || !definition.name || registration.names.has(definition.name)) continue;
       try {
         ctx.tools.register(definition);
@@ -501,7 +505,10 @@ export function apply(ctx, config) {
         }
       }
     }
-    const done = diagnostics.finish(agent).finally(() => diagnostics.flush(agent));
+    const done = diagnostics.finish(agent).finally(() => {
+      diagnostics.shadowGoals?.(agent);
+      return diagnostics.flush(agent);
+    });
     // Experimental review must finish its bounded verdict before the driver
     // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
     if (diagnostics.experimental()) return done;
@@ -1643,6 +1650,125 @@ function reaimTool(base) {
     },
     ["ok", "stage", "pinned_prompt"],
   );
+}
+
+function goalsTool(base, controlToken, diagnostics) {
+  return {
+    name: "jev_goals",
+    description: "Read current out-of-context task obligations, statuses, and unverified assumptions from local jev-proxy (read-only, 0 LLM calls).",
+    parameters: {
+      type: "object",
+      properties: {
+        full: { type: "boolean" },
+        since_revision: { type: "integer" },
+        since_hash: { type: "string" },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: "object",
+        properties: {
+          contract_revision: { type: "integer" },
+          contract_source: { type: "string" },
+          workspace_revision: { type: "integer" },
+          total: { type: "integer" },
+          satisfied: { type: "integer" },
+          proof_status: { type: "string" },
+          report_status: { type: "string" },
+          status: { type: "string" },
+          delta: { type: "boolean" },
+          unchanged: { type: "boolean" },
+          snapshot_hash: { type: "string" },
+          remaining: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                status: { type: "string" },
+                reason: { type: "string" },
+                blocking: { type: "boolean" },
+                invalidated_by: { type: "string" },
+              },
+              additionalProperties: false,
+            },
+          },
+          assumptions: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                claim: { type: "string" },
+                status: { type: "string" },
+                reason: { type: "string" },
+                affects_obligations: { type: "array", items: { type: "string" } },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        return [{ type: "text", text: JSON.stringify(value) }];
+      },
+    },
+    async execute(args, run) {
+      const fallback = {
+        contract_revision: 0, contract_source: "none", workspace_revision: 0,
+        total: 0, satisfied: 0, proof_status: "unavailable", report_status: "not_applicable",
+        status: "unavailable", delta: false, unchanged: false, snapshot_hash: "",
+        remaining: [], assumptions: [],
+      };
+      if (!base) return fallback;
+      const agent = run?.agent;
+      const reqCtx = diagnostics?.goalsRequestContext?.(agent);
+      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(agent) || {}), "x-jev-contract-role": "worker" };
+      if (controlToken) headers["x-jev-control-token"] = controlToken;
+      const payload = { full: args?.full === true };
+      const taskId = reqCtx?.taskId || "";
+      if (taskId) payload.task_id = taskId;
+      if (Number.isInteger(args?.since_revision) && args.since_revision >= 0) payload.since_revision = args.since_revision;
+      if (typeof args?.since_hash === "string" && args.since_hash.trim()) payload.since_hash = args.since_hash.trim().slice(0, 128);
+      const res = await postJsonResult(base, "/jev/goals", payload, TIMEOUT_MS, headers);
+      if (!res.ok || !res.data || typeof res.data !== "object") return fallback;
+      const d = res.data;
+      const out = {
+        contract_revision: Number.isInteger(d.contract_revision) ? d.contract_revision : 0,
+        contract_source: String(d.contract_source || "none"),
+        workspace_revision: Number.isInteger(d.workspace_revision) ? d.workspace_revision : 0,
+        total: Number.isInteger(d.total) ? d.total : 0,
+        satisfied: Number.isInteger(d.satisfied) ? d.satisfied : 0,
+        proof_status: String(d.proof_status || "incomplete"),
+        report_status: String(d.report_status || "not_applicable"),
+        status: String(d.status || "incomplete"),
+        delta: d.delta === true,
+        unchanged: d.unchanged === true,
+        snapshot_hash: String(d.snapshot_hash || ""),
+        remaining: (Array.isArray(d.remaining) ? d.remaining : []).map((g) => ({
+          id: String(g?.id || ""), status: String(g?.status || "unresolved"),
+          reason: String(g?.reason || ""), blocking: g?.blocking === true,
+          invalidated_by: typeof g?.invalidated_by === "string" ? g.invalidated_by : "",
+        })),
+        assumptions: (Array.isArray(d.assumptions) ? d.assumptions : []).map((a) => ({
+          id: String(a?.id || ""), claim: String(a?.claim || ""),
+          status: String(a?.status || "unverified"), reason: String(a?.reason || ""),
+          affects_obligations: Array.isArray(a?.affects_obligations) ? a.affects_obligations.map(String) : [],
+        })),
+      };
+      if (!out.delta && reqCtx?.taskRef) {
+        diagnostics?.cacheGoals?.(agent, out, {
+          taskRef: reqCtx.taskRef,
+          taskId,
+          responseTaskId: typeof d.task_id === "string" ? d.task_id : "",
+        });
+      }
+      return out;
+    },
+  };
 }
 
 function consultTool(base) {
@@ -5563,13 +5689,19 @@ function taskDiagnostics(registration) {
       diagnosticId: id, kind, trigger,
       reason: `evidence=${selected.length}`,
     });
+    const metaObj = sessionMetadata();
+    if (task.taskId || task.goal) {
+      metaObj.task_id = task.taskId || (task.taskId = createHash("sha256")
+        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .digest("hex").slice(0, 16));
+    }
     const body = {
       kind, goal: task.goal, partial_goal: task.partial,
       requirements: task.requirements, plan: task.plan,
       evidence: wireEntries,
       context: diagnosticText(context, 4000), items,
       diagnostic_id: id,
-      metadata: sessionMetadata(),
+      metadata: metaObj,
     };
     if (experimental) {
       body.experimental_review = true;
@@ -6553,7 +6685,54 @@ function taskDiagnostics(registration) {
           status: String(entry.status || "unverified"),
         })),
         openChecks,
+        goals: task.lastFullGoals || null,
       };
+    },
+    goalsRequestContext(subject) {
+      const task = tasks.get(key(subject));
+      if (!task || task.cancelled) return null;
+      const taskId = task.taskId || (task.taskId = createHash("sha256")
+        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .digest("hex").slice(0, 16));
+      return { taskRef: task, taskId, headers: task.headers || null };
+    },
+    taskIdOf(agent) {
+      const task = tasks.get(key(agent));
+      if (!task || task.cancelled) return "";
+      return task.taskId || (task.taskId = createHash("sha256")
+        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .digest("hex").slice(0, 16));
+    },
+    cacheGoals(agent, snapshot, expected = {}) {
+      const task = tasks.get(key(agent));
+      if (!task || task.cancelled || !snapshot || snapshot.delta === true) return;
+      if (expected.taskRef && task !== expected.taskRef) return;
+      if (expected.taskId && task.taskId && task.taskId !== expected.taskId) return;
+      const respTaskId = typeof expected.responseTaskId === "string"
+        ? expected.responseTaskId
+        : (typeof snapshot.task_id === "string" ? snapshot.task_id : "");
+      if (respTaskId && task.taskId && respTaskId !== task.taskId) return;
+      task.lastFullGoals = snapshot;
+    },
+    shadowGoals(agent) {
+      const task = tasks.get(key(agent));
+      if (!task || task.cancelled || !registration.base) return;
+      const headers = { ...(task.headers || {}), "x-jev-contract-role": "worker" };
+      const taskId = task.taskId || (task.taskId = createHash("sha256")
+        .update(`${task.headers?.["x-jev-session"] || ""}\0${task.headers?.["x-jev-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+        .digest("hex").slice(0, 16));
+      postJsonResult(registration.base, "/jev/goals", { task_id: taskId, full: false }, 500, headers)
+        .then((res) => {
+          if (!res.ok || !res.data || task.cancelled || tasks.get(key(agent)) !== task) return;
+          if (res.data.task_id && res.data.task_id !== taskId) return;
+          if (!res.data.delta) task.lastFullGoals = res.data;
+          trace(task, "shadow_goals", {
+            diagnosticId: task.lastDiagnosticId, kind: "shadow_goals", trigger: "turn_stopping",
+            reason: String(res.data.status || "incomplete"),
+            detail: `contract_rev=${res.data.contract_revision ?? 0} proof=${res.data.proof_status || "-"} unresolved=${Array.isArray(res.data.remaining) ? res.data.remaining.length : -1}`,
+          });
+        })
+        .catch(() => {});
     },
     control(agent, command) {
       if (!agent) return;
@@ -6756,7 +6935,7 @@ function prioritizedRequirements(raw, verdict = null) {
  * Build the post-compaction anchor from the active diagnostics task (when
  * present) and the bridge's independent per-session observations.
  */
-export function buildCompactionAnchor({ compactionId = "", task = null, local = null } = {}) {
+export function buildCompactionAnchor({ compactionId = "", task = null, local = null, goals = null } = {}) {
   const clean = (value, bytes) => diagnosticText(String(value ?? ""), bytes);
   const flat = (value, bytes) => clean(String(value ?? "").replace(/\s+/g, " ").trim(), bytes);
   const goal = flat(task?.goal || local?.goal || "", 420);
@@ -6830,11 +7009,33 @@ export function buildCompactionAnchor({ compactionId = "", task = null, local = 
     if (!label) return "";
     return `- ${status}: ${label}${feedback ? ` — ${feedback}` : ""}`;
   }).filter(Boolean);
+  const fullGoals = goals && goals.delta !== true ? goals : (task?.goals && task.goals.delta !== true ? task.goals : null);
+  const rawRemaining = (Array.isArray(fullGoals?.remaining) ? fullGoals.remaining : []).map((g) => {
+    const id = flat(g?.id || "", 48);
+    const reason = flat(g?.reason || "unresolved", 36);
+    const inv = g?.invalidated_by ? ` invalidated_by=${flat(g.invalidated_by, 32)}` : "";
+    return id ? `- [${g?.blocking ? "blocking" : "report"}] ${id}: ${reason}${inv}` : "";
+  }).filter(Boolean);
+  const goalRemainingLines = rawRemaining.length > 10
+    ? [...rawRemaining.slice(0, 10), `- (+${rawRemaining.length - 10} more open obligations)`]
+    : rawRemaining;
+  const rawAssumptions = (Array.isArray(fullGoals?.assumptions) ? fullGoals.assumptions : []).map((a) => {
+    const id = flat(a?.id || "", 36);
+    const claim = flat(a?.claim || "", 90);
+    const affects = Array.isArray(a?.affects_obligations) && a.affects_obligations.length
+      ? ` affects=${flat(a.affects_obligations.join(","), 64)}` : "";
+    return id || claim ? `- ${id}: ${claim}${affects}` : "";
+  }).filter(Boolean);
+  const goalAssumptionLines = rawAssumptions.length > 5
+    ? [...rawAssumptions.slice(0, 5), `- (+${rawAssumptions.length - 5} more active assumptions)`]
+    : rawAssumptions;
   const lines = [
     `[jev] Post-compaction anchor (compaction ${flat(compactionId || "unknown", 80)}). The summary above is background; resume from the current workspace, re-read files before editing, and do not repeat dead ends without new evidence.`,
     `Goal${partial ? " (partial)" : ""}: ${goal || "(not captured)"}`,
     "Obligations:",
     ...(requirementLines.length ? requirementLines : ["- (none recorded)"]),
+    ...(goalRemainingLines.length ? [`Open obligations (full snapshot rev=${fullGoals.contract_revision ?? 0}):`, ...goalRemainingLines] : []),
+    ...(goalAssumptionLines.length ? ["Active assumptions:", ...goalAssumptionLines] : []),
     "Plan:",
     ...(planLines.length ? planLines : ["- (none recorded)"]),
     "Confirmed evidence (current workspace):",
@@ -7205,16 +7406,39 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
         },
       });
     }
-    const { text, counts } = buildCompactionAnchor({ compactionId, task, local: state });
+    const { text, counts } = buildCompactionAnchor({ compactionId, task, local: state, goals: task?.goals || null });
     const bytes = Buffer.byteLength(text, "utf8");
-    state.pendingAnchor = {
+    const pending = {
       compactionId,
       endSeq,
+      taskSnapshot: task,
       text,
       bytes,
       counts: { ...counts, bytes },
       queuedAt: Date.now(),
+      goalsPromise: null,
     };
+    if (registration.base) {
+      const reqCtx = diagnostics?.goalsRequestContext?.(session);
+      const headers = { ...(reqCtx?.headers || scopeHeadersFromAgent(session) || {}), "x-jev-contract-role": "worker" };
+      if (controlToken) headers["x-jev-control-token"] = controlToken;
+      const payload = { full: true };
+      const taskId = reqCtx?.taskId || "";
+      if (taskId) payload.task_id = taskId;
+      pending.goalsPromise = postJsonResult(registration.base, "/jev/goals", payload, 500, headers)
+        .then((res) => {
+          if (!res.ok || !res.data || res.data.delta === true) return null;
+          if (taskId && res.data.task_id && res.data.task_id !== taskId) return null;
+          diagnostics?.cacheGoals?.(session, res.data, {
+            taskRef: reqCtx?.taskRef,
+            taskId,
+            responseTaskId: typeof res.data.task_id === "string" ? res.data.task_id : "",
+          });
+          return res.data;
+        })
+        .catch(() => null);
+    }
+    state.pendingAnchor = pending;
   }
 
   function observeEvent(session, event) {
@@ -7409,11 +7633,7 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     if (!state.active) flushPruneOnly(session, state, "next_event");
   }
 
-  function deliver(agent, step) {
-    if (!agent || !step || step.kind !== "enter") return step;
-    const state = stateFor(agent);
-    const pending = state?.pendingAnchor;
-    if (!state || !pending) return step;
+  function emitAndAttachAnchor(agent, state, pending, step) {
     state.pendingAnchor = null;
     const notice = compactionAnchorNotice(pending.text);
     emit(agent, state, "compaction_anchor", {
@@ -7430,6 +7650,31 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     });
     const messages = Array.isArray(step.messages) ? [...step.messages, notice] : [notice];
     return { ...step, messages };
+  }
+
+  function deliver(agent, step) {
+    if (!agent || !step || step.kind !== "enter") return step;
+    const state = stateFor(agent);
+    const pending = state?.pendingAnchor;
+    if (!state || !pending) return step;
+    if (pending.goalsPromise) {
+      return pending.goalsPromise.then((goals) => {
+        if (state.pendingAnchor !== pending) return step;
+        if (goals) {
+          const rebuilt = buildCompactionAnchor({
+            compactionId: pending.compactionId,
+            task: pending.taskSnapshot,
+            local: state,
+            goals,
+          });
+          pending.text = rebuilt.text;
+          pending.bytes = Buffer.byteLength(rebuilt.text, "utf8");
+          pending.counts = { ...rebuilt.counts, bytes: pending.bytes };
+        }
+        return emitAndAttachAnchor(agent, state, pending, step);
+      });
+    }
+    return emitAndAttachAnchor(agent, state, pending, step);
   }
 
   function dispose(agent) {

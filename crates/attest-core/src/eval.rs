@@ -790,6 +790,7 @@ fn evaluate_log_fact(
         };
         if parent.conflicted_replay
             || !parent.record.proof_eligible
+            || !parent.record.verification_scope.is_proof_scope()
             || !check_authorization_ok(&parent.record)
             || parent.record.cleanup_incomplete
         {
@@ -798,29 +799,32 @@ fn evaluate_log_fact(
         let parent_ok =
             check_admissible_for_phase(&parent.record, obligation.phase, workspace, mutated)
                 .is_ok();
-        let rev_ok = match obligation.phase {
-            Phase::Baseline | Phase::PreEdit => {
-                log.freshness != Freshness::Unknown
-                    && if let Some(m) = workspace.first_mutation_revision {
-                        log.revision
-                            .is_some_and(|r| r < m && r <= workspace.current_revision)
-                    } else {
-                        !mutated && log.revision == Some(0)
-                    }
-            }
-            Phase::PostEdit => {
-                log.freshness == Freshness::Fresh
-                    && log.revision == Some(workspace.current_revision)
-            }
-            Phase::Any => {
-                if mutated || workspace.current_revision > 0 {
+        let bound_to_parent =
+            log.revision.is_some() && log.revision == parent.record.workspace_revision;
+        let rev_ok = bound_to_parent
+            && match obligation.phase {
+                Phase::Baseline | Phase::PreEdit => {
+                    log.freshness != Freshness::Unknown
+                        && if let Some(m) = workspace.first_mutation_revision {
+                            log.revision
+                                .is_some_and(|r| r < m && r <= workspace.current_revision)
+                        } else {
+                            !mutated && log.revision == Some(0)
+                        }
+                }
+                Phase::PostEdit => {
                     log.freshness == Freshness::Fresh
                         && log.revision == Some(workspace.current_revision)
-                } else {
-                    log.freshness == Freshness::Fresh && log.revision == Some(0)
                 }
-            }
-        };
+                Phase::Any => {
+                    if mutated || workspace.current_revision > 0 {
+                        log.freshness == Freshness::Fresh
+                            && log.revision == Some(workspace.current_revision)
+                    } else {
+                        log.freshness == Freshness::Fresh && log.revision == Some(0)
+                    }
+                }
+            };
         if parent_ok && rev_ok {
             if !log.evidence_id.trim().is_empty() {
                 matched_ids.insert(log.evidence_id.clone());
@@ -834,6 +838,7 @@ fn evaluate_log_fact(
         for c in checks {
             if c.conflicted_replay
                 || !c.record.proof_eligible
+                || !c.record.verification_scope.is_proof_scope()
                 || !check_authorization_ok(&c.record)
                 || c.record.cleanup_incomplete
                 || !c.record.output_tail.contains(needle)
@@ -887,6 +892,7 @@ fn evaluate_semantic_review(
     obligation: &Obligation,
     reviews: &[ReviewRecord],
     workspace: &WorkspaceSnapshot,
+    mutated: bool,
 ) -> EvalOutcome {
     let mut matching: Vec<&ReviewRecord> = reviews
         .iter()
@@ -909,17 +915,37 @@ fn evaluate_semantic_review(
         );
     }
 
+    let phase_ok = |evaluated_revision: u64| -> bool {
+        match obligation.phase {
+            Phase::Baseline | Phase::PreEdit => {
+                if evaluated_revision > workspace.current_revision {
+                    return false;
+                }
+                if let Some(first_mut) = workspace.first_mutation_revision {
+                    evaluated_revision < first_mut
+                } else {
+                    !mutated && evaluated_revision == 0
+                }
+            }
+            Phase::PostEdit => {
+                (mutated || workspace.current_revision > 0)
+                    && evaluated_revision == workspace.current_revision
+            }
+            Phase::Any => evaluated_revision == workspace.current_revision,
+        }
+    };
+
     let mut current: Vec<&ReviewRecord> = matching
         .into_iter()
-        .filter(|r| r.evaluated_revision == workspace.current_revision)
+        .filter(|r| phase_ok(r.evaluated_revision))
         .collect();
     if current.is_empty() {
         return EvalOutcome::err(
             obligation,
             UnresolvedReason::ReviewStale,
             format!(
-                "reviews did not evaluate current_revision={}",
-                workspace.current_revision
+                "reviews do not match phase {:?} at current_revision={}",
+                obligation.phase, workspace.current_revision
             ),
         );
     }
@@ -1168,7 +1194,7 @@ pub fn evaluate(
                 require_in_report,
             } => evaluate_log_fact(obligation, needle, *require_in_report, &log_ctx),
             ObligationKind::SemanticReview { .. } => {
-                evaluate_semantic_review(contract, obligation, reviews, workspace)
+                evaluate_semantic_review(contract, obligation, reviews, workspace, mutated)
             }
             ObligationKind::ReportConsistency { required_facts } => evaluate_report_consistency(
                 obligation,

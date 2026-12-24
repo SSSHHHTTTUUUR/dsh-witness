@@ -83,11 +83,11 @@ pub(crate) struct Evidence {
 #[derive(Deserialize, Serialize, Clone)]
 pub(crate) struct RequirementSpec {
     #[serde(default)]
-    id: String,
+    pub(crate) id: String,
     #[serde(default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    text: String,
+    pub(crate) text: String,
     #[serde(default)]
     members: Vec<String>,
     #[serde(default)]
@@ -132,7 +132,7 @@ pub(crate) fn scrub(s: &str) -> String {
     static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)(?:[\w.-]*(?:api[_-]?key|token|password|secret|authorization|cookie)\b\\?["']?\s*[:=]\s*[^\r\n]+"#,
-            r"|https?://[^/\s]+@|(?:gh[pousr]_|github_pat_|AKIA)[a-z0-9_]{12,}",
+            r"|https?://[^/\s]+@|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-|glpat-)[a-z0-9_-]{6,}",
             r"|(?s:-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)))",
         ))
         .expect("static diagnostic redaction pattern")
@@ -191,6 +191,22 @@ impl Input {
 
     pub(crate) fn observations(&self) -> usize {
         self.evidence.len()
+    }
+
+    pub(crate) fn goal(&self) -> &str {
+        &self.goal
+    }
+
+    pub(crate) fn requirements(&self) -> &[String] {
+        &self.requirements
+    }
+
+    pub(crate) fn requirement_specs(&self) -> &[RequirementSpec] {
+        &self.requirement_specs
+    }
+
+    pub(crate) fn evidence(&self) -> &[Evidence] {
+        &self.evidence
     }
 
     pub(crate) fn parse(value: Value) -> Result<Self, String> {

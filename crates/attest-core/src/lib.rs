@@ -11,3 +11,4 @@ mod workspace;
 
 pub use eval::evaluate;
 pub use model::*;
+pub use workspace::{validate_forbidden_pattern, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS};

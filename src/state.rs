@@ -911,6 +911,9 @@ pub fn redact(input: &str) -> String {
 }
 
 fn secret_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
     let rest = &bytes[i..];
     if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"sk-") {
         let mut n = 3;

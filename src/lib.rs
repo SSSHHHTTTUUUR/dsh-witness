@@ -9,6 +9,7 @@ mod config;
 mod diagnostics;
 mod egress;
 mod enforce;
+mod goals;
 mod http;
 mod judge;
 mod policy;

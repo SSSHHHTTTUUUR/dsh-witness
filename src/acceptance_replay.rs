@@ -8,7 +8,9 @@
 //! on the wire and are not reconstructed from `proof_eligible` or `reason`;
 //! missing values fail closed.
 //!
-//! Not wired into live `/jev/diagnose` or HTTP handlers (Stage 2B scope).
+//! Shared wire adapter converting Stage 1 `diagnostics::Evidence` payloads
+//! into pure `attest_core::EvidenceStore` inputs for offline replay and
+//! Stage 2B shadow evaluation.
 
 use crate::diagnostics::Evidence;
 use attest_core::{
@@ -83,6 +85,24 @@ pub fn evidence_store_from_wire(
     report_text: Option<String>,
     assumptions: Vec<Assumption>,
 ) -> Result<EvidenceStore, String> {
+    let mut entries = Vec::with_capacity(wire_evidence.len());
+    for raw in wire_evidence {
+        let entry: Evidence = serde_json::from_value(raw.clone())
+            .map_err(|err| format!("invalid Stage 1 wire evidence: {err}"))?;
+        entries.push(entry);
+    }
+    evidence_store_from_diagnostics(&entries, task_id, session_id, report_text, assumptions)
+}
+
+/// Shared converter used by both offline replay (`evidence_store_from_wire`)
+/// and Stage 2B shadow evaluation in `/jev/diagnose`.
+pub(crate) fn evidence_store_from_diagnostics(
+    entries: &[Evidence],
+    task_id: &str,
+    session_id: &str,
+    report_text: Option<String>,
+    assumptions: Vec<Assumption>,
+) -> Result<EvidenceStore, String> {
     let mut store = EvidenceStore {
         report_text,
         assumptions,
@@ -90,9 +110,7 @@ pub fn evidence_store_from_wire(
     };
     let mut seen_ids = BTreeSet::new();
 
-    for raw in wire_evidence {
-        let entry: Evidence = serde_json::from_value(raw.clone())
-            .map_err(|err| format!("invalid Stage 1 wire evidence: {err}"))?;
+    for entry in entries {
         if entry.id.trim().is_empty()
             || entry.tool.trim().is_empty()
             || entry.text.trim().is_empty()
@@ -165,7 +183,7 @@ pub fn evidence_store_from_wire(
                         .is_some_and(|a| a.trim().eq_ignore_ascii_case("allowed"))
                     && !cleanup_incomplete;
                 store.checks.push(CheckRecord {
-                    evidence_id: entry.id,
+                    evidence_id: entry.id.clone(),
                     check_id: check.check_id.clone().unwrap_or_default(),
                     task_id: task_id.to_string(),
                     session_id: session_id.to_string(),
@@ -187,7 +205,7 @@ pub fn evidence_store_from_wire(
                     start_revision: check.start_revision,
                     end_revision: check.end_revision,
                     workspace_revision: check.workspace_revision,
-                    output_tail: entry.output_tail.unwrap_or_default(),
+                    output_tail: entry.output_tail.clone().unwrap_or_default(),
                     cleanup_incomplete,
                     check_seq: check.check_seq,
                     authorization,
@@ -195,11 +213,11 @@ pub fn evidence_store_from_wire(
                 continue;
             }
             store.unstructured.push(UnstructuredRecord {
-                evidence_id: entry.id,
-                tool: entry.tool,
+                evidence_id: entry.id.clone(),
+                tool: entry.tool.clone(),
                 task_id: task_id.to_string(),
                 session_id: session_id.to_string(),
-                text: entry.text,
+                text: entry.text.clone(),
                 revision: parse_revision(entry.revision.as_deref()),
             });
             continue;
@@ -224,15 +242,15 @@ pub fn evidence_store_from_wire(
             let freshness = if !log_ok || scope_mutation {
                 Freshness::Unknown
             } else {
-                log_read_freshness(&entry)
+                log_read_freshness(entry)
             };
             let revision = parse_revision(entry.revision.as_deref());
             store.log_reads.push(LogReadRecord {
-                evidence_id: entry.id,
+                evidence_id: entry.id.clone(),
                 check_id,
                 task_id: task_id.to_string(),
                 session_id: session_id.to_string(),
-                excerpt: entry.excerpt.unwrap_or_default(),
+                excerpt: entry.excerpt.clone().unwrap_or_default(),
                 revision,
                 freshness,
             });
@@ -241,22 +259,22 @@ pub fn evidence_store_from_wire(
 
         if is_edit_tool(&tool_lower) || scope_kind == Some("workspace_change") || scope_mutation {
             store.edit_summaries.push(EditSummaryRecord {
-                evidence_id: entry.id,
+                evidence_id: entry.id.clone(),
                 task_id: task_id.to_string(),
                 session_id: session_id.to_string(),
-                changed_files: entry.changed_files.unwrap_or_default(),
-                excerpt: entry.excerpt.unwrap_or_default(),
+                changed_files: entry.changed_files.clone().unwrap_or_default(),
+                excerpt: entry.excerpt.clone().unwrap_or_default(),
                 revision: parse_revision(entry.revision.as_deref()),
             });
             continue;
         }
 
         store.unstructured.push(UnstructuredRecord {
-            evidence_id: entry.id,
-            tool: entry.tool,
+            evidence_id: entry.id.clone(),
+            tool: entry.tool.clone(),
             task_id: task_id.to_string(),
             session_id: session_id.to_string(),
-            text: entry.text,
+            text: entry.text.clone(),
             revision: parse_revision(entry.revision.as_deref()),
         });
     }

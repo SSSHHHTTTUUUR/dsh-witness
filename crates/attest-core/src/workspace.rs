@@ -5,8 +5,31 @@ use crate::model::{
     scope_ids_match, Conflict, ConflictKind, Contract, EditSummaryRecord, Obligation, TaskMode,
     UnresolvedGoal, UnresolvedReason, WorkspaceSnapshot,
 };
-use regex::Regex;
+use regex::RegexBuilder;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_ALLOWED_PATHS: usize = 64;
+pub const MAX_FORBIDDEN_PATTERNS: usize = 32;
+const MAX_FORBIDDEN_PATTERN_BYTES: usize = 512;
+const MAX_FORBIDDEN_REGEX_SIZE: usize = 64 * 1024;
+const MAX_FORBIDDEN_DFA_SIZE: usize = 64 * 1024;
+
+fn compile_forbidden_pattern(pattern: &str) -> Result<regex::Regex, String> {
+    if pattern.len() > MAX_FORBIDDEN_PATTERN_BYTES {
+        return Err(format!(
+            "oversized forbidden_diff_pattern regex (>{MAX_FORBIDDEN_PATTERN_BYTES} bytes)"
+        ));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_FORBIDDEN_REGEX_SIZE)
+        .dfa_size_limit(MAX_FORBIDDEN_DFA_SIZE)
+        .build()
+        .map_err(|_| format!("invalid or oversized forbidden_diff_pattern regex: {pattern}"))
+}
+
+pub fn validate_forbidden_pattern(pattern: &str) -> Result<(), String> {
+    compile_forbidden_pattern(pattern).map(|_| ())
+}
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
@@ -246,7 +269,31 @@ pub(crate) fn evaluate_diff_scope(
         }
     }
 
-    if !forbidden_diff_patterns.is_empty() && !normalized_paths.is_empty() {
+    if allowed_paths.len() > MAX_ALLOWED_PATHS {
+        return EvalOutcome::err(
+            obligation,
+            UnresolvedReason::PolicyViolation,
+            format!("too many allowed_paths entries (>{MAX_ALLOWED_PATHS})"),
+        );
+    }
+    if forbidden_diff_patterns.len() > MAX_FORBIDDEN_PATTERNS {
+        return EvalOutcome::err(
+            obligation,
+            UnresolvedReason::PolicyViolation,
+            format!("too many forbidden_diff_patterns entries (>{MAX_FORBIDDEN_PATTERNS})"),
+        );
+    }
+    let mut compiled_patterns = Vec::with_capacity(forbidden_diff_patterns.len());
+    for pattern in forbidden_diff_patterns {
+        match compile_forbidden_pattern(pattern) {
+            Ok(re) => compiled_patterns.push((pattern.as_str(), re)),
+            Err(msg) => {
+                return EvalOutcome::err(obligation, UnresolvedReason::PolicyViolation, msg);
+            }
+        }
+    }
+
+    if !compiled_patterns.is_empty() && !normalized_paths.is_empty() {
         let mut ws_excerpts_by_path: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for d in &workspace.diff_excerpts {
             if d.excerpt.trim().is_empty() {
@@ -286,14 +333,7 @@ pub(crate) fn evaluate_diff_scope(
             }
         }
 
-        for pattern in forbidden_diff_patterns {
-            let Ok(re) = Regex::new(pattern) else {
-                return EvalOutcome::err(
-                    obligation,
-                    UnresolvedReason::PolicyViolation,
-                    format!("invalid forbidden_diff_pattern regex: {pattern}"),
-                );
-            };
+        for (pattern, re) in &compiled_patterns {
             for (path, texts) in &all_excerpts_by_path {
                 for text in texts {
                     if re.is_match(text) {

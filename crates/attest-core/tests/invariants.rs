@@ -9,7 +9,7 @@ use attest_core::{
     EditSummaryRecord, EvidencePhase, EvidenceStore, FileDiffExcerpt, Freshness, GoalId,
     LogReadRecord, Obligation, ObligationKind, ObligationOrigin, Phase, ProofStatus, ReportStatus,
     RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind, TaskMode, UnresolvedReason,
-    VerificationScope, WorkspaceSnapshot,
+    VerificationScope, WorkspaceSnapshot, MAX_FORBIDDEN_PATTERNS,
 };
 
 struct Rng(u64);
@@ -1406,4 +1406,384 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
         .contradictions
         .iter()
         .any(|c| c.kind == ConflictKind::ConflictingCheckReplay));
+}
+
+#[test]
+fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
+    // 1. Oversized / invalid / DFA-explosive forbidden_diff_patterns fail closed.
+    let ws = WorkspaceSnapshot {
+        current_revision: 1,
+        first_mutation_revision: Some(1),
+        has_git: true,
+        baseline_digest: None,
+        current_digest: None,
+        changed_files: vec!["src/lib.rs".into()],
+        diff_excerpts: vec![FileDiffExcerpt {
+            path: "src/lib.rs".into(),
+            excerpt: "+ ok".into(),
+        }],
+    };
+    for bad_pat in [
+        format!("a{}", "b".repeat(520)),
+        "[unclosed".to_string(),
+        "(a{100}){100}".to_string(),
+    ] {
+        let contract = base_contract(
+            TaskMode::Fix,
+            vec![Obligation {
+                id: "scope".into(),
+                origin: ObligationOrigin::ProjectPolicy,
+                blocking: true,
+                phase: Phase::PostEdit,
+                kind: ObligationKind::WorkspaceDiffScope {
+                    allowed_paths: vec!["src/lib.rs".into()],
+                    forbidden_diff_patterns: vec![bad_pat.clone()],
+                },
+            }],
+        );
+        let v = evaluate(&contract, &EvidenceStore::default(), &ws, &[]);
+        assert_eq!(v.status, AcceptanceStatus::Rejected, "pattern={bad_pat}");
+        assert!(v
+            .unresolved
+            .iter()
+            .any(|u| u.reason == UnresolvedReason::PolicyViolation));
+    }
+
+    // 2. SemanticReview enforces obligation.phase (PreEdit vs PostEdit).
+    let pre_sem_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "sem-pre".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PreEdit,
+            kind: ObligationKind::SemanticReview {
+                claim: "baseline issue confirmed".into(),
+            },
+        }],
+    );
+    let rev1_review = vec![ReviewRecord {
+        obligation_id: "sem-pre".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        reviewer_kind: ReviewerKind::Jev,
+        evaluated_revision: 1,
+        verdict: ReviewVerdict::Pass,
+        reason: "ok".into(),
+        blockers: vec![],
+    }];
+    let v_pre_bad = evaluate(
+        &pre_sem_contract,
+        &EvidenceStore::default(),
+        &ws,
+        &rev1_review,
+    );
+    assert_eq!(v_pre_bad.status, AcceptanceStatus::Incomplete);
+    assert!(v_pre_bad
+        .unresolved
+        .iter()
+        .any(|u| u.reason == UnresolvedReason::ReviewStale));
+    let mut rev0_review = rev1_review;
+    rev0_review[0].evaluated_revision = 0;
+    assert_eq!(
+        evaluate(
+            &pre_sem_contract,
+            &EvidenceStore::default(),
+            &ws,
+            &rev0_review
+        )
+        .status,
+        AcceptanceStatus::Accepted
+    );
+
+    let post_sem_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "sem-post".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::SemanticReview {
+                claim: "post fix clean".into(),
+            },
+        }],
+    );
+    let unmut_ws = WorkspaceSnapshot {
+        current_revision: 0,
+        first_mutation_revision: None,
+        has_git: true,
+        baseline_digest: None,
+        current_digest: None,
+        changed_files: vec![],
+        diff_excerpts: vec![],
+    };
+    let post_rev0 = vec![ReviewRecord {
+        obligation_id: "sem-post".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        reviewer_kind: ReviewerKind::Jev,
+        evaluated_revision: 0,
+        verdict: ReviewVerdict::Pass,
+        reason: "ok".into(),
+        blockers: vec![],
+    }];
+    assert_eq!(
+        evaluate(
+            &post_sem_contract,
+            &EvidenceStore::default(),
+            &unmut_ws,
+            &post_rev0
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+
+    // 3. LogFact binds log.revision == parent.workspace_revision on S1-B pass AND S2-B expected fail.
+    let log_contract = base_contract(
+        TaskMode::DiagnoseReadOnly,
+        vec![Obligation {
+            id: "fact".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PreEdit,
+            kind: ObligationKind::LogFact {
+                needle: "EARLY_CODE".into(),
+                require_in_report: false,
+            },
+        }],
+    );
+    let ws_rev2 = WorkspaceSnapshot {
+        current_revision: 2,
+        first_mutation_revision: Some(2),
+        has_git: true,
+        baseline_digest: None,
+        current_digest: None,
+        changed_files: vec!["src/lib.rs".into()],
+        diff_excerpts: vec![],
+    };
+    let parent_fail = CheckRecord {
+        evidence_id: "e1".into(),
+        check_id: "chk-s2".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        verifier_kind: "test".into(),
+        verification_scope: VerificationScope::Filtered,
+        proof_eligible: true,
+        exit_code: Some(1),
+        signal: None,
+        freshness: Freshness::Fresh,
+        zero_tests: Some(false),
+        phase: EvidencePhase::Current,
+        start_revision: Some(0),
+        end_revision: Some(0),
+        workspace_revision: Some(0),
+        output_tail: "".into(),
+        cleanup_incomplete: false,
+        check_seq: Some(1),
+        authorization: Some("allowed".into()),
+    };
+    let mismatched_log = LogReadRecord {
+        evidence_id: "l1".into(),
+        check_id: "chk-s2".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        excerpt: "EARLY_CODE=E_S2_8412".into(),
+        revision: Some(1),
+        freshness: Freshness::Fresh,
+    };
+    assert_eq!(
+        evaluate(
+            &log_contract,
+            &EvidenceStore {
+                checks: vec![parent_fail.clone()],
+                log_reads: vec![mismatched_log],
+                ..Default::default()
+            },
+            &ws_rev2,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+    let matched_log = LogReadRecord {
+        evidence_id: "l2".into(),
+        check_id: "chk-s2".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        excerpt: "EARLY_CODE=E_S2_8412".into(),
+        revision: Some(0),
+        freshness: Freshness::Fresh,
+    };
+    assert_eq!(
+        evaluate(
+            &log_contract,
+            &EvidenceStore {
+                checks: vec![parent_fail],
+                log_reads: vec![matched_log],
+                ..Default::default()
+            },
+            &ws_rev2,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Accepted
+    );
+    // NonProof parent scope is rejected even if revision matches.
+    let mut non_proof_parent = CheckRecord {
+        evidence_id: "e2".into(),
+        check_id: "chk-np".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        verifier_kind: "test".into(),
+        verification_scope: VerificationScope::NonProof,
+        proof_eligible: true,
+        exit_code: Some(0),
+        signal: None,
+        freshness: Freshness::Fresh,
+        zero_tests: Some(false),
+        phase: EvidencePhase::Current,
+        start_revision: Some(0),
+        end_revision: Some(0),
+        workspace_revision: Some(0),
+        output_tail: "".into(),
+        cleanup_incomplete: false,
+        check_seq: Some(1),
+        authorization: Some("allowed".into()),
+    };
+    let np_log = LogReadRecord {
+        evidence_id: "l3".into(),
+        check_id: "chk-np".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        excerpt: "EARLY_CODE=OK_S1".into(),
+        revision: Some(0),
+        freshness: Freshness::Fresh,
+    };
+    assert_eq!(
+        evaluate(
+            &log_contract,
+            &EvidenceStore {
+                checks: vec![non_proof_parent.clone()],
+                log_reads: vec![np_log.clone()],
+                ..Default::default()
+            },
+            &ws_rev2,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+    non_proof_parent.verification_scope = VerificationScope::Filtered;
+    assert_eq!(
+        evaluate(
+            &log_contract,
+            &EvidenceStore {
+                checks: vec![non_proof_parent],
+                log_reads: vec![np_log],
+                ..Default::default()
+            },
+            &ws_rev2,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Accepted
+    );
+
+    // Review regression (BLOCKING #1): LogFact output_tail fallback MUST reject NonProof parent.
+    let np_tail_only = CheckRecord {
+        evidence_id: "c-np-tail".into(),
+        check_id: "chk-np-tail".into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        verifier_kind: "diagnostic".into(),
+        verification_scope: VerificationScope::NonProof,
+        proof_eligible: true,
+        exit_code: Some(1),
+        signal: None,
+        freshness: Freshness::Fresh,
+        zero_tests: Some(false),
+        phase: EvidencePhase::PreEdit,
+        start_revision: Some(0),
+        end_revision: Some(0),
+        workspace_revision: Some(0),
+        output_tail: "EARLY_CODE=OK_S1".into(),
+        cleanup_incomplete: false,
+        check_seq: Some(1),
+        authorization: Some("allowed".into()),
+    };
+    assert_eq!(
+        evaluate(
+            &log_contract,
+            &EvidenceStore {
+                checks: vec![np_tail_only],
+                ..Default::default()
+            },
+            &ws_rev2,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+
+    // Review regression (MAJOR #4): invalid or excess forbidden_diff_patterns fail closed
+    // even when changed_files is empty.
+    let empty_ws = WorkspaceSnapshot {
+        current_revision: 0,
+        first_mutation_revision: None,
+        has_git: false,
+        baseline_digest: Some("sha256:a".into()),
+        current_digest: Some("sha256:a".into()),
+        changed_files: vec![],
+        diff_excerpts: vec![],
+    };
+    let too_many_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "scope-many".into(),
+            origin: ObligationOrigin::ProjectPolicy,
+            blocking: true,
+            phase: Phase::Any,
+            kind: ObligationKind::WorkspaceDiffScope {
+                allowed_paths: vec!["src/lib.rs".into()],
+                forbidden_diff_patterns: (0..=MAX_FORBIDDEN_PATTERNS)
+                    .map(|i| format!("pat_{i}"))
+                    .collect(),
+            },
+        }],
+    );
+    let many_verdict = evaluate(
+        &too_many_contract,
+        &EvidenceStore::default(),
+        &empty_ws,
+        &[],
+    );
+    assert_eq!(many_verdict.status, AcceptanceStatus::Rejected);
+    assert!(many_verdict
+        .unresolved
+        .iter()
+        .any(|u| u.reason == UnresolvedReason::PolicyViolation));
+
+    let bad_empty_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "scope-bad-empty".into(),
+            origin: ObligationOrigin::ProjectPolicy,
+            blocking: true,
+            phase: Phase::Any,
+            kind: ObligationKind::WorkspaceDiffScope {
+                allowed_paths: vec!["src/lib.rs".into()],
+                forbidden_diff_patterns: vec!["(unclosed".into()],
+            },
+        }],
+    );
+    assert_eq!(
+        evaluate(
+            &bad_empty_contract,
+            &EvidenceStore::default(),
+            &empty_ws,
+            &[]
+        )
+        .status,
+        AcceptanceStatus::Rejected
+    );
 }

@@ -193,7 +193,7 @@ test("optional registration converges on enabled and disabled proxy routes", asy
         enable_consult_tool: !consult,
         enable_doc_tools: consult,
       });
-      assert.equal(ctx.toolsMap.size, 15);
+      assert.equal(ctx.toolsMap.size, 16);
       for (const name of ["acceptance", "fact_check", "context", "review", "search_relevance"]) {
         assert.equal(await ctx.whensMap.get("jev_" + name)({}), false);
       }
@@ -1991,6 +1991,7 @@ test("the first owner prompt waits for late flags, and a rejected step never sta
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url.endsWith("/jev/config")) return config.promise;
+    if (url.endsWith("/jev/goals")) return Response.json({ contract_revision: 0, remaining: [], assumptions: [] });
     calls.push(JSON.parse(init.body));
     return Response.json(calls.at(-1).kind === "triage" ? extracted : { status: "pass" });
   });

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode};
 use axum::response::IntoResponse;
@@ -153,6 +153,8 @@ struct Inner {
     /// before the first worker turn reaches the proxy.
     worker_session: Mutex<Option<String>>,
     fallback_session: String,
+    /// Out-of-context contract and shadow acceptance state (Stage 2B).
+    goals: Mutex<crate::goals::GoalStore>,
     /// `x-jev-session` / `x-jev-agent` for this scope. Empty on the legacy app.
     session_id: String,
     agent_id: String,
@@ -232,6 +234,7 @@ impl ProxyApp {
                 deny_log_seen: Mutex::new(std::collections::HashMap::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
+                goals: Mutex::new(crate::goals::GoalStore::default()),
                 session_id,
                 agent_id,
             }),
@@ -261,6 +264,16 @@ impl ProxyApp {
                 post(jev_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
             )
             .route("/jev/diagnostic-event", post(jev_diagnostic_event))
+            .route(
+                "/jev/contracts",
+                post(jev_contracts).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/jev/goals",
+                get(jev_goals_get)
+                    .post(jev_goals_post)
+                    .layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+            )
             .route("/jev/text-review", post(jev_text_review))
             .route("/jev/anti-slop", post(jev_anti_slop))
             .route("/jev/post-execute", post(jev_post_execute))
@@ -409,6 +422,8 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
                 authorization_source: hit.rule.map(|_| "local"),
                 fallback: None,
                 diagnostic_id: None,
+                shadow_acceptance: None,
+                shadow_acceptance_error: None,
             });
             let text_reason = format!("{}: {}", hit.kind, detail);
             let notice = Notice {
@@ -634,6 +649,8 @@ fn spawn_judge(
             authorization_source: None,
             fallback: None,
             diagnostic_id: None,
+            shadow_acceptance: None,
+            shadow_acceptance_error: None,
         });
         if let Some(tx) = badge_tx {
             let notice = applied.and_then(|action| notice_for(&inner.settings, &verdict, action));
@@ -1107,6 +1124,8 @@ impl Inner {
             authorization_source: record.authorization_source,
             fallback: record.fallback,
             diagnostic_id: record.diagnostic_id,
+            shadow_acceptance: record.shadow_acceptance,
+            shadow_acceptance_error: record.shadow_acceptance_error,
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -1141,6 +1160,8 @@ struct VerdictLog<'a> {
     authorization_source: Option<&'a str>,
     fallback: Option<&'a str>,
     diagnostic_id: Option<&'a str>,
+    shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
+    shadow_acceptance_error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1206,6 +1227,12 @@ struct LogLine<'a> {
     /// End-to-end id linking trigger, request, verdict and delivery trace.
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_id: Option<&'a str>,
+    /// Shadow acceptance comparison computed by `attest-core` (Stage 2B).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
+    /// Scrubbed adapter/evaluation error when shadow acceptance failed safely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_acceptance_error: Option<&'a str>,
 }
 
 /// Exact revision when available: explicit runtime environment override, then
@@ -1296,6 +1323,15 @@ async fn jev_diagnose(
     let kind = input.kind().to_owned();
     let diagnostic_id = input.diagnostic_id().to_owned();
     let count = input.observations();
+    let shadow_ctx = if kind == "acceptance" {
+        Some(crate::goals::ShadowContext::capture(
+            &inner.session_id,
+            &inner.agent_id,
+            &input,
+        ))
+    } else {
+        None
+    };
     let start = std::time::Instant::now();
     let (bypass, epoch) = {
         let state = lock(&inner.state);
@@ -1330,6 +1366,22 @@ async fn jev_diagnose(
         }
     }
     let status = result["status"].as_str().unwrap_or("unavailable");
+    let (shadow_acceptance, shadow_acceptance_error) = match (shadow_ctx, status != "disabled") {
+        (Some(ctx), true) => {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lock(&inner.goals).record_shadow_acceptance(&inner.session_id, ctx, &result)
+            }));
+            match outcome {
+                Ok(Ok(log)) => (Some(log), None),
+                Ok(Err(err)) => (
+                    None,
+                    Some(clip_bytes(&crate::diagnostics::scrub(&err), 256)),
+                ),
+                Err(_) => (None, Some("shadow_panic".to_string())),
+            }
+        }
+        _ => (None, None),
+    };
     // Keep individual outcomes auditable without recording user text or tool output.
     let items = result["items"]
         .as_array()
@@ -1363,6 +1415,8 @@ async fn jev_diagnose(
         0.0,
         VerdictFields {
             diagnostic_id: (!diagnostic_id.is_empty()).then_some(diagnostic_id.as_str()),
+            shadow_acceptance: shadow_acceptance.as_ref(),
+            shadow_acceptance_error: shadow_acceptance_error.as_deref(),
             ..VerdictFields::default()
         },
     );
@@ -1609,8 +1663,7 @@ async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoRe
                 Some(_) => "local",
                 None => "local",
             }),
-            fallback: None,
-            diagnostic_id: None,
+            ..VerdictFields::default()
         },
     );
     Json(json!({
@@ -2423,6 +2476,7 @@ async fn jev_control(
             *lock(&app.inner.pending_enforce) = None;
             *lock(&app.inner.last_verdict) = None;
             *lock(&app.inner.advisory) = AdvisoryGate::default();
+            lock(&app.inner.goals).clear();
         }
         (
             applied,
@@ -2630,6 +2684,7 @@ async fn jev_deny_log(
                 authorization_source: Some("local"),
                 fallback: None,
                 diagnostic_id: None,
+                ..VerdictFields::default()
             },
         );
     }
@@ -2737,6 +2792,7 @@ async fn jev_approval_assess(
                 authorization_source: Some("approval-assist"),
                 fallback: None,
                 diagnostic_id: None,
+                ..VerdictFields::default()
             },
         );
         return Json(json!({"match": true})).into_response();
@@ -2785,8 +2841,7 @@ async fn jev_approval_assess(
                 VerdictFields {
                     policy: Some("jev-assess"),
                     authorization_source: Some("jev"),
-                    fallback: None,
-                    diagnostic_id: None,
+                    ..VerdictFields::default()
                 },
             );
             Json(json!({"match": matched})).into_response()
@@ -2812,6 +2867,7 @@ async fn jev_approval_assess(
                     authorization_source: Some("jev"),
                     fallback: Some("next-on-unavailable"),
                     diagnostic_id: None,
+                    ..VerdictFields::default()
                 },
             );
             (
@@ -2859,12 +2915,118 @@ fn token_eq(left: &[u8], right: &[u8]) -> bool {
 
 /// Optional structured verdict fields (design E), serialized only when
 /// present so existing readers keep working and no null-filling appears.
+fn check_scoped_control(
+    app: &ProxyApp,
+    headers: &HeaderMap,
+) -> Result<(), Box<axum::response::Response>> {
+    if let Some(expected) = &app.inner.settings.control_token {
+        if !control_authorized(headers, expected) {
+            return Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    "missing or invalid x-jev-control-token",
+                )
+                    .into_response(),
+            ));
+        }
+    }
+    if app.inner.session_id.is_empty() || app.inner.agent_id.is_empty() {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                "contracts and goals require a scoped agent",
+            )
+                .into_response(),
+        ));
+    }
+    Ok(())
+}
+
+/// Orchestrator/harness path for registering or amending an explicit contract.
+/// Requires a single `x-jev-contract-role: orchestrator` header (rejecting
+/// missing, duplicate, worker, or unknown roles with 403), and removing or
+/// weakening existing blocking obligations requires explicit `allow_weaken: true`.
+///
+/// Stage 2B note (shadow-only): `control_token` is still shared with bridge
+/// worker calls, so `x-jev-contract-role` guards against accidental misuse
+/// rather than a hostile caller holding `control_token`. A separate
+/// orchestrator-only token is required before enforcing contracts beyond
+/// shadow mode.
+async fn jev_contracts(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(req): Json<crate::goals::ContractRequest>,
+) -> axum::response::Response {
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    let mut roles = headers.get_all("x-jev-contract-role").iter();
+    let role = match (roles.next(), roles.next()) {
+        (Some(v), None) => v.to_str().ok().map(str::trim).unwrap_or(""),
+        _ => "",
+    };
+    if !role.eq_ignore_ascii_case("orchestrator") {
+        return (
+            StatusCode::FORBIDDEN,
+            "contract writes require a single x-jev-contract-role: orchestrator header",
+        )
+            .into_response();
+    }
+    let mut store = lock(&app.inner.goals);
+    match store.upsert_explicit_contract(&app.inner.session_id, req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            msg,
+        )
+            .into_response(),
+    }
+}
+
+/// Read-only goal snapshot / delta endpoint (0 upstream LLM calls).
+async fn jev_goals_get(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Query(req): Query<crate::goals::GoalsRequest>,
+) -> axum::response::Response {
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    let resp = lock(&app.inner.goals).query_goals(&req);
+    Json(resp).into_response()
+}
+
+/// Read-only goal snapshot / delta endpoint accepting optional JSON body (0 upstream LLM calls).
+async fn jev_goals_post(
+    app: ProxyApp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    let req: crate::goals::GoalsRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        crate::goals::GoalsRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "invalid goals request JSON").into_response()
+            }
+        }
+    };
+    let resp = lock(&app.inner.goals).query_goals(&req);
+    Json(resp).into_response()
+}
+
 #[derive(Default)]
 struct VerdictFields<'a> {
     policy: Option<&'a str>,
     authorization_source: Option<&'a str>,
     fallback: Option<&'a str>,
     diagnostic_id: Option<&'a str>,
+    shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
+    shadow_acceptance_error: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2912,6 +3074,8 @@ fn log_hook(
         authorization_source: fields.authorization_source,
         fallback: fields.fallback,
         diagnostic_id: fields.diagnostic_id,
+        shadow_acceptance: fields.shadow_acceptance,
+        shadow_acceptance_error: fields.shadow_acceptance_error,
     });
 }
 
