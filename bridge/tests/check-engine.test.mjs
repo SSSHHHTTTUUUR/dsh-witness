@@ -783,7 +783,12 @@ test("classifyProcessOutcome honors timeout, cancel, runner, signal, denial, and
       stderrText: "bwrap: Creating namespace failed\n",
       confined,
     }),
-    { status: "failed", exit_code: 2, signal: null },
+    {
+      status: "infrastructure_error",
+      exit_code: 2,
+      signal: null,
+      detail: "bwrap: Creating namespace failed",
+    },
   );
   assert.deepEqual(
     classifyProcessOutcome({
@@ -1246,7 +1251,7 @@ test("run_check classifies sandbox runner failures and denial from huge stderr",
     },
     h.exec,
   );
-  assert.equal(notAllowedCode.status, "failed");
+  assert.equal(notAllowedCode.status, "infrastructure_error");
   assert.equal(notAllowedCode.exit_code, 2);
 
   const denied = await h.runtime.runCheck(
@@ -2181,12 +2186,59 @@ test("run_check passes workspace and canonical paths to classifier and authorize
   assert.equal(result.status, "passed");
   assert.equal(classified.length, 1);
   assert.equal(classified[0].workspace, h2.workspace);
+  assert.equal(classified[0].workdir, realpathSync(sub));
+  assert.equal(classified[0].cwd, realpathSync(sub));
+  assert.equal(classified[0].program, realpathSync(binLink));
+  assert.deepEqual(classified[0].argv, [realpathSync(binLink), "-e", "process.exit(0)"]);
   assert.equal(authorized.length, 1);
   assert.equal(authorized[0].workspace, h2.workspace);
   assert.equal(authorized[0].workdir, realpathSync(sub));
   assert.equal(authorized[0].cwd, realpathSync(sub));
   assert.equal(authorized[0].program, realpathSync(binLink));
   assert.deepEqual(authorized[0].args, ["-e", "process.exit(0)"]);
+});
+
+test("run_check falls back to policy.workspace_root and canonicalizes symlink escapes", async (t) => {
+  const root = makeTempDir(t, "jev-check-ws-root-");
+  const workspace = makePrivateSubdir(root, "workspace");
+  const outside = makePrivateSubdir(root, "outside");
+  const classified = [];
+  const verifier = {
+    classifyCheckInvocation(input) {
+      classified.push(input);
+      return {
+        verifier_kind: "unknown",
+        verification_scope: "non_proof",
+        proof_eligible: false,
+        may_mutate: true,
+        test_runner: null,
+        eligibility_reason: null,
+        normalized_invocation: { program: input.program, args: input.args },
+      };
+    },
+  };
+  const h = makeHarness(t, {
+    limits: { graceMs: 100 },
+    verifier,
+    resolvePolicy() {
+      return { mode: "workspace-write", workspace_root: workspace };
+    },
+  });
+  const ext = join(workspace, "ext");
+  symlinkSync(outside, ext);
+  const evil = join(outside, "cargo");
+  symlinkSync(process.execPath, evil);
+  const result = await h.runtime.runCheck(
+    { program: "./cargo", args: ["--version"], workdir: "ext" },
+    h.exec,
+  );
+  assert.equal(result.status, "passed");
+  assert.equal(classified.length, 1);
+  assert.equal(classified[0].workspace, workspace);
+  assert.equal(classified[0].workdir, realpathSync(outside));
+  assert.equal(classified[0].cwd, realpathSync(outside));
+  assert.equal(classified[0].program, realpathSync(process.execPath));
+  assert.equal(result.workdir, ext);
 });
 
 test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => {
@@ -2209,12 +2261,17 @@ test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => 
           DEEPSEEK_API_KEY: "k",
           GITHUB_TOKEN: "t",
           GH_TOKEN: "t",
+          AWS_ACCESS_KEY_ID: "a",
           AWS_SECRET_ACCESS_KEY: "a",
           AWS_SESSION_TOKEN: "s",
           CUSTOM_API_KEY: "k",
+          CUSTOM_APIKEY_VALUE: "k",
+          MY_SECRET_VALUE: "s",
+          SOME_TOKEN_THING: "t",
           MY_TOKEN: "t",
           APP_SECRET: "s",
           DB_PASSWORD: "p",
+          DB_PASSWORD_HASH: "p",
           CLOUD_CREDENTIALS: "c",
           CLIENT_CREDENTIAL: "c",
           TLS_PRIVATE_KEY: "p",
@@ -2238,8 +2295,10 @@ test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => 
   for (const key of [
     "DSH_JEV_CHECK_LOG_DIR", "DSH_JEV_SESSION_TOKEN", "OPENCODE_GO_API_KEY",
     "OPENROUTER_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
-    "DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN", "CUSTOM_API_KEY", "MY_TOKEN", "APP_SECRET", "DB_PASSWORD",
+    "DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "CUSTOM_API_KEY",
+    "CUSTOM_APIKEY_VALUE", "MY_SECRET_VALUE", "SOME_TOKEN_THING", "MY_TOKEN",
+    "APP_SECRET", "DB_PASSWORD", "DB_PASSWORD_HASH",
     "CLOUD_CREDENTIALS", "CLIENT_CREDENTIAL", "TLS_PRIVATE_KEY",
   ]) {
     assert.equal(Object.hasOwn(childEnv, key), false, key);
@@ -2304,6 +2363,61 @@ test("run_check reports process_spawned for pre- and post-spawn outcomes", async
   assert.equal(postError.process_spawned, true);
   assert.equal(postError.log_status, "incomplete");
   assert.equal(postError.log_complete, false);
+
+  const missingHarness = makeHarness(t, {
+    limits: { graceMs: 30 },
+    spawn() {
+      const error = new Error("spawn missing ENOENT");
+      error.code = "ENOENT";
+      throw error;
+    },
+  });
+  const missing = await missingHarness.runtime.runCheck(
+    { program: "cargo", args: ["test"] },
+    missingHarness.exec,
+  );
+  assert.equal(missing.status, "spawn_error");
+  assert.equal(missing.process_spawned, false);
+
+  const bwrapExecvpHarness = makeHarness(t, {
+    limits: { graceMs: 30 },
+    spawn() {
+      throw new Error("bwrap: execvp missing: No such file or directory");
+    },
+  });
+  const bwrapExecvp = await bwrapExecvpHarness.runtime.runCheck(
+    { program: "cargo", args: ["test"] },
+    bwrapExecvpHarness.exec,
+  );
+  assert.equal(bwrapExecvp.status, "spawn_error");
+  assert.equal(bwrapExecvp.process_spawned, false);
+
+  const doneMissingHarness = makeHarness(t, {
+    limits: { graceMs: 30 },
+    spawn() {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.end();
+      stderr.end();
+      const error = new Error("runner exited missing ENOENT");
+      error.code = "ENOENT";
+      return {
+        stdout,
+        stderr,
+        done: Promise.reject(error),
+        terminate() {},
+        waitForExit() {
+          return Promise.resolve({ empty: true });
+        },
+      };
+    },
+  });
+  const doneMissing = await doneMissingHarness.runtime.runCheck(
+    { program: "cargo", args: ["test"] },
+    doneMissingHarness.exec,
+  );
+  assert.equal(doneMissing.status, "spawn_error");
+  assert.equal(doneMissing.process_spawned, false);
 });
 
 test("run_check uses built-in bwrap defaults without runner rules and honors snake_case rules", async (t) => {
@@ -2375,6 +2489,66 @@ test("run_check uses built-in bwrap defaults without runner rules and honors sna
     snake.exec,
   );
   assert.equal(snakeInfo.status, "failed");
+});
+
+test("custom runner rules still keep built-in bwrap spawn and infrastructure classification", async (t) => {
+  const confined = {
+    runnerFailureRules: [
+      { fatalSignatures: ["custom-boom"], informationalLines: ["bwrap: custom-noise"] },
+    ],
+    informationalLines: ["bwrap: top-noise"],
+  };
+  assert.equal(
+    classifyProcessOutcome({
+      exitCode: 1,
+      confined,
+      stderrText: "bwrap: execvp missing: No such file or directory\n",
+    }).status,
+    "spawn_error",
+  );
+  assert.equal(
+    classifyProcessOutcome({
+      exitCode: 1,
+      confined,
+      stderrText: "bwrap: Creating namespace failed\n",
+    }).status,
+    "infrastructure_error",
+  );
+  assert.equal(
+    classifyProcessOutcome({ exitCode: 1, confined, stderrText: "custom-boom\n" }).status,
+    "infrastructure_error",
+  );
+  assert.equal(
+    classifyProcessOutcome({ exitCode: 1, confined, stderrText: "bwrap: top-noise\n" }).status,
+    "failed",
+  );
+  assert.equal(
+    classifyProcessOutcome({ exitCode: 1, confined, stderrText: "bwrap: custom-noise\n" }).status,
+    "failed",
+  );
+
+  const h = makeHarness(t, {
+    limits: { graceMs: 100 },
+    policy: {
+      runnerFailureRules: [{ fatalSignatures: ["custom-boom"] }],
+    },
+  });
+  const execvp = await h.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("bwrap: execvp missing\\n");process.exit(1)'],
+    },
+    h.exec,
+  );
+  assert.equal(execvp.status, "spawn_error");
+  const infra = await h.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("bwrap: Creating namespace failed\\n");process.exit(1)'],
+    },
+    h.exec,
+  );
+  assert.equal(infra.status, "infrastructure_error");
 });
 
 test("classifyProcessOutcome scopes runner rules and ignores arbitrary rule keys", () => {
@@ -2473,6 +2647,30 @@ test("readCheckLogSlice revalidates run_dir and never stalls on max_bytes below 
     () => readCheckLogSlice({ record }),
     error => error.code === "UNSAFE_RUN_DIR",
   );
+});
+
+test("readCheckLogSlice paginates a 4-byte UTF-8 boundary without skipping to EOF", (t) => {
+  const runDir = makeTempDir(t);
+  const record = makeRecord(runDir, "utf8-4-byte-skip");
+  const suffix = "z".repeat(100);
+  writeFileSync(record.log_path, "a" + "😀" + "😀" + suffix, { mode: 0o600 });
+  chmodSync(record.log_path, 0o600);
+  const first = readCheckLogSlice({ record, offset_bytes: 2, max_bytes: 4 });
+  assert.equal(first.content, "😀");
+  assert.equal(first.next_offset_bytes, 9);
+  assert.equal(first.eof, false);
+  assert.equal(first.truncated, true);
+  let cursor = first.next_offset_bytes;
+  let rest = "";
+  for (let i = 0; i < 100; i += 1) {
+    const slice = readCheckLogSlice({ record, offset_bytes: cursor, max_bytes: 4 });
+    rest += slice.content;
+    if (slice.eof) break;
+    assert.ok(slice.next_offset_bytes > cursor, JSON.stringify(slice));
+    cursor = slice.next_offset_bytes;
+  }
+  assert.equal(rest, suffix);
+  assert.equal(first.content + rest, "😀" + suffix);
 });
 
 test("scopeKey uses JSON pairs and isolates empty scopes", (t) => {

@@ -1919,7 +1919,12 @@ function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = 
       value.process_spawned,
       value.cleanup_incomplete,
     );
-    const mutating = !preLaunch && value.authorization !== "denied" && mayMutate;
+    const cleanupIncomplete = value.cleanup_incomplete === true;
+    const postSpawnUncertain = cleanupIncomplete ||
+      ((value.status === "cancelled" || value.status === "infrastructure_error") &&
+        value.process_spawned === true);
+    const mutating = postSpawnUncertain ||
+      (!preLaunch && value.authorization !== "denied" && mayMutate);
     const classScope = typeof classification?.verification_scope === "string"
       ? classification.verification_scope : "non_proof";
     const rawScope = typeof value.verification_scope === "string"
@@ -1951,6 +1956,7 @@ function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = 
       process_spawned: typeof value.process_spawned === "boolean"
         ? value.process_spawned
         : null,
+      cleanup_incomplete: cleanupIncomplete,
       program: invocation.program,
       args: invocation.args.slice(),
       workdir: invocation.workdir,
@@ -4498,6 +4504,7 @@ export function freshVerification() {
     seenCheckIds: [],
     lastCheckSeq: null,
     lastFailedCheckSeq: null,
+    hasUnremediatedTestFailure: false,
   };
 }
 
@@ -4542,9 +4549,11 @@ export function noteToolOutcome(state, note) {
   const checkStatus = checkNote ? String(note?.checkStatus || "").toLowerCase() : "";
   const checkPreLaunch = checkNote &&
     isPreLaunchCheckStatus(checkStatus, note?.processSpawned, note?.cleanupIncomplete);
-  const postSpawnUncertain = checkNote && !checkPreLaunch &&
-    ((checkStatus === "cancelled" || checkStatus === "infrastructure_error") ||
-      note?.cleanupIncomplete === true);
+  const postSpawnUncertain = checkNote && (
+    note?.cleanupIncomplete === true ||
+    ((checkStatus === "cancelled" || checkStatus === "infrastructure_error") &&
+      note?.processSpawned !== false)
+  );
   let outcome = note?.mutation ?? mutationOutcome(note);
   if (postSpawnUncertain && outcome === "unchanged") outcome = "unknown";
   const kind = outcome === "unchanged" && isShell(note?.name)
@@ -4573,6 +4582,8 @@ export function noteToolOutcome(state, note) {
     if (freshness !== "fresh") return next;
     const preLaunch = checkPreLaunch;
     const zeroTests = note?.zeroTests === true || status === "zero_tests";
+    const checkVerifierKind = String(note?.verifierKind || "").toLowerCase();
+    const checkIsTest = checkVerifierKind === "test";
     const failureSignal = ["failed", "signaled", "timeout"].includes(status) ||
       (typeof note?.exitCode === "number" && note.exitCode !== 0 && !preLaunch &&
         !zeroTests && status !== "unknown");
@@ -4590,17 +4601,14 @@ export function noteToolOutcome(state, note) {
         const label = note?.command ||
           checkInvocationText(note?.checkProgram, note?.checkArgs);
         next.failedCommand = String(label || "").trim().slice(0, 180);
+        if (checkIsTest) next.hasUnremediatedTestFailure = true;
       }
       return next;
     }
     const allowedScope = ["full", "compile_only", "format", "lint", "diff"]
       .includes(String(note?.checkScope || ""));
-    const nonTestVerifierScope = ["diff", "format", "lint", "compile_only"]
-      .includes(String(note?.checkScope || ""));
-    const nonTestVerifierKind = ["diff", "format", "lint", "compile"]
-      .includes(String(note?.verifierKind || "").toLowerCase());
-    const unresolvedFailedTest = next.verification === "failed" &&
-      (nonTestVerifierScope || nonTestVerifierKind);
+    const unresolvedFailedTest = next.hasUnremediatedTestFailure === true &&
+      !checkIsTest;
     const clear = outcome === "unchanged" && status === "passed" &&
       note?.exitCode === 0 && !note?.signal && note?.proofEligible === true &&
       !zeroTests && allowedScope && !outOfOrder && note?.authorization === "allowed" &&
@@ -4611,6 +4619,7 @@ export function noteToolOutcome(state, note) {
       next.failedCommand = "";
       next.failedExit = null;
       next.remindedMissing = false;
+      if (checkIsTest) next.hasUnremediatedTestFailure = false;
     }
     return next;
   }
@@ -5549,6 +5558,7 @@ function taskDiagnostics(registration) {
     } else if (statusRaw === "passed") {
       if (value.freshness === "fresh" && effectiveEligible &&
           effectiveScope !== "non_proof" && !pendingWriter &&
+          value.cleanup_incomplete !== true &&
           value.zero_tests !== true && value.exit_code === 0 && !value.signal) {
         status = "verified";
         ok = true;
@@ -5572,8 +5582,13 @@ function taskDiagnostics(registration) {
       value.process_spawned,
       value.cleanup_incomplete,
     );
-    const mutating = !preLaunch && authorization === "allowed" &&
-      classification.may_mutate !== false;
+    const cleanupIncomplete = value.cleanup_incomplete === true;
+    const postSpawnUncertain = cleanupIncomplete ||
+      ((statusRaw === "cancelled" || statusRaw === "infrastructure_error") &&
+        value.process_spawned === true);
+    const mutating = postSpawnUncertain ||
+      (!preLaunch && authorization === "allowed" &&
+        classification.may_mutate !== false);
     if (mutating) {
       if (experimental) {
         const impact = applyAddressableMutation(task, {
@@ -6694,12 +6709,15 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
         value.process_spawned,
         value.cleanup_incomplete,
       );
-      const mutating = !preLaunch && authorization === "allowed" &&
-        classification?.may_mutate !== false;
+      const cleanupIncomplete = value.cleanup_incomplete === true;
+      const postSpawnUncertain = cleanupIncomplete ||
+        ((statusRaw === "cancelled" || statusRaw === "infrastructure_error") &&
+          value.process_spawned === true);
+      const mutating = postSpawnUncertain ||
+        (!preLaunch && authorization === "allowed" &&
+          classification?.may_mutate !== false);
       // Even a stale mutating result may have changed the workspace, so clear
       // evidence before returning. It still must not add proof or dead ends.
-      if (mutating) state.evidence = [];
-      if (stale) return;
       const checkId = typeof value.check_id === "string" && value.check_id ? value.check_id : "";
       if (checkId) {
         state.seenCheckIds = Array.isArray(state.seenCheckIds) ? state.seenCheckIds : [];
@@ -6707,6 +6725,8 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
         state.seenCheckIds.push(checkId);
         if (state.seenCheckIds.length > 512) state.seenCheckIds.shift();
       }
+      if (mutating) state.evidence = [];
+      if (stale) return;
       const seq = typeof value.check_seq === "number" && Number.isFinite(value.check_seq)
         ? value.check_seq : null;
       const previousLastCheck = typeof state.lastCheckSeq === "number" ? state.lastCheckSeq : null;
@@ -6740,7 +6760,8 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
       }
       const passed = value.freshness === "fresh" && statusRaw === "passed" &&
         value.exit_code === 0 && !value.signal && effectiveEligible &&
-        value.zero_tests !== true && authorization === "allowed" && !mutating;
+        value.cleanup_incomplete !== true && value.zero_tests !== true &&
+        authorization === "allowed" && !mutating;
       if (!passed) return;
       // An older passing result arriving after a newer failure must not erase
       // the newer failed check.

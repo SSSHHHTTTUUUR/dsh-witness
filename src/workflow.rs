@@ -576,18 +576,24 @@ pub fn note_check_post(
         crate::check::classify_check_invocation(program, args, meta.workdir, &state.workspace);
     let effective_eligible = class.proof_eligible && meta.proof_eligible.unwrap_or(false);
     let status = meta.check_status.unwrap_or("");
+    let cleanup_incomplete = meta.cleanup_incomplete == Some(true);
     let pre_launch = match status {
-        "denied" | "spawn_error" => meta.process_spawned != Some(true),
+        "denied" | "spawn_error" => meta.process_spawned != Some(true) && !cleanup_incomplete,
         "cancelled" | "infrastructure_error" => {
-            meta.process_spawned == Some(false) && meta.cleanup_incomplete != Some(true)
+            meta.process_spawned == Some(false) && !cleanup_incomplete
         }
         _ => false,
     };
     let outcome_changed_or_unknown = matches!(outcome, Some(Mutation::Changed | Mutation::Unknown));
-    let mutating = if !outcome_changed_or_unknown && (pre_launch || (stale && !class.may_mutate)) {
+    let post_spawn_failure = matches!(status, "cancelled" | "infrastructure_error")
+        && meta.process_spawned == Some(true);
+    let forced_mutating = cleanup_incomplete || post_spawn_failure;
+    let mutating = if outcome_changed_or_unknown || forced_mutating {
+        true
+    } else if pre_launch || (stale && !class.may_mutate) {
         false
     } else {
-        outcome_changed_or_unknown || class.may_mutate
+        class.may_mutate
     };
     let out_of_order = meta
         .check_seq
@@ -614,6 +620,7 @@ pub fn note_check_post(
         && meta.check_scope != Some("filtered")
         && !out_of_order
         && !test_failure_unresolved
+        && meta.cleanup_incomplete != Some(true)
         && !mutating;
     if can_clear {
         state.dirty_since_last_verification = false;

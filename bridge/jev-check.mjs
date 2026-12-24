@@ -378,14 +378,18 @@ const SECRET_ENV_NAMES = new Set([
   "DEEPSEEK_API_KEY",
   "GITHUB_TOKEN",
   "GH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
 ]);
+const SECRET_ENV_MARKERS = [
+  "API_KEY",
+  "APIKEY",
+  "SECRET",
+  "TOKEN",
+  "PASSWORD",
+];
 const SECRET_ENV_SUFFIXES = [
-  "_API_KEY",
-  "_TOKEN",
-  "_SECRET",
-  "_PASSWORD",
   "_CREDENTIALS",
   "_CREDENTIAL",
   "_PRIVATE_KEY",
@@ -395,6 +399,7 @@ function isSecretEnvName(name) {
   const upper = String(name || "").toUpperCase();
   if (upper.startsWith("DSH_JEV_")) return true;
   if (SECRET_ENV_NAMES.has(upper)) return true;
+  if (SECRET_ENV_MARKERS.some(marker => upper.includes(marker))) return true;
   return SECRET_ENV_SUFFIXES.some(suffix => upper.endsWith(suffix));
 }
 
@@ -921,7 +926,7 @@ export function readCheckLogSlice({
     typeof max_bytes === "number" && Number.isFinite(max_bytes)
       ? Math.trunc(max_bytes)
       : DEFAULT_TAIL_BYTES,
-    4,
+    7,
     MAX_TAIL_BYTES,
   );
   const requestedOffset = Math.max(
@@ -1016,9 +1021,15 @@ export function readCheckLogSlice({
     );
     const startByte = requestedOffset + aligned.startByte;
     let endByte = requestedOffset + aligned.endByte;
-    if (endByte <= startByte && endByte < total) {
-      // Never stall a forward reader at the same offset with eof=false.
-      endByte = total;
+    if (endByte <= startByte && startByte < total) {
+      // Never stall a forward reader at the same offset with eof=false, and
+      // never skip the rest of the log: advance past one UTF-8 sequence.
+      const localIndex = aligned.startByte;
+      const lead = localIndex >= 0 && localIndex < raw.length
+        ? raw[localIndex]
+        : null;
+      const sequenceBytes = lead === null ? 1 : Math.max(1, utf8SequenceLength(lead));
+      endByte = Math.min(total, startByte + Math.min(4, sequenceBytes));
     }
     return {
       ...base,
@@ -1255,14 +1266,19 @@ function extractRunnerRules(confined) {
       allowedExitCodes: topAllowed,
     });
   }
-  if (rules.length > 0) return rules;
-  // Built-in safe defaults keep runner failures identifiable even when the
-  // sandbox confine result carries no runnerFailureRules metadata.
-  return [{
+  // Built-in safe rules keep runner failures identifiable even when custom
+  // runnerFailureRules omit bwrap signatures. Explicit informational lines
+  // from either the top level or custom rules still exempt those lines.
+  const builtInInformational = [
+    ...topInformational.map(toMatcher),
+    ...rules.flatMap(rule => rule.informational || []),
+  ];
+  rules.push({
     fatal: [toMatcher(/^bwrap:\s+execvp\b/i), toMatcher(/^bwrap:/i)],
-    informational: [],
+    informational: builtInInformational,
     allowedExitCodes: new Set(),
-  }];
+  });
+  return rules;
 }
 
 function extractDenialMatchers(confined) {
@@ -2545,9 +2561,11 @@ export function createCheckRuntime(options = {}) {
         cleanup_incomplete: partial.cleanup_incomplete !== undefined
           ? Boolean(partial.cleanup_incomplete)
           : cleanupIncomplete,
-        process_spawned: partial.process_spawned !== undefined
-          ? Boolean(partial.process_spawned)
-          : processSpawned,
+        process_spawned: status === "spawn_error"
+          ? false
+          : (partial.process_spawned !== undefined
+            ? Boolean(partial.process_spawned)
+            : processSpawned),
       };
       Object.assign(record, value);
       record.run_dir = state.runDir;
@@ -2745,13 +2763,20 @@ export function createCheckRuntime(options = {}) {
         }
       }
 
-      const workspaceRoot = policy?.workspaceRoot ?? baseCwd;
+      const workspaceRoot = policy?.workspaceRoot ?? policy?.workspace_root ?? baseCwd;
+      const canonicalWorkdir = canonicalPathOr(workdir, workdir);
+      const canonicalProgram = program.includes("/")
+        ? canonicalPathOr(
+          isAbsolute(program) ? program : resolve(workdir, program),
+          program,
+        )
+        : program;
       const invocationInput = {
-        program,
+        program: canonicalProgram,
         args: [...requestedArgs],
-        argv: [program, ...requestedArgs],
-        workdir,
-        cwd: workdir,
+        argv: [canonicalProgram, ...requestedArgs],
+        workdir: canonicalWorkdir,
+        cwd: canonicalWorkdir,
         sandbox_mode: mode,
         workspace: workspaceRoot,
       };
@@ -2774,13 +2799,6 @@ export function createCheckRuntime(options = {}) {
       let authDecision = null;
       if (typeof authorize === "function") {
         try {
-          const canonicalWorkdir = canonicalPathOr(workdir, workdir);
-          const canonicalProgram = program.includes("/")
-            ? canonicalPathOr(
-              isAbsolute(program) ? program : resolve(workdir, program),
-              program,
-            )
-            : program;
           const authorizeInvocation = {
             ...invocation,
             program: canonicalProgram,
@@ -3053,7 +3071,6 @@ export function createCheckRuntime(options = {}) {
 
       let handle;
       try {
-        processSpawned = true;
         handle = await subprocess.spawn({
           argv: spawnArgv,
           cwd: workdir,
@@ -3127,6 +3144,7 @@ export function createCheckRuntime(options = {}) {
           authorization_reason: null,
         });
       }
+      processSpawned = true;
 
       const stdoutStream = handle.stdout ?? null;
       const stderrStream = handle.stderr ?? null;

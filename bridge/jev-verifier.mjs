@@ -87,6 +87,14 @@ function workdirOutsideWorkspace(workdir, workspace) {
   const wsRaw = typeof workspace === "string" ? workspace.trim() : "";
   const wdRaw = typeof workdir === "string" ? workdir.trim() : "";
   if (!wsRaw || !wdRaw) return false;
+  if (
+    wdRaw === "~" ||
+    wdRaw.startsWith("~/") ||
+    wdRaw.startsWith("$HOME") ||
+    wdRaw.startsWith("${HOME}")
+  ) {
+    return true;
+  }
   const ws = path.resolve(wsRaw);
   const wd = path.isAbsolute(wdRaw) ? path.resolve(wdRaw) : path.resolve(ws, wdRaw);
   const rel = path.relative(ws, wd);
@@ -963,7 +971,7 @@ function classifyNode(ctx, args) {
       if (rest.length > 0) {
         if (testMode) {
           hasPositional = true;
-        } else {
+        } else if (!hasPositional) {
           firstPositional = rest[0];
           hasPositional = true;
         }
@@ -980,7 +988,7 @@ function classifyNode(ctx, args) {
         firstPositional = token;
         hasPositional = true;
       }
-      break;
+      continue;
     }
 
     if (nodeHelpToken(token)) {
@@ -1192,9 +1200,23 @@ function classifyPytest(ctx, args) {
       }
       continue;
     }
-    if (token === "--deselect" || token.startsWith("--deselect=")) {
+    if (
+      token === "--deselect" ||
+      token.startsWith("--deselect=") ||
+      token === "--ignore" ||
+      token.startsWith("--ignore=") ||
+      token === "--ignore-glob" ||
+      token.startsWith("--ignore-glob=")
+    ) {
       filtered = true;
-      if (token === "--deselect" && i + 1 < args.length) i++;
+      if (
+        (token === "--deselect" ||
+          token === "--ignore" ||
+          token === "--ignore-glob") &&
+        i + 1 < args.length
+      ) {
+        i++;
+      }
       continue;
     }
 
@@ -1264,81 +1286,39 @@ function classifyPytest(ctx, args) {
   );
 }
 
+function isRuffMutatingToken(token) {
+  return (
+    token === "--fix" ||
+    token.startsWith("--fix=") ||
+    token === "--fix-only" ||
+    token.startsWith("--fix-only=")
+  );
+}
+
 function classifyRuff(ctx, args) {
   if (hasStandardHelp(args)) {
     return reject(ctx, "help_or_version", false);
   }
 
   if (args.length === 0) return reject(ctx, "unsupported_invocation", true);
+  const mutatingFlag = args.some(isRuffMutatingToken);
   if (args[0].startsWith("-")) {
-    return reject(ctx, "unsupported_invocation", false);
+    return reject(ctx, "unsupported_invocation", mutatingFlag);
   }
   const subcommand = args[0];
   const subArgs = args.slice(1);
 
   if (subcommand === "check") {
-    let filtered = false;
-    let mutating = false;
-    for (let i = 0; i < subArgs.length; i++) {
-      const token = subArgs[i];
-      if (token === "--") break;
-      if (token === "--fix" || token.startsWith("--fix=")) {
-        mutating = true;
-        continue;
-      }
-      if (token === "--fix-only" || token.startsWith("--fix-only=")) {
-        mutating = true;
-        continue;
-      }
-      if (token.startsWith("-")) {
-        const valueMatch = matchValueOpt(
-          token,
-          [
-            "--config",
-            "--cache-dir",
-            "--color",
-            "--output-format",
-            "--line-length",
-            "--target-version",
-            "--select",
-            "--ignore",
-            "--extend-select",
-            "--extend-ignore",
-            "--exclude",
-            "--extend-exclude",
-            "--per-file-ignores",
-            "--fixable",
-            "--unfixable",
-            "--stdin-filename",
-          ],
-          ["-c"],
-        );
-        if (valueMatch.matched && valueMatch.exact && i + 1 < subArgs.length) {
-          i++;
-        }
-        continue;
-      }
-      filtered = true;
-    }
-    if (mutating) return reject(ctx, "mutating_flag", true);
+    if (mutatingFlag) return reject(ctx, "mutating_flag", true);
     return eligible(ctx, "lint", "lint", "eligible_lint", null);
   }
 
   if (subcommand === "format") {
+    if (mutatingFlag) return reject(ctx, "mutating_flag", true);
     let hasCheck = false;
-    let mutating = false;
     for (let i = 0; i < subArgs.length; i++) {
       const token = subArgs[i];
       if (token === "--") break;
-      if (
-        token === "--fix" ||
-        token.startsWith("--fix=") ||
-        token === "--fix-only" ||
-        token.startsWith("--fix-only=")
-      ) {
-        mutating = true;
-        continue;
-      }
       const valueMatch = matchValueOpt(
         token,
         [
@@ -1367,7 +1347,6 @@ function classifyRuff(ctx, args) {
       }
       if (token === "--check") hasCheck = true;
     }
-    if (mutating) return reject(ctx, "mutating_flag", true);
     if (hasCheck) {
       return eligible(ctx, "format", "format", "eligible_format", null);
     }
@@ -1388,8 +1367,9 @@ const BLACK_VALUE_LONG = [
   "--required-version",
   "--workers",
   "--python-cell-magics",
+  "--stdin-filename",
 ];
-const BLACK_VALUE_SHORT = ["-l", "-t"];
+const BLACK_VALUE_SHORT = ["-l", "-t", "-c"];
 
 function classifyBlack(ctx, args) {
   if (hasStandardHelp(args)) {
@@ -1571,7 +1551,11 @@ function classifyMake(ctx, args) {
       break;
     }
     if (token.startsWith("-")) {
-      if (token === "-j" && i + 1 < args.length && /^\d+$/.test(args[i + 1])) {
+      if (
+        (token === "-j" || token === "--jobs") &&
+        i + 1 < args.length &&
+        /^\d+$/.test(args[i + 1])
+      ) {
         i++;
         continue;
       }
@@ -1608,9 +1592,38 @@ function classifyCheckLocal(ctx, args) {
   return eligible(ctx, "test", "full", "eligible_test", null);
 }
 
-function extractPythonModule(args) {
-  if (args[0] !== "-m" || args.length < 2) return null;
-  return { module: args[1], rest: args.slice(2) };
+function isPythonProgram(command) {
+  if (command === "python") return true;
+  if (!command.startsWith("python")) return false;
+  const rest = command.slice("python".length);
+  const [major, ...parts] = rest.split(".");
+  if (!major || !/^\d+$/.test(major)) return false;
+  return parts.every((part) => part.length > 0 && /^\d+$/.test(part));
+}
+
+function pythonModuleIndex(args) {
+  let index = 0;
+  while (index < args.length) {
+    const token = args[index];
+    if (token === "--") return null;
+    if (token === "-m") return index;
+    if (
+      token === "-c" ||
+      (token.startsWith("-c") && token.length > 2) ||
+      (token.startsWith("-") &&
+        !token.startsWith("--") &&
+        token.slice(1).includes("c"))
+    ) {
+      return null;
+    }
+    if (!token.startsWith("-") || token === "-") return null;
+    if (token === "-W" || token === "-X" || token === "-Q") {
+      index += 2;
+    } else {
+      index += 1;
+    }
+  }
+  return null;
 }
 
 export function classifyCheckInvocation({
@@ -1660,19 +1673,20 @@ export function classifyCheckInvocation({
     return classifyPytest(ctx, args);
   }
 
-  if (/^python(?:3(?:\.\d+)?)?$/.test(command)) {
-    const mod = extractPythonModule(args);
-    if (mod) {
-      const moduleName = mod.module.toLowerCase();
+  if (isPythonProgram(command)) {
+    const moduleIndex = pythonModuleIndex(args);
+    if (moduleIndex !== null) {
+      const moduleName = args[moduleIndex + 1]?.toLowerCase();
+      const rest = args.slice(moduleIndex + 2);
       if (moduleName === "pytest" || moduleName === "py.test") {
-        return classifyPytest(ctx, mod.rest);
+        return classifyPytest(ctx, rest);
       }
       if (moduleName === "unittest") {
-        return classifyPythonUnittest(ctx, mod.rest);
+        return classifyPythonUnittest(ctx, rest);
       }
-      if (moduleName === "ruff") return classifyRuff(ctx, mod.rest);
-      if (moduleName === "black") return classifyBlack(ctx, mod.rest);
-      if (moduleName === "mypy") return classifyMypy(ctx, mod.rest);
+      if (moduleName === "ruff") return classifyRuff(ctx, rest);
+      if (moduleName === "black") return classifyBlack(ctx, rest);
+      if (moduleName === "mypy") return classifyMypy(ctx, rest);
       return reject(ctx, "unsupported_invocation", true);
     }
     if (

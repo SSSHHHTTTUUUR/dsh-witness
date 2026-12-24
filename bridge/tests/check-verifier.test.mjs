@@ -169,6 +169,27 @@ test("external workdir outside workspace is non-proof external scope", () => {
       test_runner: null,
     });
   }
+  for (const workdir of [
+    "~",
+    "~/",
+    "$HOME",
+    "${HOME}",
+    "~/repo",
+    "$HOME/repo",
+    "${HOME}/repo",
+  ]) {
+    assertClassification(
+      classify("cargo", ["test"], { workdir, workspace: "/work/repo" }),
+      {
+        verifier_kind: "unknown",
+        verification_scope: "non_proof",
+        proof_eligible: false,
+        eligibility_reason: "external_scope",
+        may_mutate: true,
+        test_runner: null,
+      },
+    );
+  }
   assertClassification(
     classify("cargo", ["test"], { workdir: "/work/repo/pkg", workspace: "/work/repo" }),
     { verification_scope: "full", eligibility_reason: "eligible_test", may_mutate: false },
@@ -457,11 +478,11 @@ test("node test, verify.mjs and option handling", () => {
     test_runner: null,
   });
   assertClassification(classify("node", ["scripts/verify.mjs", "--watch"]), {
-    verifier_kind: "test",
-    verification_scope: "full",
-    proof_eligible: true,
-    eligibility_reason: "eligible_test",
-    may_mutate: false,
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: "mutating_flag",
+    may_mutate: true,
     test_runner: null,
   });
   assertClassification(classify("node", ["--help"]), {
@@ -794,6 +815,86 @@ test("canonical parity classifications", () => {
     rejected("mutating_flag", true),
   );
   assertClassification(classify("make", ["test", "clean"]), rejected("unsupported_invocation", true));
+});
+
+test("canonical parity edge cases", () => {
+  const rejected = (reason, mayMutate) => ({
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: reason,
+    may_mutate: mayMutate,
+    test_runner: null,
+  });
+  const eligibleTest = (scope, runner) => ({
+    verifier_kind: "test",
+    verification_scope: scope,
+    proof_eligible: true,
+    eligibility_reason: "eligible_test",
+    may_mutate: false,
+    test_runner: runner ?? null,
+  });
+
+  assertClassification(
+    classify("ruff", ["format", "--", "--check"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("ruff", ["--config", "ruff.toml", "check", "--fix"]),
+    rejected("unsupported_invocation", true),
+  );
+  assertClassification(
+    classify("black", ["--config", "--check"]),
+    rejected("mutating_flag", true),
+  );
+  for (const listFlag of ["--list=foo", "--listTests=foo", "--list-tests=foo"]) {
+    assertClassification(
+      classify("npm", ["run", "test", "--", listFlag]),
+      rejected("list_only", false),
+    );
+  }
+  assertClassification(
+    classify("pytest", ["--ignore=tests/slow"]),
+    eligibleTest("filtered", "pytest"),
+  );
+  assertClassification(
+    classify("pytest", ["--ignore-glob=tests/slow*"]),
+    eligibleTest("filtered", "pytest"),
+  );
+  for (const [program, args] of [
+    ["python3", ["-u", "-m", "pytest"]],
+    ["python3", ["-W", "ignore", "-m", "pytest"]],
+    ["python3", ["-B", "-s", "-S", "-E", "-I", "-OO", "-q", "-v", "-X", "dev", "-m", "pytest"]],
+    ["python3.12.1", ["-m", "pytest"]],
+  ]) {
+    assertClassification(classify(program, args), eligibleTest("full", "pytest"));
+  }
+  assertClassification(
+    classify("make", ["--jobs", "4", "test"]),
+    eligibleTest("full", null),
+  );
+  assertClassification(
+    classify("make", ["--jobs=4", "test"]),
+    eligibleTest("full", null),
+  );
+  assertClassification(
+    classify("make", ["-nq", "test"]),
+    rejected("dry_run", false),
+  );
+  assertClassification(
+    classify("make", ["test", "--", "-n"]),
+    rejected("unsupported_invocation", true),
+  );
+  for (const logfile of [["--logfile", "out.log"], ["--logfile=out.log"]]) {
+    assertClassification(
+      classify("cargo", ["test", ...logfile]),
+      rejected("mutating_flag", true),
+    );
+  }
+  assertClassification(
+    classify("node", ["verify.mjs", "--watch"]),
+    rejected("mutating_flag", true),
+  );
 });
 
 test("unknown commands and shells", () => {

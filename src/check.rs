@@ -154,6 +154,29 @@ fn has_help_or_version(tokens: &[String]) -> bool {
     })
 }
 
+fn value_option_match(token: &str, long_names: &[&str], short_names: &[&str]) -> Option<bool> {
+    for name in long_names {
+        if token == *name {
+            return Some(true);
+        }
+        if token.len() > name.len()
+            && token.starts_with(name)
+            && token.as_bytes()[name.len()] == b'='
+        {
+            return Some(false);
+        }
+    }
+    for name in short_names {
+        if token == *name {
+            return Some(true);
+        }
+        if token.starts_with(name) && token.len() > name.len() {
+            return Some(false);
+        }
+    }
+    None
+}
+
 pub fn classify_check_invocation(
     program: &str,
     args: &[String],
@@ -471,19 +494,8 @@ fn classify_cargo_nextest(
 }
 
 fn cargo_test_mutating(args: &[String]) -> bool {
-    let mut after_separator = false;
-    for token in args {
-        if !after_separator {
-            if token == "--" {
-                after_separator = true;
-            }
-            continue;
-        }
-        if token == "--logfile" || token.starts_with("--logfile=") {
-            return true;
-        }
-    }
-    false
+    args.iter()
+        .any(|token| token == "--logfile" || token.starts_with("--logfile="))
 }
 
 fn cargo_test_filtered(args: &[String]) -> bool {
@@ -1264,30 +1276,69 @@ fn classify_ruff(args: &[String], _via_python: bool) -> CheckClassification {
     if has_help_or_version(args) {
         return rejected("help_or_version", false);
     }
+    const VALUE_LONG: &[&str] = &[
+        "--config",
+        "--cache-dir",
+        "--color",
+        "--output-format",
+        "--line-length",
+        "--target-version",
+        "--select",
+        "--ignore",
+        "--extend-select",
+        "--extend-ignore",
+        "--exclude",
+        "--extend-exclude",
+        "--per-file-ignores",
+        "--fixable",
+        "--unfixable",
+        "--stdin-filename",
+    ];
     let first = args.first().map(String::as_str);
-    let mutating = args.iter().any(|token| {
+    let any_mutating = args.iter().any(|token| {
         matches!(token.as_str(), "--fix" | "--fix-only")
             || token.starts_with("--fix=")
             || token.starts_with("--fix-only=")
     });
     match first {
-        Some("check") => {
-            if mutating {
-                rejected("mutating_flag", true)
-            } else {
-                eligible("lint", "lint", "eligible_lint", None)
+        Some(subcommand @ ("check" | "format")) => {
+            let sub_args = &args[1..];
+            let mut mutating = false;
+            let mut has_check = false;
+            let mut index = 0;
+            while index < sub_args.len() {
+                let token = sub_args[index].as_str();
+                if token == "--" {
+                    break;
+                }
+                if matches!(token, "--fix" | "--fix-only")
+                    || token.starts_with("--fix=")
+                    || token.starts_with("--fix-only=")
+                {
+                    mutating = true;
+                    index += 1;
+                    continue;
+                }
+                if let Some(exact) = value_option_match(token, VALUE_LONG, &["-c"]) {
+                    index += 1 + usize::from(exact && index + 1 < sub_args.len());
+                    continue;
+                }
+                if subcommand == "format" && token == "--check" {
+                    has_check = true;
+                }
+                index += 1;
             }
-        }
-        Some("format") => {
             if mutating {
                 rejected("mutating_flag", true)
-            } else if args.iter().skip(1).any(|token| token == "--check") {
+            } else if subcommand == "check" {
+                eligible("lint", "lint", "eligible_lint", None)
+            } else if has_check {
                 eligible("format", "format", "eligible_format", None)
             } else {
                 rejected("mutating_flag", true)
             }
         }
-        Some(first) if first.starts_with('-') => rejected("unsupported_invocation", mutating),
+        Some(first) if first.starts_with('-') => rejected("unsupported_invocation", any_mutating),
         _ => unknown(),
     }
 }
@@ -1296,14 +1347,38 @@ fn classify_black(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
         return rejected("help_or_version", false);
     }
+    const VALUE_LONG: &[&str] = &[
+        "--config",
+        "--line-length",
+        "--target-version",
+        "--exclude",
+        "--include",
+        "--extend-exclude",
+        "--force-exclude",
+        "--required-version",
+        "--workers",
+        "--python-cell-magics",
+        "--stdin-filename",
+        "--code",
+    ];
+    const VALUE_SHORT: &[&str] = &["-l", "-t", "-c"];
     let mut has_check_or_diff = false;
-    for token in args {
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
         if token == "--" {
             break;
         }
-        if matches!(token.as_str(), "--check" | "--diff") {
+        if matches!(token, "--check" | "--diff") {
             has_check_or_diff = true;
+            index += 1;
+            continue;
         }
+        if let Some(exact) = value_option_match(token, VALUE_LONG, VALUE_SHORT) {
+            index += 1 + usize::from(exact && index + 1 < args.len());
+            continue;
+        }
+        index += 1;
     }
     if has_check_or_diff {
         eligible("format", "format", "eligible_format", None)
@@ -1370,10 +1445,12 @@ fn classify_npm(args: &[String]) -> CheckClassification {
     if has_help_or_version(rest) {
         return rejected("help_or_version", false);
     }
-    if rest
-        .iter()
-        .any(|token| matches!(token.as_str(), "--listTests" | "--list-tests" | "--list"))
-    {
+    if rest.iter().any(|token| {
+        matches!(token.as_str(), "--listTests" | "--list-tests" | "--list")
+            || token.starts_with("--listTests=")
+            || token.starts_with("--list-tests=")
+            || token.starts_with("--list=")
+    }) {
         return rejected("list_only", false);
     }
     eligible("test", "full", "eligible_test", None)
@@ -1383,15 +1460,7 @@ fn classify_make(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
         return rejected("help_or_version", false);
     }
-    const DRY_RUN: &[&str] = &[
-        "-n",
-        "--dry-run",
-        "--just-print",
-        "--recon",
-        "-q",
-        "--question",
-    ];
-    if args.iter().any(|token| DRY_RUN.contains(&token.as_str())) {
+    if make_has_dry_run_flag(args) {
         return rejected("dry_run", false);
     }
     const VALUED: &[&str] = &[
@@ -1470,6 +1539,24 @@ fn classify_make(args: &[String]) -> CheckClassification {
     } else {
         rejected("unsupported_invocation", true)
     }
+}
+
+fn make_has_dry_run_flag(args: &[String]) -> bool {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if matches!(
+            token.as_str(),
+            "-n" | "--dry-run" | "--just-print" | "--recon" | "-q" | "--question"
+        ) || (token.starts_with('-')
+            && token.len() > 1
+            && token[1..].chars().all(|ch| ch == 'n' || ch == 'q'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_make_variable_assignment(token: &str) -> bool {

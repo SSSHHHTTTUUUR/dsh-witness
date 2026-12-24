@@ -177,6 +177,38 @@ async function bridgeFixture(t, {
   return { ctx, calls, worker, hook, step, runCheck, runReadLog, runTool, stop, lastDiagnose, workspace };
 }
 
+async function compactionAnchor(fixture, id, base = 100) {
+  const { hook, worker } = fixture;
+  const event = (type, seq, data) => hook("session/event", worker.session, { type, seq, data });
+  event("compaction/start", base + 2, { compactionId: id, turn: 1 });
+  event("compaction/summary", base + 3, {
+    compactionId: id,
+    summary: [{ type: "text", text: "PRIVATE SUMMARY" }],
+    rawOutput: { text: "PRIVATE RAW" },
+    shadowedRange: { start: 1, end: 10 },
+    shadowedSeqs: [1, 2],
+    shadowedTokenCount: 100,
+    provider: "test",
+    model: "test",
+    maxTokens: 1024,
+    usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+  });
+  event("user/message", base + 4, {
+    source: { kind: "compact-checkpoint", compactionId: id },
+    content: [{ type: "text", text: "PRIVATE CHECKPOINT" }],
+  });
+  event("compaction/end", base + 5, { compactionId: id });
+  const delivered = await hook("agent/pre-step", {
+    agent: worker,
+    messages: [],
+    step: 2,
+    turn: 1,
+  }, () => ({ kind: "enter", messages: [] }));
+  return delivered.messages
+    .find((message) => message?.source?.form === "compaction-anchor")
+    ?.content?.[0]?.text || "";
+}
+
 test("check tools register unconditionally before config and read_check_log stays safe", () => {
   const ctx = makeCtx();
   apply(ctx, {});
@@ -404,6 +436,7 @@ test("post-spawn cancelled and incomplete infra checks remain mutating in bridge
   });
   let body = lastBody();
   assert.equal(body.process_spawned, false);
+  assert.equal(body.cleanup_incomplete, false);
   assert.equal(body.mutated, false);
   assert.equal(body.mutation, "unchanged");
 
@@ -430,6 +463,7 @@ test("post-spawn cancelled and incomplete infra checks remain mutating in bridge
   });
   body = lastBody();
   assert.equal(body.process_spawned, false);
+  assert.equal(body.cleanup_incomplete, true);
   assert.equal(body.mutated, true);
   assert.equal(body.mutation, "unknown");
 
@@ -446,6 +480,27 @@ test("post-spawn cancelled and incomplete infra checks remain mutating in bridge
   body = lastBody();
   assert.equal(body.mutated, false);
   assert.equal(body.mutation, "unchanged");
+
+  await runCheck({
+    checkId: "pass-cleanup",
+    seq: 5,
+    args: { program: "cargo", args: ["test"], workdir: workspace },
+    value: checkValue({
+      status: "passed",
+      exit_code: 0,
+      process_spawned: true,
+      cleanup_incomplete: true,
+      proof_eligible: true,
+      verification_scope: "full",
+      verifier_kind: "test",
+      freshness: "fresh",
+    }),
+  });
+  body = lastBody();
+  assert.equal(body.process_spawned, true);
+  assert.equal(body.cleanup_incomplete, true);
+  assert.equal(body.mutated, true);
+  assert.equal(body.mutation, "unknown");
 });
 
 test("diagnostics deduplicates check ids and keeps wire schema strict", async (t) => {
@@ -593,6 +648,105 @@ test("post-spawn cancellation invalidates evidence while pre-spawn cancellation 
   );
 });
 
+test("diagnostics never records an incomplete-cleanup pass as proof and clears prior evidence", async (t) => {
+  const fixture = await bridgeFixture(t);
+  const { step, runTool, runCheck, stop, lastDiagnose, workspace } = fixture;
+  await step("Run tests");
+  await runTool("read", { path: "src/lib.rs" }, "source observation before cleanup");
+  await runCheck({
+    checkId: "cleanup-pass",
+    seq: 1,
+    args: { program: "cargo", args: ["test"], workdir: workspace },
+    value: {
+      status: "passed",
+      exit_code: 0,
+      process_spawned: true,
+      cleanup_incomplete: true,
+      freshness: "fresh",
+      proof_eligible: true,
+      verification_scope: "full",
+      verifier_kind: "test",
+    },
+  });
+  await stop();
+  const acceptance = lastDiagnose("acceptance");
+  assert.ok(acceptance);
+  const evidence = acceptance.body.evidence;
+  assert.equal(evidence.some((entry) => entry.ok === true && /cargo test/.test(entry.text)), false);
+  assert.equal(evidence.some((entry) => /source observation before cleanup/.test(entry.text)), false);
+});
+
+test("compaction does not record incomplete-cleanup passes and clears prior evidence", async (t) => {
+  const fixture = await bridgeFixture(t, { flags: { workflow_mode: "off" } });
+  const { hook, worker, runCheck, workspace } = fixture;
+  await hook("session/event", worker.session, {
+    type: "user/message",
+    seq: 1,
+    data: { source: { kind: "user" }, content: [{ type: "text", text: "Run cargo test" }] },
+  });
+  await runCheck({
+    checkId: "compact-pass",
+    seq: 1,
+    value: { output_tail: "OK" },
+  });
+  await runCheck({
+    checkId: "cleanup-pass",
+    seq: 2,
+    args: { program: "cargo", args: ["test"], workdir: workspace },
+    value: {
+      status: "passed",
+      exit_code: 0,
+      process_spawned: true,
+      cleanup_incomplete: true,
+      freshness: "fresh",
+      proof_eligible: true,
+      verification_scope: "full",
+      verifier_kind: "test",
+      output_tail: "OK",
+    },
+  });
+  const anchor = await compactionAnchor(fixture, "cleanup-incomplete");
+  assert.doesNotMatch(anchor, /cargo test \[exit 0\]/);
+});
+
+test("compaction deduplicates check ids before mutating evidence invalidation", async (t) => {
+  const fixture = await bridgeFixture(t, { flags: { workflow_mode: "off" } });
+  const { hook, worker, runCheck, workspace } = fixture;
+  await hook("session/event", worker.session, {
+    type: "user/message",
+    seq: 1,
+    data: { source: { kind: "user" }, content: [{ type: "text", text: "Run cargo test" }] },
+  });
+  const mutatingArgs = { program: "cargo", args: ["fmt"], workdir: workspace };
+  const mutatingValue = {
+    status: "passed",
+    exit_code: 0,
+    freshness: "fresh",
+    proof_eligible: false,
+    verification_scope: "non_proof",
+    verifier_kind: "unknown",
+    cleanup_incomplete: false,
+    process_spawned: true,
+    output_tail: "",
+  };
+  await runCheck({ checkId: "seed", seq: 1, value: { output_tail: "OK" } });
+  await runCheck({
+    checkId: "mut-1",
+    seq: 2,
+    args: mutatingArgs,
+    value: mutatingValue,
+  });
+  await runCheck({ checkId: "after", seq: 3, value: { output_tail: "OK2" } });
+  await runCheck({
+    checkId: "mut-1",
+    seq: 4,
+    args: mutatingArgs,
+    value: mutatingValue,
+  });
+  const anchor = await compactionAnchor(fixture, "dedup-mutating");
+  assert.match(anchor, /cargo test \[exit 0\]/);
+});
+
 test("mutating post-execute bumps the epoch before awaiting next", async (t) => {
   const fixture = await bridgeFixture(t, { flags: { workflow_mode: "off" } });
   const { hook, worker, workspace, calls } = fixture;
@@ -733,6 +887,9 @@ test("zero_tests, stale, filtered, and non-proof checks never satisfy proof", ()
     { freshness: "stale" },
     { proof_eligible: false, verification_scope: "non_proof", verifier_kind: "unknown" },
     { status: "unknown" },
+    { authorization: undefined },
+    { authorization: null },
+    { authorization: "denied" },
   ]) {
     const entry = checkEntry(overrides);
     const result = evaluateStructuredRequirements(requirements, [entry]);
@@ -939,6 +1096,132 @@ test("non-test verifiers cannot clear an unresolved failed test", () => {
     verifierKind: "test",
   });
   assert.equal(passed.verification, "passed");
+});
+
+test("noteToolOutcome treats incomplete cleanup as mutation and tracks unresolved test failures", () => {
+  const base = noteUserInstruction("Run the tests");
+  const cleanupPass = noteToolOutcome({ ...base, mutated: true }, {
+    name: "run_check",
+    command: "cargo test",
+    mutation: "unchanged",
+    exitCode: 0,
+    checkId: "cleanup-pass",
+    checkStatus: "passed",
+    checkScope: "full",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 1,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "test",
+    cleanupIncomplete: true,
+  });
+  assert.notEqual(cleanupPass.verification, "passed");
+  assert.equal(cleanupPass.mutated, true);
+  const cancelledPost = noteToolOutcome({ ...base, mutated: true }, {
+    name: "run_check",
+    command: "cargo test",
+    mutation: "unchanged",
+    exitCode: null,
+    checkId: "cancel-post",
+    checkStatus: "cancelled",
+    checkScope: "full",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 1,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "test",
+    processSpawned: true,
+    cleanupIncomplete: false,
+  });
+  assert.equal(cancelledPost.mutated, true);
+
+  const failedLint = noteToolOutcome(base, {
+    name: "run_check",
+    command: "cargo clippy",
+    mutation: "unchanged",
+    exitCode: 1,
+    checkId: "lint-fail",
+    checkStatus: "failed",
+    checkScope: "lint",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 1,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "lint",
+  });
+  assert.equal(failedLint.verification, "failed");
+  assert.equal(failedLint.hasUnremediatedTestFailure, false);
+  const passedLint = noteToolOutcome(failedLint, {
+    name: "run_check",
+    command: "cargo clippy",
+    mutation: "unchanged",
+    exitCode: 0,
+    checkId: "lint-pass",
+    checkStatus: "passed",
+    checkScope: "lint",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 2,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "lint",
+  });
+  assert.equal(passedLint.verification, "passed");
+
+  const failedTest = noteToolOutcome(base, {
+    name: "run_check",
+    command: "cargo test",
+    mutation: "unchanged",
+    exitCode: 1,
+    checkId: "test-fail",
+    checkStatus: "failed",
+    checkScope: "full",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 1,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "test",
+  });
+  assert.equal(failedTest.verification, "failed");
+  assert.equal(failedTest.hasUnremediatedTestFailure, true);
+  const lintAfterTest = noteToolOutcome(failedTest, {
+    name: "run_check",
+    command: "cargo clippy",
+    mutation: "unchanged",
+    exitCode: 0,
+    checkId: "lint-after-test",
+    checkStatus: "passed",
+    checkScope: "lint",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 2,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "lint",
+  });
+  assert.equal(lintAfterTest.verification, "failed");
+  assert.equal(lintAfterTest.hasUnremediatedTestFailure, true);
+  const passedTest = noteToolOutcome(lintAfterTest, {
+    name: "run_check",
+    command: "cargo test",
+    mutation: "unchanged",
+    exitCode: 0,
+    checkId: "test-pass",
+    checkStatus: "passed",
+    checkScope: "full",
+    proofEligible: true,
+    zeroTests: false,
+    checkSeq: 3,
+    freshness: "fresh",
+    authorization: "allowed",
+    verifierKind: "test",
+  });
+  assert.equal(passedTest.verification, "passed");
+  assert.equal(passedTest.hasUnremediatedTestFailure, false);
 });
 
 test("compaction anchor keeps fresh run_check proof, ignores stale results, and records failed checks without logs", async (t) => {

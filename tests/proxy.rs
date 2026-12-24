@@ -5796,6 +5796,112 @@ async fn run_check_post_spawned_state_controls_prelaunch_mutation() {
 }
 
 #[tokio::test]
+async fn run_check_post_cleanup_and_post_spawn_failures_force_dirty() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.verdicts_path = verdict_path("run-check-cleanup-dirty");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let post = |id: &str, overrides: serde_json::Value| {
+        let mut body = run_check_post_body(id);
+        for (key, value) in overrides.as_object().expect("override object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    let cleanup_pass = post(
+        "cleanup-incomplete-pass",
+        serde_json::json!({"cleanup_incomplete": true}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &cleanup_pass).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "a passed cargo test with cleanup_incomplete=true must set dirty and not clear it"
+    );
+
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &run_check_post_body("clear-after-cleanup"),
+    )
+    .await;
+    assert!(!run_check_is_dirty(&client, &app).await);
+
+    let post_spawn_cancel = post(
+        "cancelled-post-spawn",
+        serde_json::json!({
+            "check_status": "cancelled",
+            "exit_code": null,
+            "proof_eligible": false,
+            "zero_tests": null,
+            "process_spawned": true,
+            "cleanup_incomplete": false,
+        }),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &post_spawn_cancel).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "a post-spawn cancellation must dirty even when may_mutate is false"
+    );
+
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &run_check_post_body("clear-after-post-spawn"),
+    )
+    .await;
+    assert!(!run_check_is_dirty(&client, &app).await);
+
+    let cleanup_cancel = post(
+        "cancelled-cleanup-incomplete",
+        serde_json::json!({
+            "check_status": "cancelled",
+            "exit_code": null,
+            "proof_eligible": false,
+            "zero_tests": null,
+            "process_spawned": false,
+            "cleanup_incomplete": true,
+        }),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &cleanup_cancel).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "incomplete cleanup must dirty even before spawn when may_mutate is false"
+    );
+
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &run_check_post_body("clear-after-cleanup-cancel"),
+    )
+    .await;
+    assert!(!run_check_is_dirty(&client, &app).await);
+
+    let spawn_error = post(
+        "spawn-error-prelaunch",
+        serde_json::json!({
+            "check_status": "spawn_error",
+            "program": "cargo",
+            "args": ["fmt"],
+            "exit_code": null,
+            "proof_eligible": false,
+            "zero_tests": null,
+            "process_spawned": false,
+        }),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &spawn_error).await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "spawn_error with process_spawned=false stays pre-launch and must not dirty"
+    );
+}
+
+#[tokio::test]
 async fn run_check_non_test_pass_does_not_clear_unresolved_test_failure() {
     let proxy = spawn_forward_proxy().await;
     let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);

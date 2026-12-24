@@ -954,7 +954,7 @@ function typedProof(req, entry) {
         check.status === "zero_tests" || check.status === "unknown" ||
         check.proof_eligible === false || check.verification_scope === "non_proof" ||
         check.verifier_kind === "unknown" ||
-        (typeof check.authorization === "string" && check.authorization !== "allowed")) {
+        check.authorization !== "allowed") {
       return false;
     }
   }
