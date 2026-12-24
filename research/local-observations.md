@@ -144,3 +144,35 @@ The second correction also had two locally unverified acceptance checkpoints. It
 Final experiment totals span nine invocations in six sessions. There were 788 raw tool results, 787 pre-execution allows and three local env-print denials. Nine triage and two acceptance judge calls took 37.155 seconds. Plan and course checkpoints remained absent. Seven acceptance checkpoints were unverified and two failed, with zero verified. There were eight local prechecks including the explicit review call, and four single continuations. Worker steps reported 2,404,557 input, 69,253,978 cache-read and 520,984 output tokens, a cache-read/input ratio of 28.80. Final task snapshots include 68 stale invalidations over 75 recorded observations. Integration and independent review found concrete product issues where the judge reported coverage or evidence gaps. Replay the zero-current-evidence path across both fresh and resumed sessions, including silent successful verifiers, and regress acceptance emission after compaction.
 
 The final integrated checks passed with 1,443 application tests, ten ignored, and three localization tests. The visual smoke matrix rendered 196 screenshots. Six additional editor screenshots covered three densities, and interactive preview switching was inspected in a virtual display. Independent review recorded a nonblocking ambiguity involving legacy mixed-width code fences and confirmed the product fixes. These are integrator and reviewer outcomes, separate from the worker acceptance totals.
+
+## Experimental review with parallel cold builds, 2026-12-20
+
+Seven isolated headless invocations in four sessions covered a read-only toolchain probe, a range-aware markup parser, editor modes, localization, interactive editing and corrections in a multi-crate Rust desktop app. Matching clean proxy and bridge builds ran with advisory configuration and experimental review enabled. Telemetry reported experimental-review. Versions were dsh 0.3.0-rc.2, TUI 0.21.3 and Node v24.22.3. All exits were zero with completed finals and empty stderr. Elapsed seconds in dispatch order were 13, 1,334, 2,886, 661, 2,740, 785 and 1,780. Parallel cold builds used disk-backed scratch. No quota or closed-log error appeared and no run directory remained. Signal cleanup was untested.
+
+| Last funnel per assignment | Results | Eligible | Recorded | Current | Selected | Cited | Non-proof | Masked exit | Stale | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Probe | 2 | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| Parser | 28 | 20 | 19 | 7 | 7 | 3 | 7 | 2 | 9 | 0 |
+| Modes | 160 | 133 | 124 | 32 | 24 | 2 | 36 | 0 | 92 | 8 |
+| Separator correction | 19 | 17 | 16 | 5 | 5 | 1 | 3 | 0 | 10 | 0 |
+| Nested markup correction | 12 | 9 | 8 | 5 | 5 | 2 | 4 | 0 | 3 | 0 |
+| Interaction correction | 58 | 49 | 43 | 14 | 14 | 2 | 7 | 8 | 26 | 0 |
+| Total | 279 | 230 | 210 | 63 | 55 | 10 | 59 | 10 | 140 | 8 |
+
+Aborted, before-write, concurrent, resumed-untracked and additional checks were zero. Class counts were 36 test, 10 fmt, 8 diff, 2 lint and 1 other. All twelve acceptance snapshots summed to 115 current, 107 selected and 19 cited. Initial interaction triage was unavailable and that invocation had no acceptance funnel.
+
+| Evidence segments | Passed | Failed | Masked exit | Non-proof | Pending writer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Test | 19 | 10 | 24 | 5 | 1 |
+| Fmt | 8 | 3 | 2 | 0 | 0 |
+| Diff | 10 | 0 | 0 | 0 | 0 |
+| Lint | 2 | 0 | 0 | 0 | 0 |
+| Other | 0 | 0 | 1 | 0 | 0 |
+
+Green test summaries with zero failures produced passing segments. Standalone temporary log removal after checks left seven and eleven current observations at the next stops. Later edits invalidated evidence selectively. Resumed tasks retained current evidence after fresh checks, but the counters alone cannot prove survival of each pre-resume observation.
+
+There were 425 raw results and 425 local pre-execution allows. Seven triage calls and ten acceptance judge calls took 48.525 seconds including unavailable triage. No plan or course review appeared. Acceptance returned zero verified, six unverified (including two local prechecks) and six failed, including three explicit failed calls. Three single continuations fired. The probe repeated a successful version check and stayed locally unverified. Parser review questioned test-first evidence and command form, then moved from failed to unverified after plain checks. Interaction review flagged scope and baseline against preloaded edits and remained failed after repeated green checks. Some intermediate commands did mask exits despite the briefs. No continuation identified a product defect. Independent review caught offset hit testing, formatting after collapse and a false checkbox inside nested code. Integrated lint found four errors. All three review findings were corrected and independently rechecked.
+
+Worker usage was 1,437,103 input, 47,994,596 cache-read and 427,566 output tokens (33.40 cache-read per input), with no missing step samples. Compaction usage was 61,221 prompt / 3,170 output and 61,047 / 853. Summary calls separately reported 210,914 / 4,714 and 211,492 / 3,196. Anchors were 2,203 and 2,622 bytes with four confirmed observations each. One restore reported eighteen open obligations. No prune-only event appeared. Write boundaries and final checks held through compaction. Before a controlled comparison, distinguish inherited changes from worker edits, suppress read-only retries and account for missing acceptance after unavailable triage.
+
+Final integrated formatting and lint passed, as did 1,475 application tests and three localization checks. Ten tests were ignored. The visual smoke matrix produced 196 screenshots. Interactive checks covered four modes at three densities in a virtual display.
