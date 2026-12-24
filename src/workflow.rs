@@ -97,6 +97,10 @@ pub struct Workflow {
     /// overwriting a transition that landed while the judge was in flight.
     pub generation: u64,
     pub(crate) accounted_edits: std::collections::VecDeque<String>,
+    pub(crate) accounted_checks: std::collections::VecDeque<String>,
+    pub(crate) last_check_seq: u64,
+    pub(crate) last_failed_check_seq: u64,
+    pub(crate) last_mutation_seq: u64,
 }
 
 impl Workflow {
@@ -131,6 +135,10 @@ impl Default for Workflow {
             approved_plan: None,
             dirty_since_last_verification: false,
             accounted_edits: Default::default(),
+            accounted_checks: Default::default(),
+            last_check_seq: 0,
+            last_failed_check_seq: 0,
+            last_mutation_seq: 0,
             consecutive_stop_signals: 0,
             workspace: String::new(),
             triage: None,
@@ -205,6 +213,51 @@ pub fn pre_execute_with_paths(
     Gate {
         action: "deny",
         reason,
+        policy: Some("staged-lock"),
+    }
+}
+
+/// Pre-execution gate for the structured `run_check` tool. Safety rules run in
+/// every mode; the staged write lock blocks only invocations whose
+/// classification says they may mutate.
+pub fn pre_execute_check(
+    state: &Workflow,
+    settings: &Settings,
+    program: &str,
+    args: &[String],
+    workdir: &str,
+) -> Gate {
+    let workspace = state.workspace.trim();
+    let workspace = if workspace.is_empty() {
+        None
+    } else {
+        Some(workspace)
+    };
+    if let Some(denied) =
+        crate::check::check_denial_rule(program, args, workdir, workspace, &settings.host_policy)
+    {
+        return Gate {
+            action: "deny",
+            reason: denied.message,
+            policy: Some(denied.rule),
+        };
+    }
+    let write_blocked = settings.workflow_mode == WorkflowMode::Staged
+        && settings.require_plan_before_write
+        && !state.bypass
+        && state.stage.blocks_writes()
+        && crate::check::classify_check_invocation(program, args, workdir, &state.workspace)
+            .may_mutate;
+    if !write_blocked {
+        return Gate {
+            action: "allow",
+            reason: String::new(),
+            policy: None,
+        };
+    }
+    Gate {
+        action: "deny",
+        reason: write_lock_reason(state),
         policy: Some("staged-lock"),
     }
 }
@@ -350,6 +403,19 @@ pub struct PostNote<'a> {
     pub raw_stop: bool,
 }
 
+pub struct CheckMeta<'a> {
+    pub check_id: Option<&'a str>,
+    pub check_status: Option<&'a str>,
+    pub check_scope: Option<&'a str>,
+    pub proof_eligible: Option<bool>,
+    pub zero_tests: Option<bool>,
+    pub program: Option<&'a str>,
+    pub args: Option<&'a [String]>,
+    pub workdir: &'a str,
+    pub check_seq: Option<u64>,
+    pub signal: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mutation {
@@ -423,6 +489,7 @@ pub fn note_post_with_outcome(
         // read-only inspection; it must not re-dirty the tree it just checked.
         if !pure_verifier {
             state.dirty_since_last_verification = true;
+            state.last_mutation_seq = state.last_mutation_seq.saturating_add(1);
         }
         state.consecutive_stop_signals = 0;
     }
@@ -449,6 +516,120 @@ pub fn note_post_with_outcome(
         state.consecutive_stop_signals = state.consecutive_stop_signals.saturating_add(1);
     }
     // Only a tool step advances the course-check clock.
+    if state.stage == Stage::Execute && has_tool_step {
+        state.tool_steps_since_course_check = state.tool_steps_since_course_check.saturating_add(1);
+    }
+    let (steer, advisory) = match course_steer(state, settings) {
+        Some(steer) => (Some(steer), false),
+        None => {
+            let nudge = course_check_nudge(state, settings);
+            let advisory = nudge.is_some();
+            (nudge, advisory)
+        }
+    };
+    PostUpdate {
+        steer,
+        stage: state.stage,
+        advisory,
+    }
+}
+
+/// Record a structured `run_check` result. Duplicate non-empty `check_id`
+/// values are strict no-ops; classification is recomputed in Rust and must
+/// agree with the caller before a passing check can clear verification state.
+pub fn note_check_post(
+    state: &mut Workflow,
+    settings: &Settings,
+    note: PostNote<'_>,
+    meta: CheckMeta<'_>,
+    outcome: Option<Mutation>,
+    _call_id: Option<&str>,
+    stale: bool,
+) -> PostUpdate {
+    let PostNote {
+        tool,
+        command,
+        mutated: _,
+        exit_code,
+        output_tail,
+        raw_stop,
+    } = note;
+    if let Some(id) = meta.check_id.filter(|id| !id.is_empty()) {
+        if state.accounted_checks.iter().any(|entry| entry == id) {
+            return PostUpdate {
+                steer: None,
+                stage: state.stage,
+                advisory: false,
+            };
+        }
+        if state.accounted_checks.len() >= 512 {
+            state.accounted_checks.pop_front();
+        }
+        state.accounted_checks.push_back(id.to_owned());
+    }
+    let empty: &[String] = &[];
+    let program = meta.program.unwrap_or("");
+    let args = meta.args.unwrap_or(empty);
+    let class =
+        crate::check::classify_check_invocation(program, args, meta.workdir, &state.workspace);
+    let effective_eligible = class.proof_eligible && meta.proof_eligible.unwrap_or(false);
+    let status = meta.check_status.unwrap_or("");
+    let pre_launch = matches!(
+        status,
+        "denied" | "cancelled" | "spawn_error" | "infrastructure_error"
+    );
+    let outcome_changed_or_unknown = matches!(outcome, Some(Mutation::Changed | Mutation::Unknown));
+    let mutating = if !outcome_changed_or_unknown && (pre_launch || (stale && !class.may_mutate)) {
+        false
+    } else {
+        outcome_changed_or_unknown || class.may_mutate
+    };
+    if let Some(seq) = meta.check_seq {
+        state.last_check_seq = state.last_check_seq.max(seq);
+    }
+    if mutating {
+        state.dirty_since_last_verification = true;
+        state.consecutive_stop_signals = 0;
+        state.last_mutation_seq = state.last_mutation_seq.saturating_add(1);
+    }
+    let out_of_order = meta
+        .check_seq
+        .is_some_and(|seq| seq < state.last_failed_check_seq);
+    let can_clear = !stale
+        && status == "passed"
+        && exit_code == Some(0)
+        && meta.signal.is_none()
+        && meta.zero_tests != Some(true)
+        && effective_eligible
+        && matches!(
+            class.verification_scope,
+            "full" | "compile_only" | "format" | "lint" | "diff"
+        )
+        && meta.check_scope != Some("filtered")
+        && !out_of_order
+        && !mutating;
+    if can_clear {
+        state.dirty_since_last_verification = false;
+        state.failed_checks = 0;
+    }
+    let failure_signal = matches!(status, "failed" | "signaled" | "timeout")
+        || matches!(exit_code, Some(code) if code != 0);
+    let applicable = effective_eligible || class.verifier_kind != "unknown";
+    if !stale && failure_signal && applicable {
+        if let Some(seq) = meta.check_seq {
+            state.last_failed_check_seq = state.last_failed_check_seq.max(seq);
+        }
+        if state.stage == Stage::Execute {
+            state.failed_checks = state.failed_checks.saturating_add(1);
+        }
+    }
+    let has_tool_step = !tool.trim().is_empty() || !command.trim().is_empty();
+    let aligned = !stale && plan_aligned(state.approved_plan.as_deref(), command, output_tail);
+    if aligned {
+        state.consecutive_stop_signals = 0;
+    } else if raw_stop && !mutating && !stale && state.stage == Stage::Execute {
+        state.consecutive_stop_signals = state.consecutive_stop_signals.saturating_add(1);
+    }
     if state.stage == Stage::Execute && has_tool_step {
         state.tool_steps_since_course_check = state.tool_steps_since_course_check.saturating_add(1);
     }

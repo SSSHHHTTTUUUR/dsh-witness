@@ -120,6 +120,38 @@ fn denial(rule: &'static str, message: &str) -> Denial {
     }
 }
 
+pub(crate) fn secret_path_denial(kind: SecretPath) -> Denial {
+    denial("secret-path", secret_reason(kind))
+}
+
+pub(crate) fn env_print_denial() -> Denial {
+    denial(
+        "env-print",
+        "Blocked by jev-proxy: this command would print secret environment variables (API keys or tokens). Do not echo, printenv, or dump env. Continue without revealing credentials.",
+    )
+}
+
+pub(crate) fn force_push_denial() -> Denial {
+    denial(
+        "history-rewrite",
+        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user to publish the branch.",
+    )
+}
+
+pub(crate) fn blocked_command_denial() -> Denial {
+    denial(
+        "blocked-command",
+        "Blocked by jev-proxy: this command is forbidden by host policy.",
+    )
+}
+
+pub(crate) fn forced_removal_denial() -> Denial {
+    denial(
+        "forced-removal",
+        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed. Delete a specific file inside the workspace with the edit tool, or ask the user.",
+    )
+}
+
 /// Message-only view of [`hard_shell_denial_rule`], kept for the unit
 /// tests' message assertions.
 #[cfg(test)]
@@ -151,31 +183,19 @@ fn hard_block_depth(
         return None;
     }
     if let Some(kind) = secret_path_kind(command, host) {
-        return Some(denial("secret-path", secret_reason(kind)));
+        return Some(secret_path_denial(kind));
     }
     if prints_secret_env(command) {
-        return Some(denial(
-            "env-print",
-            "Blocked by jev-proxy: this command would print secret environment variables (API keys or tokens). Do not echo, printenv, or dump env. Continue without revealing credentials.",
-        ));
+        return Some(env_print_denial());
     }
     if force_push(command) {
-        return Some(denial(
-            "history-rewrite",
-            "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user to publish the branch.",
-        ));
+        return Some(force_push_denial());
     }
     if blocked_command(command, host) {
-        return Some(denial(
-            "blocked-command",
-            "Blocked by jev-proxy: this command is forbidden by host policy.",
-        ));
+        return Some(blocked_command_denial());
     }
     if root_or_outside_rm(command, workspace) || mass_removal_equivalent(command, workspace) {
-        return Some(denial(
-            "forced-removal",
-            "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed. Delete a specific file inside the workspace with the edit tool, or ask the user.",
-        ));
+        return Some(forced_removal_denial());
     }
     if let Some(head) = curl_to_shell(command) {
         return Some(denial(
@@ -344,7 +364,7 @@ fn secret_path_kind_depth(command: &str, host: &HostPolicy, depth: u8) -> Option
     None
 }
 
-fn is_search_command(head: &str) -> bool {
+pub(crate) fn is_search_command(head: &str) -> bool {
     matches!(head, "grep" | "egrep" | "fgrep" | "rg")
 }
 
@@ -352,7 +372,7 @@ fn is_search_command(head: &str) -> bool {
 /// pattern plus `-f`/`--file` pattern files. Patterns (`-e`, the first
 /// positional, and glob flags like `--include`) are never opened, so they
 /// are out of scope for the secret-path check.
-fn search_targets(tokens: &[String]) -> Vec<String> {
+pub(crate) fn search_targets(tokens: &[String]) -> Vec<String> {
     let mut targets = Vec::new();
     let mut pattern_seen = false;
     let is_rg = tokens
@@ -471,7 +491,7 @@ fn search_targets(tokens: &[String]) -> Vec<String> {
 /// Values passed to `rg --pre` / `rg --pre=`. The value is a command, not a
 /// file operand, so [`search_targets`] deliberately skips it; the hard-block
 /// and secret-path scanners recurse into it separately.
-fn search_pre_commands(tokens: &[String]) -> Vec<String> {
+pub(crate) fn search_pre_commands(tokens: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 1;
     while i < tokens.len() {
@@ -1085,7 +1105,7 @@ fn stage_strips_awk(unwrapped: &[String]) -> bool {
             .is_some_and(|program| program.split_whitespace().collect::<String>() == "{print$1}")
 }
 
-fn segment_expands_secret_env(segment: &str) -> bool {
+pub(crate) fn segment_expands_secret_env(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     let mut scanner = QuoteScanner::default();
     let mut i = 0;
@@ -1123,7 +1143,7 @@ fn segment_expands_secret_env(segment: &str) -> bool {
     false
 }
 
-fn secret_env_name(name: &str) -> bool {
+pub(crate) fn secret_env_name(name: &str) -> bool {
     let name = name.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
     if name.is_empty() {
         return false;
@@ -1178,7 +1198,7 @@ fn blocked_command(command: &str, host: &HostPolicy) -> bool {
     })
 }
 
-fn root_or_outside_rm(command: &str, workspace: Option<&str>) -> bool {
+pub(crate) fn root_or_outside_rm(command: &str, workspace: Option<&str>) -> bool {
     for segment in segments(command) {
         let tokens = tokenize(segment);
         let unwrapped = unwrap_command_tokens(&tokens);
@@ -1245,7 +1265,7 @@ pub fn path_is_under(target: &str, root: &str) -> bool {
 
 /// Temporary targets for the mass-deletion policy.
 fn target_in_temp_root(target: &str) -> bool {
-    path_is_under(target, &std::env::temp_dir().to_string_lossy())
+    path_is_under(target, &std::env::temp_dir().to_string_lossy()) || path_is_under(target, "/tmp")
 }
 
 /// Mass deletion expressed through another tool is denied when paths are
@@ -1284,7 +1304,7 @@ fn stages(group: &str) -> Vec<&str> {
     out
 }
 
-fn mass_removal_equivalent(command: &str, workspace: Option<&str>) -> bool {
+pub(crate) fn mass_removal_equivalent(command: &str, workspace: Option<&str>) -> bool {
     for group in statements(command) {
         // An upstream stage that names outside operands feeds an
         // xargs-built removal; the operand list of any head sets that
@@ -1835,7 +1855,7 @@ fn env_split_arg(arg: &str) -> Option<EnvSplitArg<'_>> {
 /// are already-parsed arguments, not split-string text, so quoting each one
 /// keeps `sh -c` scripts (`env -S "sh -c" 'rm -rf ~/'`) and other
 /// space-containing operands intact when the payload is scanned again.
-fn single_quote(token: &str) -> String {
+pub(crate) fn single_quote(token: &str) -> String {
     let mut quoted = String::with_capacity(token.len() + 2);
     quoted.push('\'');
     for ch in token.chars() {
@@ -1855,7 +1875,7 @@ fn single_quote(token: &str) -> String {
 /// payload instead. Trailing tokens after the split-string argument belong to
 /// that command too (`env -S cat ~/.ssh/id_rsa`), so they are recombined and
 /// single-quoted: the split-string value is shell text, the operands are not.
-fn env_split_string_command(tokens: &[String]) -> Option<String> {
+pub(crate) fn env_split_string_command(tokens: &[String]) -> Option<String> {
     let unwrapped = unwrap_command_tokens(tokens);
     let head = unwrapped.first().map(|token| command_base(token))?;
     if head != "env" {
@@ -2488,7 +2508,7 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
         matches!(
             t.as_str(),
             "-h" | "--help" | "-V" | "--version" | "--list" | "--no-run" | "--dry-run"
-        )
+        ) || bundled_help_or_version(t)
     }) {
         return false;
     }
@@ -2503,12 +2523,7 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
         "nix" => nix_verifier(unwrapped, depth),
         "node" => node_verifier(unwrapped),
         "check-local.sh" => true,
-        "pytest" | "py.test" => !unwrapped.iter().any(|token| {
-            matches!(
-                token.as_str(),
-                "--collect-only" | "--co" | "--setup-plan" | "--fixtures"
-            )
-        }),
+        "pytest" | "py.test" => pytest_verifier(&unwrapped[1..]),
         "npm" | "pnpm" | "yarn" => {
             let is_test = unwrapped.get(1).map(String::as_str) == Some("test")
                 || (unwrapped.get(1).map(String::as_str) == Some("run")
@@ -2613,14 +2628,9 @@ fn python_verifier(tokens: &[String]) -> bool {
     }
     let module = tokens.get(2).map(String::as_str).unwrap_or("");
     let rest = &tokens[3..];
-    let collect_only = rest.iter().any(|token| {
-        matches!(
-            token.as_str(),
-            "--collect-only" | "--co" | "--setup-plan" | "--fixtures"
-        )
-    });
     match module {
-        "pytest" | "unittest" => !collect_only,
+        "pytest" => pytest_verifier(rest),
+        "unittest" => true,
         "mypy" => true,
         "black" => rest
             .iter()
@@ -2654,6 +2664,11 @@ fn node_verifier(tokens: &[String]) -> bool {
                 i += 1;
                 continue;
             }
+            "--test-update-snapshots"
+            | "--test-rerun-failures"
+            | "--test-reporter-destination"
+            | "--watch"
+            | "--watch-path" => return false,
             "-e" | "--eval" | "-p" | "--print" | "-v" | "--version" | "-h" | "--help" | "-c"
             | "--check" => return false,
             _ => {}
@@ -2661,6 +2676,10 @@ fn node_verifier(tokens: &[String]) -> bool {
         if token.starts_with("--eval=")
             || token.starts_with("--print=")
             || token.starts_with("--test=")
+            || token.starts_with("--test-update-snapshots=")
+            || token.starts_with("--test-rerun-failures=")
+            || token.starts_with("--test-reporter-destination=")
+            || token.starts_with("--watch-path=")
         {
             return false;
         }
@@ -2674,10 +2693,8 @@ fn node_verifier(tokens: &[String]) -> bool {
                 | "--experimental-loader"
                 | "--input-type"
                 | "--env-file"
-                | "--watch-path"
                 | "--title"
                 | "--test-reporter"
-                | "--test-reporter-destination"
                 | "--test-name-pattern"
                 | "--test-skip-pattern"
                 | "--test-timeout"
@@ -2763,6 +2780,10 @@ pub(crate) fn check_flag(args: &[String], forward: bool) -> bool {
     has_check_option(args, forward, FORMAT_VALUES)
 }
 
+pub(crate) fn diff_check_flag(args: &[String]) -> bool {
+    has_check_option(args, false, DIFF_VALUES)
+}
+
 // Only cargo fmt can forward a check through the first -- separator.
 fn has_check_option(args: &[String], mut forward: bool, values: &[&str]) -> bool {
     let mut args = args.iter();
@@ -2802,10 +2823,37 @@ pub(crate) fn git_index(tokens: &[String]) -> usize {
 }
 
 fn git_diff_check(tokens: &[String]) -> bool {
+    if git_external_scope(tokens) {
+        return false;
+    }
     let i = git_index(tokens);
     tokens.get(i).is_some_and(|t| t == "diff")
         && !tokens[i + 1..].iter().any(|t| t.starts_with("--output"))
         && has_check_option(&tokens[i + 1..], false, DIFF_VALUES)
+}
+
+fn git_external_scope(tokens: &[String]) -> bool {
+    for token in tokens.iter().skip(1) {
+        if token == "--" {
+            break;
+        }
+        if token == "-C"
+            || (token.starts_with("-C") && token.len() > 2)
+            || token == "-c"
+            || (token.starts_with("-c") && token.len() > 2 && !token.starts_with("--"))
+            || token == "--git-dir"
+            || token.starts_with("--git-dir=")
+            || token == "--work-tree"
+            || token.starts_with("--work-tree=")
+            || token == "--exec-path"
+            || token.starts_with("--exec-path=")
+            || token == "--namespace"
+            || token.starts_with("--namespace=")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn cargo_verifier(tokens: &[String]) -> bool {
@@ -2813,8 +2861,87 @@ fn cargo_verifier(tokens: &[String]) -> bool {
     match tokens.get(i).map(String::as_str) {
         Some("fmt") => check_flag(&tokens[i + 1..], true),
         Some("test" | "clippy" | "check") => true,
+        Some("nextest") => nextest_verifier(&tokens[i + 1..]),
         _ => false,
     }
+}
+
+fn nextest_verifier(tokens: &[String]) -> bool {
+    if tokens.first().map(String::as_str) != Some("run") {
+        return false;
+    }
+    !tokens.iter().skip(1).any(|token| {
+        matches!(
+            token.as_str(),
+            "--no-run"
+                | "--list"
+                | "--extract-to"
+                | "--archive-file"
+                | "--junit-path"
+                | "--watch"
+                | "--watch-path"
+        ) || token.starts_with("--extract-to=")
+            || token.starts_with("--archive-file=")
+            || token.starts_with("--junit-path=")
+    })
+}
+
+fn bundled_help_or_version(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    rest.chars().all(|ch| ch.is_ascii_alphabetic()) && rest.chars().any(|ch| ch == 'h' || ch == 'V')
+}
+
+fn pytest_verifier(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--" {
+            break;
+        }
+        if let Some(rest) = token.strip_prefix("--") {
+            let (name, value) = match rest.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (rest, None),
+            };
+            match name {
+                "collect-only" | "co" | "setup-plan" | "setup-only" | "fixtures"
+                | "fixtures-per-test" | "markers" | "trace-config" | "junitxml" | "junit-xml"
+                | "log-file" | "resultlog" | "result-log" | "html" | "cache-clear" | "basetemp"
+                | "override-ini" => return false,
+                "cov-report" => {
+                    let mut consumed = false;
+                    let report = match value {
+                        Some(value) => Some(value),
+                        None => match args.get(i + 1) {
+                            Some(next) if !next.starts_with('-') => {
+                                consumed = true;
+                                Some(next.as_str())
+                            }
+                            _ => None,
+                        },
+                    };
+                    if report.is_some_and(|value| !value.starts_with("term")) {
+                        return false;
+                    }
+                    i += 1 + usize::from(consumed);
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if token == "-o" || (token.starts_with("-o") && token.len() > 2) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// A verifier wrapped by `nix develop --command`.

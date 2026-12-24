@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
+use crate::check;
 use crate::config::{ApprovalAssist, Mode, ModelPin, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
 use crate::enforce::local_enforce_with_policy;
@@ -1515,26 +1516,64 @@ struct PreBody {
     workspace: String,
 }
 
+fn parse_run_check_args(args: &Value) -> Option<(String, Vec<String>, String)> {
+    let object = args.as_object()?;
+    let program = object.get("program")?.as_str()?.trim();
+    if program.is_empty() {
+        return None;
+    }
+    let args_array = object.get("args")?.as_array()?;
+    let mut parsed = Vec::with_capacity(args_array.len());
+    for item in args_array {
+        parsed.push(item.as_str()?.to_string());
+    }
+    let workdir = object.get("workdir")?.as_str()?;
+    Some((program.to_string(), parsed, workdir.to_string()))
+}
+
 async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoResponse {
     let mut paths = req.paths;
     if !req.path.trim().is_empty() {
         paths.push(req.path.trim().to_string());
     }
-    if !req.args.is_null() {
+    let is_check = check::is_check_tool(&req.tool);
+    if !is_check && !req.args.is_null() {
         paths.extend(policy::extract_fs_operands(&req.tool, &req.args));
     }
+    let parsed_check = if is_check {
+        parse_run_check_args(&req.args)
+    } else {
+        None
+    };
     let gate = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        workflow::pre_execute_with_paths(
-            &state.workflow,
-            &app.inner.settings,
-            &req.tool,
-            &req.command,
-            &paths,
-        )
+        if is_check {
+            match parsed_check {
+                Some((program, args, workdir)) => workflow::pre_execute_check(
+                    &state.workflow,
+                    &app.inner.settings,
+                    &program,
+                    &args,
+                    &workdir,
+                ),
+                None => workflow::Gate {
+                    action: "deny",
+                    reason: "run_check requires structured args with program (string), args (string array), and workdir (string).".to_string(),
+                    policy: Some("invalid-args"),
+                },
+            }
+        } else {
+            workflow::pre_execute_with_paths(
+                &state.workflow,
+                &app.inner.settings,
+                &req.tool,
+                &req.command,
+                &paths,
+            )
+        }
     };
     log_hook(
         &app,
@@ -2221,30 +2260,76 @@ struct PostExecBody {
     workspace: String,
     #[serde(default)]
     stale: bool,
+    #[serde(default)]
+    check_id: Option<String>,
+    #[serde(default)]
+    check_status: Option<String>,
+    #[serde(default)]
+    check_scope: Option<String>,
+    #[serde(default)]
+    proof_eligible: Option<bool>,
+    #[serde(default)]
+    zero_tests: Option<bool>,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    check_seq: Option<u64>,
+    #[serde(default)]
+    signal: Option<String>,
 }
 
 async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl IntoResponse {
     let raw_stop = req.raw.eq_ignore_ascii_case("stop");
+    let is_check = check::is_check_tool(&req.tool) || req.check_id.is_some();
     let update = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        workflow::note_post_with_outcome(
-            &mut state.workflow,
-            &app.inner.settings,
-            workflow::PostNote {
-                tool: &req.tool,
-                command: &req.command,
-                mutated: req.mutated,
-                exit_code: req.exit_code,
-                output_tail: &req.output_tail,
-                raw_stop,
-            },
-            req.mutation,
-            req.call_id.as_deref(),
-            req.stale,
-        )
+        let note = workflow::PostNote {
+            tool: &req.tool,
+            command: &req.command,
+            mutated: req.mutated,
+            exit_code: req.exit_code,
+            output_tail: &req.output_tail,
+            raw_stop,
+        };
+        if is_check {
+            let meta = workflow::CheckMeta {
+                check_id: req.check_id.as_deref(),
+                check_status: req.check_status.as_deref(),
+                check_scope: req.check_scope.as_deref(),
+                proof_eligible: req.proof_eligible,
+                zero_tests: req.zero_tests,
+                program: req.program.as_deref(),
+                args: req.args.as_deref(),
+                workdir: req.workdir.as_deref().unwrap_or(""),
+                check_seq: req.check_seq,
+                signal: req.signal.as_deref(),
+            };
+            workflow::note_check_post(
+                &mut state.workflow,
+                &app.inner.settings,
+                note,
+                meta,
+                req.mutation,
+                req.call_id.as_deref(),
+                req.stale,
+            )
+        } else {
+            workflow::note_post_with_outcome(
+                &mut state.workflow,
+                &app.inner.settings,
+                note,
+                req.mutation,
+                req.call_id.as_deref(),
+                req.stale,
+            )
+        }
     };
     if let Some(steer) = &update.steer {
         if update.advisory {

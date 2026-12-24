@@ -3,6 +3,7 @@
 //! Outbound HTTP is pinned to one upstream proxy. A proxy failure is a hard
 //! error: nothing in this crate dials an origin directly.
 
+pub mod check;
 mod config;
 mod diagnostics;
 mod egress;
@@ -29,7 +30,10 @@ pub use policy::{is_verifier, Denial};
 pub use route::map_upstream;
 pub use splice::{splice_note, SpliceSkip};
 pub use state::{redact, RollingState};
-pub use workflow::{is_mutating, pre_execute_with_paths, safety_block, Gate, Workflow};
+pub use workflow::{
+    is_mutating, note_check_post, pre_execute_check, pre_execute_with_paths, safety_block,
+    CheckMeta, Gate, Workflow,
+};
 
 pub const MAX_BODY: usize = 48 * 1024 * 1024;
 pub const TEMPLATE: &str = include_str!("../config.example.toml");
