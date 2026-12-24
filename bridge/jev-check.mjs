@@ -4,7 +4,7 @@
 import { randomBytes } from "node:crypto";
 import {
   accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync,
-  readSync, readdirSync, rmdirSync, statSync, unlinkSync, writeSync,
+  readSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
@@ -34,7 +34,18 @@ export const CHECK_STATUSES = [
 const STDOUT = "stdout";
 const STDERR = "stderr";
 const STDERR_MARKER = Buffer.from("[stderr] ", "utf8");
-const LOG_STATUSES = ["complete", "truncated", "write_error", "unavailable", "evicted"];
+const LOG_STATUSES = ["complete", "incomplete", "truncated", "write_error", "unavailable", "evicted"];
+
+function canonicalPathOr(pathValue, fallback = null) {
+  if (typeof pathValue !== "string" || pathValue.length === 0 || pathValue.includes("\0")) {
+    return fallback;
+  }
+  try {
+    return realpathSync(pathValue);
+  } catch {
+    return fallback;
+  }
+}
 
 function toBuffer(value) {
   if (Buffer.isBuffer(value)) return value;
@@ -223,7 +234,12 @@ export function createBoundedStderrCapture(headBytes = 8192, tailBytes = 16384) 
         if (skip >= tailRaw.length) return headRaw.toString("utf8");
         return Buffer.concat([headRaw, tailRaw.subarray(skip)]).toString("utf8");
       }
-      return headRaw.toString("utf8") + tailRaw.toString("utf8");
+      // Head and tail are separate slices of the output. Keep their UTF-8
+      // boundaries intact and insert a newline so a tail line signature such
+      // as `bwrap: execvp ...` is never glued to the end of the head slice.
+      const headText = utf8PrefixText(headRaw);
+      const tailAligned = alignedUtf8Slice(tailRaw, 0, tailRaw.length, true, false);
+      return `${headText}\n${tailAligned.text}`;
     },
   };
 }
@@ -351,6 +367,35 @@ function normalizeLogLimit(value, fallback) {
     return Math.max(0, Math.trunc(value));
   }
   return fallback;
+}
+
+const SECRET_ENV_NAMES = new Set([
+  "OPENCODE_GO_API_KEY",
+  "OPENROUTER_API_KEY",
+  "OPENCODE_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]);
+const SECRET_ENV_SUFFIXES = [
+  "_API_KEY",
+  "_TOKEN",
+  "_SECRET",
+  "_PASSWORD",
+  "_CREDENTIALS",
+  "_CREDENTIAL",
+  "_PRIVATE_KEY",
+];
+
+function isSecretEnvName(name) {
+  const upper = String(name || "").toUpperCase();
+  if (upper.startsWith("DSH_JEV_")) return true;
+  if (SECRET_ENV_NAMES.has(upper)) return true;
+  return SECRET_ENV_SUFFIXES.some(suffix => upper.endsWith(suffix));
 }
 
 export function createCheckLogWriter({ runDir, checkId, limits, runTracker } = {}) {
@@ -496,10 +541,46 @@ export function createCheckLogWriter({ runDir, checkId, limits, runTracker } = {
       error.code = "ENOTDIR";
       throw error;
     }
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && dirStat.uid !== uid) {
+      const error = new Error("log directory is not owned by the current user");
+      error.code = "EPERM";
+      throw error;
+    }
+    if ((dirStat.mode & 0o077) !== 0) {
+      const error = new Error("log directory permissions are not private");
+      error.code = "EPERM";
+      throw error;
+    }
     const logPath = join(runDir, `${checkId}.log`);
     const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL |
       (constants.O_NOFOLLOW || 0);
     const fd = openSync(logPath, flags, 0o600);
+    try {
+      const fdStat = fstatSync(fd);
+      if (
+        !fdStat.isFile() ||
+        (uid !== null && fdStat.uid !== uid) ||
+        (fdStat.mode & 0o077) !== 0 ||
+        fdStat.nlink !== 1
+      ) {
+        const error = new Error("log file failed private-file validation");
+        error.code = "EPERM";
+        throw error;
+      }
+    } catch (error) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close of a rejected log descriptor.
+      }
+      try {
+        unlinkSync(logPath);
+      } catch {
+        // The rejected file may already be gone.
+      }
+      throw error;
+    }
     state.fd = fd;
     state.log_path = logPath;
     state.log_status = "complete";
@@ -542,7 +623,7 @@ export function createCheckLogWriter({ runDir, checkId, limits, runTracker } = {
     }
   }
 
-  function close() {
+  function close({ incomplete = false } = {}) {
     try {
       if (state.closed) return;
       state.closed = true;
@@ -556,7 +637,11 @@ export function createCheckLogWriter({ runDir, checkId, limits, runTracker } = {
           return;
         }
       }
-      if (state.log_status === "complete") {
+      if (incomplete && (state.log_status === "complete" || state.log_status === "truncated")) {
+        state.log_status = "incomplete";
+        state.log_complete = false;
+        state.log_truncated = true;
+      } else if (state.log_status === "complete") {
         state.log_complete = true;
       } else if (state.log_status === "truncated") {
         state.log_complete = false;
@@ -819,11 +904,24 @@ export function readCheckLogSlice({
     error.code = "UNSAFE_LOG_PATH";
     throw error;
   }
+  // The run directory is validated again at read time so a later permission
+  // change or symlink replacement cannot expose another directory's log.
+  try {
+    validatePrivateDir(record.run_dir, { create: false });
+  } catch (error) {
+    const message = String(error?.message || error);
+    if (message.includes("ENOENT")) {
+      return emptyReadResult(record, "evicted");
+    }
+    const wrapped = new Error(`check run directory failed private validation: ${message}`);
+    wrapped.code = "UNSAFE_RUN_DIR";
+    throw wrapped;
+  }
   const max = clamp(
     typeof max_bytes === "number" && Number.isFinite(max_bytes)
       ? Math.trunc(max_bytes)
       : DEFAULT_TAIL_BYTES,
-    1,
+    4,
     MAX_TAIL_BYTES,
   );
   const requestedOffset = Math.max(
@@ -917,7 +1015,11 @@ export function readCheckLogSlice({
       globalEnd < total,
     );
     const startByte = requestedOffset + aligned.startByte;
-    const endByte = requestedOffset + aligned.endByte;
+    let endByte = requestedOffset + aligned.endByte;
+    if (endByte <= startByte && endByte < total) {
+      // Never stall a forward reader at the same offset with eof=false.
+      endByte = total;
+    }
     return {
       ...base,
       content: aligned.text,
@@ -1047,9 +1149,6 @@ function addAllowedExitCodes(target, value, depth = 0) {
 }
 
 function extractRunnerRules(confined) {
-  const fatal = [];
-  const informational = [];
-  const allowed = new Set();
   const fatalKeys = [
     "fatalSignatures",
     "fatal_signatures",
@@ -1082,58 +1181,88 @@ function extractRunnerRules(confined) {
     "exit_codes",
   ];
 
-  function visit(node, depth = 0) {
-    if (node === undefined || node === null || depth > 5) return;
-    if (typeof node === "string" || node instanceof RegExp || typeof node === "function") {
-      fatal.push(node);
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) visit(item, depth + 1);
-      return;
-    }
-    if (typeof node === "object") {
-      let found = false;
-      for (const key of fatalKeys) {
-        if (node[key] !== undefined) {
-          addPatterns(fatal, node[key]);
-          found = true;
-        }
-      }
-      for (const key of infoKeys) {
-        if (node[key] !== undefined) addPatterns(informational, node[key]);
-      }
-      for (const key of allowedKeys) {
-        if (node[key] !== undefined) addAllowedExitCodes(allowed, node[key]);
-      }
-      if (!found) {
-        for (const value of Object.values(node)) visit(value, depth + 1);
+  function ruleFromNode(node) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+    const fatal = [];
+    const informational = [];
+    const allowed = new Set();
+    let found = false;
+    for (const key of fatalKeys) {
+      if (node[key] !== undefined) {
+        addPatterns(fatal, node[key]);
+        found = true;
       }
     }
+    if (!found || fatal.length === 0) return null;
+    for (const key of infoKeys) {
+      if (node[key] !== undefined) addPatterns(informational, node[key]);
+    }
+    for (const key of allowedKeys) {
+      if (node[key] !== undefined) addAllowedExitCodes(allowed, node[key]);
+    }
+    return {
+      fatal: fatal.map(toMatcher),
+      informational: informational.map(toMatcher),
+      allowedExitCodes: allowed,
+    };
   }
 
+  function collectRules(node, depth = 0) {
+    if (node === undefined || node === null || depth > 5) return [];
+    if (typeof node === "string" || node instanceof RegExp || typeof node === "function") {
+      return [{
+        fatal: [toMatcher(node)],
+        informational: [],
+        allowedExitCodes: new Set(),
+      }];
+    }
+    if (Array.isArray(node)) {
+      return node.flatMap(item => collectRules(item, depth + 1));
+    }
+    if (typeof node === "object") {
+      const rule = ruleFromNode(node);
+      if (rule) return [rule];
+      // Only an explicit container key is traversed; arbitrary keys such as
+      // `{ label: "error" }` must never become fatal signatures.
+      if (node.rules !== undefined) return collectRules(node.rules, depth + 1);
+    }
+    return [];
+  }
+
+  const rules = [];
   if (confined.runnerFailureRules !== undefined) {
-    visit(confined.runnerFailureRules);
+    rules.push(...collectRules(confined.runnerFailureRules));
   }
-  if (confined.fatalSignatures !== undefined) addPatterns(fatal, confined.fatalSignatures);
-  if (confined.fatal_signatures !== undefined) addPatterns(fatal, confined.fatal_signatures);
-  if (confined.informationalLines !== undefined) {
-    addPatterns(informational, confined.informationalLines);
+  if (confined.runner_failure_rules !== undefined) {
+    rules.push(...collectRules(confined.runner_failure_rules));
   }
-  if (confined.informational_lines !== undefined) {
-    addPatterns(informational, confined.informational_lines);
+  const topFatal = [];
+  const topInformational = [];
+  const topAllowed = new Set();
+  for (const key of ["fatalSignatures", "fatal_signatures"]) {
+    if (confined[key] !== undefined) addPatterns(topFatal, confined[key]);
   }
-  if (confined.allowedExitCodes !== undefined) {
-    addAllowedExitCodes(allowed, confined.allowedExitCodes);
+  for (const key of ["informationalLines", "informational_lines"]) {
+    if (confined[key] !== undefined) addPatterns(topInformational, confined[key]);
   }
-  if (confined.allowed_exit_codes !== undefined) {
-    addAllowedExitCodes(allowed, confined.allowed_exit_codes);
+  for (const key of ["allowedExitCodes", "allowed_exit_codes"]) {
+    if (confined[key] !== undefined) addAllowedExitCodes(topAllowed, confined[key]);
   }
-  return {
-    fatal: fatal.map(toMatcher),
-    informational: informational.map(toMatcher),
-    allowedExitCodes: allowed,
-  };
+  if (topFatal.length > 0) {
+    rules.push({
+      fatal: topFatal.map(toMatcher),
+      informational: topInformational.map(toMatcher),
+      allowedExitCodes: topAllowed,
+    });
+  }
+  if (rules.length > 0) return rules;
+  // Built-in safe defaults keep runner failures identifiable even when the
+  // sandbox confine result carries no runnerFailureRules metadata.
+  return [{
+    fatal: [toMatcher(/^bwrap:\s+execvp\b/i), toMatcher(/^bwrap:/i)],
+    informational: [],
+    allowedExitCodes: new Set(),
+  }];
 }
 
 function extractDenialMatchers(confined) {
@@ -1188,16 +1317,17 @@ export function classifyProcessOutcome({
 
   if (confined && code !== null && code !== 0) {
     const rules = extractRunnerRules(confined);
-    const exitAllowed = rules.allowedExitCodes.size === 0 || rules.allowedExitCodes.has(code);
-    if (exitAllowed && rules.fatal.length > 0) {
-      const lines = stderr.split(/\r?\n/);
+    const lines = stderr.split(/\r?\n/);
+    for (const rule of rules) {
+      const exitAllowed = rule.allowedExitCodes.size === 0 || rule.allowedExitCodes.has(code);
+      if (!exitAllowed || rule.fatal.length === 0) continue;
       for (const rawLine of lines) {
         const line = rawLine;
         const trimmed = line.trim();
         if (!trimmed) continue;
-        const excluded = rules.informational.some(matcher => matcher(line) || matcher(trimmed));
+        const excluded = rule.informational.some(matcher => matcher(line) || matcher(trimmed));
         if (excluded) continue;
-        const matched = rules.fatal.some(matcher => matcher(line) || matcher(trimmed));
+        const matched = rule.fatal.some(matcher => matcher(line) || matcher(trimmed));
         if (matched) return runnerFailureOutcome(trimmed, code);
       }
     }
@@ -1340,6 +1470,7 @@ const RUN_CHECK_OUTPUT_SCHEMA = {
     authorization: { type: "string", enum: ["allowed", "denied"] },
     authorization_reason: nullable({ type: "string" }),
     cleanup_incomplete: { type: "boolean" },
+    process_spawned: { type: "boolean", description: "Whether subprocess.spawn was invoked for this check." },
   },
   required: [
     "check_id",
@@ -1375,6 +1506,7 @@ const RUN_CHECK_OUTPUT_SCHEMA = {
     "authorization",
     "authorization_reason",
     "cleanup_incomplete",
+    "process_spawned",
   ],
   additionalProperties: false,
 };
@@ -1392,7 +1524,7 @@ const READ_CHECK_LOG_INPUT_SCHEMA = {
     },
     max_bytes: {
       type: "integer",
-      description: "Maximum bytes to return, clamped to 1..16384.",
+      description: "Maximum bytes to return, clamped to 4..16384.",
     },
     from_end: {
       type: "boolean",
@@ -1558,7 +1690,7 @@ function validateRunArgs(rawArgs) {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
     return { error: "run_check arguments must be an object" };
   }
-  if (typeof rawArgs.program !== "string" || rawArgs.program.length === 0) {
+  if (typeof rawArgs.program !== "string" || rawArgs.program.trim().length === 0) {
     return { error: "program must be a non-empty string" };
   }
   if (rawArgs.program.includes("\0")) {
@@ -1683,6 +1815,9 @@ function getService(ctx, name) {
   return undefined;
 }
 
+const emptyScopeIds = new WeakMap();
+let emptyScopeCounter = 0;
+
 function scopeKey(exec) {
   const agent = exec?.agent;
   const session = agent?.session ?? exec?.session;
@@ -1690,7 +1825,22 @@ function scopeKey(exec) {
     exec?.session_id ?? exec?.sessionId ?? "";
   const agentId = agent?.id ?? agent?.agentId ?? agent?.agent_id ??
     exec?.agent_id ?? exec?.agentId ?? "";
-  return `${String(sessionId)}\u0000${String(agentId)}`;
+  const sessionText = String(sessionId);
+  const agentText = String(agentId);
+  if (sessionText === "" && agentText === "") {
+    const object = exec && typeof exec === "object" ? exec : null;
+    if (object) {
+      let id = emptyScopeIds.get(object);
+      if (id === undefined) {
+        emptyScopeCounter += 1;
+        id = emptyScopeCounter;
+        emptyScopeIds.set(object, id);
+      }
+      return JSON.stringify(["", "", id]);
+    }
+    return JSON.stringify(["", "", 0]);
+  }
+  return JSON.stringify([sessionText, agentText]);
 }
 
 function normalizeRevision(value) {
@@ -1983,6 +2133,11 @@ export function createCheckRuntime(options = {}) {
       record.log_status = "evicted";
       record.log_complete = false;
     }
+    const evictedCap = Math.min(512, Math.max(1, limits.maxChecksPerRun || 1));
+    while (state.evictedChecks.size > evictedCap) {
+      const oldest = state.evictedChecks.keys().next().value;
+      state.evictedChecks.delete(oldest);
+    }
     state.runDir = null;
     state.runId = null;
     state.runSetupAttempted = false;
@@ -2206,6 +2361,8 @@ export function createCheckRuntime(options = {}) {
     let externalSignal = exec?.signal;
     let externalAbortHandler = null;
     let cleanupIncomplete = false;
+    let processSpawned = false;
+    let logIncomplete = false;
     let finished = false;
     let timeoutMs = Math.max(1, normalizeLogLimit(limits.timeoutMs, DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
     let maxTimeoutMs = Math.max(1, normalizeLogLimit(limits.maxTimeoutMs, MAX_TIMEOUT_MS) || MAX_TIMEOUT_MS);
@@ -2275,7 +2432,11 @@ export function createCheckRuntime(options = {}) {
       finished = true;
       stopSignals();
       try {
-        if (writer) writer.close();
+        if (writer) {
+          writer.close({
+            incomplete: logIncomplete || partial.incomplete_log === true,
+          });
+        }
       } catch {
         // Writer close never throws, but keep completion defensive.
       }
@@ -2384,6 +2545,9 @@ export function createCheckRuntime(options = {}) {
         cleanup_incomplete: partial.cleanup_incomplete !== undefined
           ? Boolean(partial.cleanup_incomplete)
           : cleanupIncomplete,
+        process_spawned: partial.process_spawned !== undefined
+          ? Boolean(partial.process_spawned)
+          : processSpawned,
       };
       Object.assign(record, value);
       record.run_dir = state.runDir;
@@ -2571,7 +2735,9 @@ export function createCheckRuntime(options = {}) {
           if (collected && typeof collected.then === "function") collected = await collected;
           if (collected && typeof collected === "object") {
             for (const [key, value] of Object.entries(collected)) {
-              if (value !== undefined && value !== null) env[key] = String(value);
+              if (value === undefined || value === null) continue;
+              if (isSecretEnvName(key)) continue;
+              env[key] = String(value);
             }
           }
         } catch {
@@ -2579,6 +2745,7 @@ export function createCheckRuntime(options = {}) {
         }
       }
 
+      const workspaceRoot = policy?.workspaceRoot ?? baseCwd;
       const invocationInput = {
         program,
         args: [...requestedArgs],
@@ -2586,6 +2753,7 @@ export function createCheckRuntime(options = {}) {
         workdir,
         cwd: workdir,
         sandbox_mode: mode,
+        workspace: workspaceRoot,
       };
       let rawClassification = null;
       try {
@@ -2606,7 +2774,22 @@ export function createCheckRuntime(options = {}) {
       let authDecision = null;
       if (typeof authorize === "function") {
         try {
-          authDecision = await authorize(exec, invocation);
+          const canonicalWorkdir = canonicalPathOr(workdir, workdir);
+          const canonicalProgram = program.includes("/")
+            ? canonicalPathOr(
+              isAbsolute(program) ? program : resolve(workdir, program),
+              program,
+            )
+            : program;
+          const authorizeInvocation = {
+            ...invocation,
+            program: canonicalProgram,
+            argv: [canonicalProgram, ...requestedArgs],
+            workdir: canonicalWorkdir,
+            cwd: canonicalWorkdir,
+            workspace: workspaceRoot,
+          };
+          authDecision = await authorize(exec, authorizeInvocation);
         } catch (error) {
           authDecision = {
             rule: "authorization_error",
@@ -2870,6 +3053,7 @@ export function createCheckRuntime(options = {}) {
 
       let handle;
       try {
+        processSpawned = true;
         handle = await subprocess.spawn({
           argv: spawnArgv,
           cwd: workdir,
@@ -3009,8 +3193,31 @@ export function createCheckRuntime(options = {}) {
           // Ignore streams that cannot emit data.
         }
       }
-      streamEndPromises.push(streamEndPromise(stdoutStream));
-      streamEndPromises.push(streamEndPromise(stderrStream));
+      streamEndPromises.push({ stream: stdoutStream, promise: streamEndPromise(stdoutStream) });
+      streamEndPromises.push({ stream: stderrStream, promise: streamEndPromise(stderrStream) });
+
+      async function drainStreams() {
+        const results = await Promise.all(
+          streamEndPromises.map(async entry => ({
+            entry,
+            result: await settleWithTimeout(entry.promise, graceMs),
+          })),
+        );
+        let complete = true;
+        for (const { entry, result } of results) {
+          if (result?.settled === true) continue;
+          complete = false;
+          const stream = entry.stream;
+          if (stream && typeof stream.destroy === "function") {
+            try {
+              stream.destroy();
+            } catch {
+              // Destroying a stalled stream is best effort.
+            }
+          }
+        }
+        return complete;
+      }
 
       let doneOutcome;
       let doneError = null;
@@ -3031,24 +3238,27 @@ export function createCheckRuntime(options = {}) {
       ]);
 
       if (race.kind === "abort") {
-        try {
-          if (typeof handle.terminate === "function") {
-            const terminated = handle.terminate();
-            if (terminated && typeof terminated.then === "function") await terminated;
-          }
-        } catch {
-          // Termination is best effort; the bounded wait reports incompleteness.
-        }
+        logIncomplete = true;
         const bound = graceMs + 2000;
+        const hasTerminate = typeof handle.terminate === "function";
+        const hasWaitForExit = typeof handle.waitForExit === "function";
+        const terminateWaitPromise = hasTerminate
+          ? settleWithTimeout(
+            Promise.resolve().then(() => handle.terminate()),
+            bound,
+          )
+          : Promise.resolve({ settled: true });
         const exitWaitPromise = typeof handle.waitForExit === "function"
           ? Promise.resolve().then(() => handle.waitForExit())
           : Promise.resolve({ empty: true });
-        const [doneWait, exitWait] = await Promise.all([
+        const [terminateWait, doneWait, exitWait] = await Promise.all([
+          terminateWaitPromise,
           settleWithTimeout(donePromise, bound),
           settleWithTimeout(exitWaitPromise, bound),
         ]);
+        if (hasTerminate && !terminateWait.settled) cleanupIncomplete = true;
         if (!doneWait.settled) cleanupIncomplete = true;
-        if (typeof handle.waitForExit === "function") {
+        if (hasWaitForExit) {
           if (!exitWait.settled) {
             cleanupIncomplete = true;
           } else if (
@@ -3070,12 +3280,14 @@ export function createCheckRuntime(options = {}) {
             doneOutcome = doneWait.value;
           }
         }
-        const drainResults = await Promise.all(
-          streamEndPromises.map(promise => settleWithTimeout(promise, graceMs)),
-        );
-        streamsComplete = drainResults.every(result => result?.settled === true);
+        streamsComplete = await drainStreams();
+        if (!streamsComplete) {
+          cleanupIncomplete = true;
+          logIncomplete = true;
+        }
       } else if (race.kind === "error") {
         processSettled = true;
+        logIncomplete = true;
         stopSignals();
         if (firstCause) {
           return await complete({
@@ -3121,10 +3333,11 @@ export function createCheckRuntime(options = {}) {
       } else {
         processSettled = true;
         stopSignals();
-        const drainResults = await Promise.all(
-          streamEndPromises.map(promise => settleWithTimeout(promise, graceMs)),
-        );
-        streamsComplete = drainResults.every(result => result?.settled === true);
+        streamsComplete = await drainStreams();
+        if (!streamsComplete) {
+          cleanupIncomplete = true;
+          logIncomplete = true;
+        }
       }
 
       processSettled = true;
@@ -3171,6 +3384,7 @@ export function createCheckRuntime(options = {}) {
       });
     } catch (error) {
       if (finished) throw error;
+      if (writer) logIncomplete = true;
       return await complete({
         status: "infrastructure_error",
         exit_code: null,
@@ -3259,28 +3473,39 @@ export function createCheckRuntime(options = {}) {
 
 function mergeConfinedObject(policy, confinedResult) {
   const base = {};
+  const ruleKeys = [
+    "runnerFailureRules",
+    "runner_failure_rules",
+    "fatalSignatures",
+    "fatal_signatures",
+    "informationalLines",
+    "informational_lines",
+    "allowedExitCodes",
+    "allowed_exit_codes",
+    "denialSignatures",
+    "denial_signatures",
+    "denialSignature",
+  ];
+  const copyRuleKeys = (source) => {
+    if (!source || typeof source !== "object" || Array.isArray(source)) return;
+    for (const key of ruleKeys) {
+      if (source[key] !== undefined) base[key] = source[key];
+    }
+  };
   if (policy && typeof policy === "object") {
-    for (const [key, value] of Object.entries(policy)) base[key] = value;
+    copyRuleKeys(policy);
     if (policy.confined && typeof policy.confined === "object") {
-      for (const [key, value] of Object.entries(policy.confined)) base[key] = value;
+      copyRuleKeys(policy.confined);
     }
   }
   if (confinedResult && typeof confinedResult === "object" && !Array.isArray(confinedResult)) {
     if (confinedResult.rules && typeof confinedResult.rules === "object") {
-      for (const [key, value] of Object.entries(confinedResult.rules)) base[key] = value;
+      copyRuleKeys(confinedResult.rules);
     }
     if (confinedResult.confined && typeof confinedResult.confined === "object") {
-      for (const [key, value] of Object.entries(confinedResult.confined)) base[key] = value;
+      copyRuleKeys(confinedResult.confined);
     }
-    for (const key of [
-      "runnerFailureRules",
-      "informationalLines",
-      "allowedExitCodes",
-      "fatalSignatures",
-      "denialSignatures",
-    ]) {
-      if (confinedResult[key] !== undefined) base[key] = confinedResult[key];
-    }
+    copyRuleKeys(confinedResult);
   }
   return base;
 }

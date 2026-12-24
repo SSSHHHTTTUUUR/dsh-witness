@@ -142,6 +142,51 @@ test("cargo external scope and manifest paths", () => {
   );
 });
 
+test("external workdir outside workspace is non-proof external scope", () => {
+  const outside = { workdir: "/outside/repo", workspace: "/work/repo" };
+  const commands = [
+    ["cargo", ["test"]],
+    ["rustfmt", ["--check", "src/lib.rs"]],
+    ["git", ["diff", "--check"]],
+    ["node", ["--test"]],
+    ["pytest", []],
+    ["python", ["-m", "pytest"]],
+    ["ruff", ["check"]],
+    ["black", ["--check", "."]],
+    ["mypy", ["."]],
+    ["go", ["test", "./..."]],
+    ["npm", ["test"]],
+    ["make", ["test"]],
+    ["check-local.sh", []],
+  ];
+  for (const [program, args] of commands) {
+    assertClassification(classify(program, args, outside), {
+      verifier_kind: "unknown",
+      verification_scope: "non_proof",
+      proof_eligible: false,
+      eligibility_reason: "external_scope",
+      may_mutate: true,
+      test_runner: null,
+    });
+  }
+  assertClassification(
+    classify("cargo", ["test"], { workdir: "/work/repo/pkg", workspace: "/work/repo" }),
+    { verification_scope: "full", eligibility_reason: "eligible_test", may_mutate: false },
+  );
+  assertClassification(
+    classify("cargo", ["test"], { workdir: "pkg", workspace: "/work/repo" }),
+    { verification_scope: "full", eligibility_reason: "eligible_test", may_mutate: false },
+  );
+  assertClassification(
+    classify("cargo", ["test"], { workdir: "../outside", workspace: "/work/repo" }),
+    { eligibility_reason: "external_scope", may_mutate: true },
+  );
+  assertClassification(
+    classify("cargo", ["test"], { workdir: "/outside/repo", workspace: "" }),
+    { verification_scope: "full", eligibility_reason: "eligible_test", may_mutate: false },
+  );
+});
+
 test("cargo nextest", () => {
   assertClassification(classify("cargo", ["nextest", "list"]), {
     verifier_kind: "unknown",
@@ -368,6 +413,41 @@ test("node test, verify.mjs and option handling", () => {
     eligibility_reason: "mutating_flag",
     may_mutate: true,
   });
+  assertClassification(classify("node", ["--test", "foo.test.mjs", "--watch"]), {
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: "mutating_flag",
+    may_mutate: true,
+    test_runner: null,
+  });
+  assertClassification(
+    classify("node", ["--test", "foo.test.mjs", "--test-update-snapshots"]),
+    {
+      verifier_kind: "unknown",
+      verification_scope: "non_proof",
+      proof_eligible: false,
+      eligibility_reason: "mutating_flag",
+      may_mutate: true,
+      test_runner: null,
+    },
+  );
+  assertClassification(classify("node", ["--test", "foo.test.mjs", "--help"]), {
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: "help_or_version",
+    may_mutate: false,
+    test_runner: null,
+  });
+  assertClassification(classify("node", ["--test", "--test-shard=1/2"]), {
+    verifier_kind: "test",
+    verification_scope: "filtered",
+    proof_eligible: true,
+    eligibility_reason: "eligible_test",
+    may_mutate: false,
+    test_runner: "node_test",
+  });
   assertClassification(classify("node", ["verify.mjs"]), {
     verifier_kind: "test",
     verification_scope: "full",
@@ -573,6 +653,149 @@ test("preserved verification commands", () => {
   });
 });
 
+test("canonical parity classifications", () => {
+  const eligibleFiltered = (runner) => ({
+    verifier_kind: "test",
+    verification_scope: "filtered",
+    proof_eligible: true,
+    eligibility_reason: "eligible_test",
+    may_mutate: false,
+    test_runner: runner ?? null,
+  });
+  const rejected = (reason, mayMutate) => ({
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: reason,
+    may_mutate: mayMutate,
+    test_runner: null,
+  });
+
+  assertClassification(classify("cargo", ["test", "--exclude=foo"]), eligibleFiltered("cargo_test"));
+  assertClassification(
+    classify("cargo", ["nextest", "run", "--exclude=foo"]),
+    eligibleFiltered("cargo_nextest"),
+  );
+  assertClassification(
+    classify("cargo", ["clippy", "--fix-only"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("cargo", ["nextest", "run", "--run-ignored=only"]),
+    eligibleFiltered("cargo_nextest"),
+  );
+  assertClassification(
+    classify("cargo", ["nextest", "run", "--partition=count:1/2"]),
+    eligibleFiltered("cargo_nextest"),
+  );
+  assertClassification(
+    classify("cargo", ["test", "--", "--logfile", "out.log"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("node", ["--test", "foo.test.mjs", "--watch"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("node", ["--test", "foo.test.mjs", "--test-update-snapshots"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("node", ["--test", "foo.test.mjs", "--help"]),
+    rejected("help_or_version", false),
+  );
+  assertClassification(
+    classify("node", ["--test", "--test-shard=1/2"]),
+    eligibleFiltered("node_test"),
+  );
+  assertClassification(classify("go", ["test", "-run", "TestFoo"]), eligibleFiltered(null));
+  assertClassification(classify("go", ["test", "-c"]), {
+    verifier_kind: "compile",
+    verification_scope: "compile_only",
+    proof_eligible: false,
+    eligibility_reason: "compile_only",
+    may_mutate: false,
+    test_runner: null,
+  });
+  assertClassification(
+    classify("python", ["-m", "unittest", "test_foo"]),
+    eligibleFiltered(null),
+  );
+  assertClassification(classify("python3.12", ["-m", "pytest"]), {
+    verifier_kind: "test",
+    verification_scope: "full",
+    proof_eligible: true,
+    eligibility_reason: "eligible_test",
+    may_mutate: false,
+    test_runner: "pytest",
+  });
+  assertClassification(
+    classify("pytest", ["--collect-only=1"]),
+    rejected("list_only", false),
+  );
+  assertClassification(
+    classify("pytest", ["--cov-report=term-missing:skip-covered"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("pytest", ["--deselect=test_a"]),
+    eligibleFiltered("pytest"),
+  );
+  assertClassification(classify("git", ["-C", "/other", "diff", "--check"]), {
+    verifier_kind: "unknown",
+    verification_scope: "non_proof",
+    proof_eligible: false,
+    eligibility_reason: "external_scope",
+    may_mutate: false,
+    test_runner: null,
+  });
+  assertClassification(classify("git", ["diff", "--check", "-C"]), {
+    verifier_kind: "diff",
+    verification_scope: "diff",
+    proof_eligible: true,
+    eligibility_reason: "eligible_diff",
+    may_mutate: false,
+    test_runner: null,
+  });
+  assertClassification(classify("git", ["diff", "--check", "-C", "src"]), {
+    verifier_kind: "diff",
+    verification_scope: "diff",
+    proof_eligible: true,
+    eligibility_reason: "eligible_diff",
+    may_mutate: false,
+    test_runner: null,
+  });
+  assertClassification(
+    classify("black", ["--", "--check"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(
+    classify("npm", ["run", "test", "--", "--list"]),
+    rejected("list_only", false),
+  );
+  assertClassification(
+    classify("cargo", ["nextest", "--config-file", "nextest.toml", "run"]),
+    rejected("unsupported_invocation", false),
+  );
+  assertClassification(
+    classify("ruff", ["--config", "ruff.toml", "check"]),
+    rejected("unsupported_invocation", false),
+  );
+  assertClassification(
+    classify("python", ["-c", "evil()", "-m", "pytest"]),
+    rejected("unsupported_invocation", true),
+  );
+  assertClassification(
+    classify("python", ["evil.py", "-m", "pytest"]),
+    rejected("unsupported_invocation", true),
+  );
+  assertClassification(
+    classify("ruff", ["format", "--check", "--fix"]),
+    rejected("mutating_flag", true),
+  );
+  assertClassification(classify("make", ["test", "clean"]), rejected("unsupported_invocation", true));
+});
+
 test("unknown commands and shells", () => {
   assertClassification(classify("bash", ["-c", "echo hi"]), {
     verifier_kind: "unknown",
@@ -640,9 +863,10 @@ test("tracker: cargo_test streaming, ANSI, and zero/missing summaries", () => {
   incomplete.push("compiling...\n");
   assertClassification(incomplete.finish(0, { completeOutput: false }), {
     summary_seen: false,
-    zero_tests: false,
+    zero_tests: true,
     tests_passed: 0,
     tests_failed: 0,
+    reason: "incomplete_output",
   });
 });
 
@@ -776,5 +1000,76 @@ test("tracker: line buffer capping and decoders", () => {
     tests_passed: 1,
     tests_failed: 0,
     zero_tests: false,
+  });
+});
+
+test("tracker: fail-closed missing summary and incomplete output for all runners", () => {
+  const summaries = {
+    cargo_test:
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    cargo_nextest: "Summary [   0.001s] 1 tests run: 1 passed, 0 failed, 0 skipped\n",
+    node_test: "ℹ tests 1\nℹ pass 1\nℹ fail 0\n",
+    pytest: "1 passed in 0.01s\n",
+  };
+  for (const runner of Object.keys(summaries)) {
+    const missing = createTestOutcomeTracker(runner);
+    missing.push("compiling...\n");
+    assertClassification(missing.finish(0), {
+      runner,
+      summary_seen: false,
+      zero_tests: true,
+      tests_passed: 0,
+      tests_failed: 0,
+      reason: "missing_test_summary",
+    });
+
+    const incomplete = createTestOutcomeTracker(runner);
+    incomplete.push(summaries[runner]);
+    assertClassification(incomplete.finish(0, { completeOutput: false }), {
+      runner,
+      summary_seen: true,
+      zero_tests: true,
+      reason: "incomplete_output",
+    });
+  }
+});
+
+test("tracker: separate stdout and stderr decoders keep partial lines isolated", () => {
+  const tracker = createTestOutcomeTracker("node_test");
+  const noise = Buffer.from("noise ", "utf8");
+  for (const line of ["ℹ tests 5\n", "ℹ pass 5\n", "ℹ fail 0\n"]) {
+    const bytes = Buffer.from(line, "utf8");
+    tracker.push(noise, "stderr");
+    tracker.push(bytes.subarray(0, 1), "stdout");
+    tracker.push(bytes.subarray(1, 2), "stdout");
+    tracker.push(bytes.subarray(2), "stdout");
+  }
+  tracker.push("\n", "stderr");
+  assert.deepEqual(tracker.finish(0), {
+    runner: "node_test",
+    summary_seen: true,
+    zero_tests: false,
+    tests_passed: 5,
+    tests_failed: 0,
+    tests_skipped: 0,
+    tests_filtered: 0,
+    reason: null,
+  });
+
+  const stderrSummary = createTestOutcomeTracker("cargo_test");
+  stderrSummary.push("partial stdout without newline", "stdout");
+  stderrSummary.push(
+    Buffer.from(
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+      "utf8",
+    ),
+    "stderr",
+  );
+  assertClassification(stderrSummary.finish(0), {
+    summary_seen: true,
+    zero_tests: false,
+    tests_passed: 3,
+    tests_failed: 0,
+    reason: null,
   });
 });

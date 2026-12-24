@@ -525,7 +525,7 @@ export function classifyEvidenceScope(entry) {
       resource: "code",
       command: String(entry?.command || invocation || ""),
       path: String(entry?.path || ""),
-      verification_scope: String(check.verification_scope || hint?.verification_scope || "full"),
+      verification_scope: String(check.verification_scope || hint?.verification_scope || "non_proof"),
     };
   }
   if (hint?.kind) return { ...hint };
@@ -588,10 +588,12 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
       entry.check && typeof entry.check === "object") {
     const check = entry.check;
     const badStatus = String(check.status || "") !== "passed";
+    const badExit = String(check.status || "") === "passed" && check.exit_code !== 0;
+    const badSignal = String(check.status || "") === "passed" && Boolean(check.signal);
     const badProof = check.zero_tests === true || check.proof_eligible !== true ||
       check.verification_scope === "non_proof" || check.verifier_kind === "unknown" ||
       (typeof check.verifier_kind !== "string" || !check.verifier_kind) ||
-      check.authorization !== "allowed";
+      check.authorization !== "allowed" || badExit || badSignal;
     if (check.freshness === "stale" || status === "stale") {
       status = "stale";
       reason = "stale";
@@ -602,6 +604,10 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
         ? "zero_tests"
         : check.freshness !== "fresh"
           ? "freshness_unknown"
+          : badExit
+            ? "nonzero_exit"
+            : badSignal
+              ? "signaled"
           : (check.eligibility_reason || (badStatus ? `check_${check.status || "unknown"}` : "not_proof_eligible"));
     }
   }
@@ -943,7 +949,8 @@ function typedProof(req, entry) {
   if (String(entry.tool || "").toLowerCase() === "run_check" &&
       entry.check && typeof entry.check === "object") {
     const check = entry.check;
-    if (check.freshness === "stale" || check.zero_tests === true ||
+    if (check.proof_eligible !== true || check.status !== "passed" ||
+        check.freshness === "stale" || check.zero_tests === true ||
         check.status === "zero_tests" || check.status === "unknown" ||
         check.proof_eligible === false || check.verification_scope === "non_proof" ||
         check.verifier_kind === "unknown" ||

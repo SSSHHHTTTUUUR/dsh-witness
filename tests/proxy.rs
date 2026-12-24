@@ -5410,6 +5410,22 @@ async fn run_check_pre_execute_enforces_structured_argument_safety() {
             "tool": "run_check",
             "args": {"program": "cargo", "args": [1], "workdir": "/work/repo"},
         }),
+        serde_json::json!({
+            "tool": "run_check",
+            "args": {
+                "program": "cargo",
+                "args": vec!["test"; 257],
+                "workdir": "/work/repo",
+            },
+        }),
+        serde_json::json!({
+            "tool": "run_check",
+            "args": {
+                "program": "cargo",
+                "args": ["x".repeat(65_537)],
+                "workdir": "/work/repo",
+            },
+        }),
     ];
     for body in malformed {
         let denied = post_json(&client, &app, "/jev/pre-execute", &body).await;
@@ -5438,6 +5454,21 @@ async fn run_check_pre_execute_respects_the_staged_lock() {
     )
     .await;
     assert_eq!(allowed["action"], "allow", "{allowed}");
+    let external = post_json(
+        &client,
+        &app,
+        "/jev/pre-execute",
+        &run_check_pre_body("cargo", &["test"], "/tmp/other"),
+    )
+    .await;
+    assert_eq!(external["action"], "deny", "{external}");
+    assert!(
+        external["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Writes are locked"),
+        "{external}"
+    );
     let clippy = post_json(
         &client,
         &app,
@@ -5493,6 +5524,10 @@ async fn run_check_post_execute_clears_dirty_only_for_eligible_full_checks() {
 
     let variants = [
         ("zero-tests", serde_json::json!({"zero_tests": true})),
+        (
+            "zero-tests-unknown",
+            serde_json::json!({"zero_tests": null}),
+        ),
         (
             "filtered-args",
             serde_json::json!({"args": ["test", "-p", "foo"]}),
@@ -5628,5 +5663,171 @@ async fn run_check_out_of_order_pass_cannot_clear_a_newer_failure() {
     assert!(
         !run_check_is_dirty(&client, &app).await,
         "a passing check newer than the failure should clear dirty"
+    );
+}
+
+#[tokio::test]
+async fn run_check_zero_tests_is_required_for_test_runner_only() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.verdicts_path = verdict_path("run-check-zero-tests");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    run_check_seed_dirty(&client, &app).await;
+    let mut missing = run_check_post_body("zero-missing");
+    missing["zero_tests"] = serde_json::Value::Null;
+    let _ = post_json(&client, &app, "/jev/post-execute", &missing).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "cargo test without zero_tests=false must not clear dirty"
+    );
+
+    let mut compile = run_check_post_body("zero-check");
+    compile["program"] = serde_json::json!("cargo");
+    compile["args"] = serde_json::json!(["check"]);
+    compile["zero_tests"] = serde_json::Value::Null;
+    let _ = post_json(&client, &app, "/jev/post-execute", &compile).await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "a verifier without a test runner does not require zero_tests"
+    );
+}
+
+#[tokio::test]
+async fn run_check_post_spawned_state_controls_prelaunch_mutation() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.verdicts_path = verdict_path("run-check-spawned");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let body = |id: &str, status: &str, extra: serde_json::Value| {
+        let mut value = serde_json::json!({
+            "tool": "run_check",
+            "workspace": "/work/repo",
+            "check_id": id,
+            "check_status": status,
+            "check_scope": "full",
+            "proof_eligible": false,
+            "program": "cargo",
+            "args": ["fmt"],
+            "workdir": "/work/repo",
+            "exit_code": null,
+            "mutation": "unchanged",
+        });
+        if let Some(overrides) = extra.as_object() {
+            for (key, item) in overrides {
+                value[key] = item.clone();
+            }
+        }
+        value
+    };
+    let clear = |id: &str| {
+        let mut value = run_check_post_body(id);
+        value["zero_tests"] = serde_json::json!(false);
+        value
+    };
+
+    let cancelled_prelaunch = body(
+        "spawn-cancelled-prelaunch",
+        "cancelled",
+        serde_json::json!({"process_spawned": false}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_prelaunch).await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "cancelled before spawn must not dirty"
+    );
+
+    let cancelled_cleanup = body(
+        "spawn-cancelled-cleanup",
+        "cancelled",
+        serde_json::json!({"process_spawned": false, "cleanup_incomplete": true}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_cleanup).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "incomplete cleanup must treat a mutating command as mutating"
+    );
+
+    let _ = post_json(&client, &app, "/jev/post-execute", &clear("spawn-clear-1")).await;
+    assert!(!run_check_is_dirty(&client, &app).await);
+    let cancelled_unknown = body(
+        "spawn-cancelled-unknown",
+        "cancelled",
+        serde_json::json!({}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &cancelled_unknown).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "cancelled without process_spawned=false must fail closed and dirty"
+    );
+
+    let _ = post_json(&client, &app, "/jev/post-execute", &clear("spawn-clear-2")).await;
+    assert!(!run_check_is_dirty(&client, &app).await);
+    let infra_prelaunch = body(
+        "spawn-infra-prelaunch",
+        "infrastructure_error",
+        serde_json::json!({"process_spawned": false, "cleanup_incomplete": false}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &infra_prelaunch).await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "pre-launch infrastructure error must not dirty"
+    );
+
+    let denied_unknown = body("spawn-denied-default", "denied", serde_json::json!({}));
+    let _ = post_json(&client, &app, "/jev/post-execute", &denied_unknown).await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "denied without process_spawned=true remains pre-launch"
+    );
+    let spawned_error = body(
+        "spawn-error-spawned",
+        "spawn_error",
+        serde_json::json!({"process_spawned": true}),
+    );
+    let _ = post_json(&client, &app, "/jev/post-execute", &spawned_error).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "spawn_error after spawn=true must dirty a mutating command"
+    );
+}
+
+#[tokio::test]
+async fn run_check_non_test_pass_does_not_clear_unresolved_test_failure() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.verdicts_path = verdict_path("run-check-test-failure");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    run_check_seed_dirty(&client, &app).await;
+    let mut failed = run_check_post_body("failure-test");
+    failed["check_status"] = serde_json::json!("failed");
+    failed["exit_code"] = serde_json::json!(1);
+    let _ = post_json(&client, &app, "/jev/post-execute", &failed).await;
+    assert!(run_check_is_dirty(&client, &app).await);
+
+    let mut lint = run_check_post_body("failure-lint");
+    lint["program"] = serde_json::json!("cargo");
+    lint["args"] = serde_json::json!(["clippy"]);
+    let _ = post_json(&client, &app, "/jev/post-execute", &lint).await;
+    assert!(
+        run_check_is_dirty(&client, &app).await,
+        "a passing lint must not clear dirty while a test failure is unresolved"
+    );
+
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &run_check_post_body("failure-test-pass"),
+    )
+    .await;
+    assert!(
+        !run_check_is_dirty(&client, &app).await,
+        "a passing test resolves the failure and clears dirty"
     );
 }

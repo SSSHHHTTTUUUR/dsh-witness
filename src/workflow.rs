@@ -100,7 +100,7 @@ pub struct Workflow {
     pub(crate) accounted_checks: std::collections::VecDeque<String>,
     pub(crate) last_check_seq: u64,
     pub(crate) last_failed_check_seq: u64,
-    pub(crate) last_mutation_seq: u64,
+    has_unremediated_test_failure: bool,
 }
 
 impl Workflow {
@@ -138,7 +138,7 @@ impl Default for Workflow {
             accounted_checks: Default::default(),
             last_check_seq: 0,
             last_failed_check_seq: 0,
-            last_mutation_seq: 0,
+            has_unremediated_test_failure: false,
             consecutive_stop_signals: 0,
             workspace: String::new(),
             triage: None,
@@ -370,6 +370,7 @@ pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
     state.epoch = state.epoch.wrapping_add(1);
     state.pinned_prompt = pin_goal(new_goal);
     state.failed_checks = 0;
+    state.has_unremediated_test_failure = false;
     state.approved_requirements = None;
     state.approved_plan = None;
     state.triage = Some("staged".to_string());
@@ -409,6 +410,8 @@ pub struct CheckMeta<'a> {
     pub check_scope: Option<&'a str>,
     pub proof_eligible: Option<bool>,
     pub zero_tests: Option<bool>,
+    pub process_spawned: Option<bool>,
+    pub cleanup_incomplete: Option<bool>,
     pub program: Option<&'a str>,
     pub args: Option<&'a [String]>,
     pub workdir: &'a str,
@@ -489,7 +492,6 @@ pub fn note_post_with_outcome(
         // read-only inspection; it must not re-dirty the tree it just checked.
         if !pure_verifier {
             state.dirty_since_last_verification = true;
-            state.last_mutation_seq = state.last_mutation_seq.saturating_add(1);
         }
         state.consecutive_stop_signals = 0;
     }
@@ -574,32 +576,36 @@ pub fn note_check_post(
         crate::check::classify_check_invocation(program, args, meta.workdir, &state.workspace);
     let effective_eligible = class.proof_eligible && meta.proof_eligible.unwrap_or(false);
     let status = meta.check_status.unwrap_or("");
-    let pre_launch = matches!(
-        status,
-        "denied" | "cancelled" | "spawn_error" | "infrastructure_error"
-    );
+    let pre_launch = match status {
+        "denied" | "spawn_error" => meta.process_spawned != Some(true),
+        "cancelled" | "infrastructure_error" => {
+            meta.process_spawned == Some(false) && meta.cleanup_incomplete != Some(true)
+        }
+        _ => false,
+    };
     let outcome_changed_or_unknown = matches!(outcome, Some(Mutation::Changed | Mutation::Unknown));
     let mutating = if !outcome_changed_or_unknown && (pre_launch || (stale && !class.may_mutate)) {
         false
     } else {
         outcome_changed_or_unknown || class.may_mutate
     };
+    let out_of_order = meta
+        .check_seq
+        .is_some_and(|seq| seq < state.last_check_seq || seq < state.last_failed_check_seq);
     if let Some(seq) = meta.check_seq {
         state.last_check_seq = state.last_check_seq.max(seq);
     }
     if mutating {
         state.dirty_since_last_verification = true;
         state.consecutive_stop_signals = 0;
-        state.last_mutation_seq = state.last_mutation_seq.saturating_add(1);
     }
-    let out_of_order = meta
-        .check_seq
-        .is_some_and(|seq| seq < state.last_failed_check_seq);
+    let test_failure_unresolved =
+        state.has_unremediated_test_failure && class.verifier_kind != "test";
     let can_clear = !stale
         && status == "passed"
         && exit_code == Some(0)
         && meta.signal.is_none()
-        && meta.zero_tests != Some(true)
+        && (class.test_runner.is_none() || meta.zero_tests == Some(false))
         && effective_eligible
         && matches!(
             class.verification_scope,
@@ -607,17 +613,24 @@ pub fn note_check_post(
         )
         && meta.check_scope != Some("filtered")
         && !out_of_order
+        && !test_failure_unresolved
         && !mutating;
     if can_clear {
         state.dirty_since_last_verification = false;
         state.failed_checks = 0;
+        if class.verifier_kind == "test" {
+            state.has_unremediated_test_failure = false;
+        }
     }
     let failure_signal = matches!(status, "failed" | "signaled" | "timeout")
         || matches!(exit_code, Some(code) if code != 0);
     let applicable = effective_eligible || class.verifier_kind != "unknown";
-    if !stale && failure_signal && applicable {
+    if !stale && !out_of_order && failure_signal && applicable {
         if let Some(seq) = meta.check_seq {
             state.last_failed_check_seq = state.last_failed_check_seq.max(seq);
+        }
+        if class.verifier_kind == "test" {
+            state.has_unremediated_test_failure = true;
         }
         if state.stage == Stage::Execute {
             state.failed_checks = state.failed_checks.saturating_add(1);
@@ -4813,5 +4826,274 @@ still thinking";
         assert_ne!(state.result_token(), token);
         assert_eq!(state.epoch, 4);
         assert_eq!(state.generation, 0);
+    }
+
+    #[derive(Clone, Copy)]
+    struct CheckCall<'a> {
+        status: &'a str,
+        seq: Option<u64>,
+        program: &'a str,
+        args: &'a [&'a str],
+        exit_code: Option<i32>,
+        proof_eligible: bool,
+        zero_tests: Option<bool>,
+        process_spawned: Option<bool>,
+        cleanup_incomplete: Option<bool>,
+    }
+
+    fn test_pass(seq: Option<u64>) -> CheckCall<'static> {
+        CheckCall {
+            status: "passed",
+            seq,
+            program: "cargo",
+            args: &["test"],
+            exit_code: Some(0),
+            proof_eligible: true,
+            zero_tests: Some(false),
+            process_spawned: None,
+            cleanup_incomplete: None,
+        }
+    }
+
+    fn test_fail(seq: Option<u64>) -> CheckCall<'static> {
+        CheckCall {
+            status: "failed",
+            seq,
+            program: "cargo",
+            args: &["test"],
+            exit_code: Some(1),
+            proof_eligible: true,
+            zero_tests: Some(false),
+            process_spawned: None,
+            cleanup_incomplete: None,
+        }
+    }
+
+    fn record_check(state: &mut Workflow, settings: &Settings, call: &CheckCall<'_>) {
+        let owned_args: Vec<String> = call.args.iter().map(|arg| (*arg).to_string()).collect();
+        let meta = CheckMeta {
+            check_id: None,
+            check_status: Some(call.status),
+            check_scope: Some("full"),
+            proof_eligible: Some(call.proof_eligible),
+            zero_tests: call.zero_tests,
+            process_spawned: call.process_spawned,
+            cleanup_incomplete: call.cleanup_incomplete,
+            program: Some(call.program),
+            args: Some(&owned_args),
+            workdir: "/work/repo",
+            check_seq: call.seq,
+            signal: None,
+        };
+        note_check_post(
+            state,
+            settings,
+            PostNote {
+                tool: "run_check",
+                command: "",
+                mutated: false,
+                exit_code: call.exit_code,
+                output_tail: "",
+                raw_stop: false,
+            },
+            meta,
+            Some(Mutation::Unchanged),
+            None,
+            false,
+        );
+    }
+
+    #[test]
+    fn cancelled_and_infrastructure_errors_are_prelaunch_only_when_proven() {
+        let settings = staged();
+        let base = CheckCall {
+            status: "cancelled",
+            seq: None,
+            program: "cargo",
+            args: &["fmt"],
+            exit_code: None,
+            proof_eligible: false,
+            zero_tests: None,
+            process_spawned: Some(false),
+            cleanup_incomplete: None,
+        };
+        for status in ["cancelled", "infrastructure_error"] {
+            for (process_spawned, cleanup_incomplete, expected_dirty) in [
+                (Some(false), None, false),
+                (Some(false), Some(false), false),
+                (Some(false), Some(true), true),
+                (None, None, true),
+                (Some(true), None, true),
+            ] {
+                let mut state = Workflow {
+                    stage: Stage::Execute,
+                    workspace: "/work/repo".into(),
+                    ..Workflow::default()
+                };
+                record_check(
+                    &mut state,
+                    &settings,
+                    &CheckCall {
+                        status,
+                        process_spawned,
+                        cleanup_incomplete,
+                        ..base
+                    },
+                );
+                assert_eq!(
+                    state.dirty_since_last_verification, expected_dirty,
+                    "{status} spawned={process_spawned:?} cleanup={cleanup_incomplete:?}"
+                );
+            }
+        }
+        for status in ["denied", "spawn_error"] {
+            for (process_spawned, expected_dirty) in
+                [(None, false), (Some(false), false), (Some(true), true)]
+            {
+                let mut state = Workflow {
+                    stage: Stage::Execute,
+                    workspace: "/work/repo".into(),
+                    ..Workflow::default()
+                };
+                record_check(
+                    &mut state,
+                    &settings,
+                    &CheckCall {
+                        status,
+                        process_spawned,
+                        ..base
+                    },
+                );
+                assert_eq!(
+                    state.dirty_since_last_verification, expected_dirty,
+                    "{status} spawned={process_spawned:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn old_failed_check_after_newer_pass_is_ignored() {
+        let settings = staged();
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            workspace: "/work/repo".into(),
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        record_check(&mut state, &settings, &test_pass(Some(2)));
+        assert!(!state.dirty_since_last_verification);
+        assert_eq!(state.failed_checks, 0);
+        assert_eq!(state.last_check_seq, 2);
+        assert_eq!(state.last_failed_check_seq, 0);
+
+        record_check(&mut state, &settings, &test_fail(Some(1)));
+        assert_eq!(state.failed_checks, 0);
+        assert_eq!(state.last_failed_check_seq, 0);
+        assert_eq!(state.last_check_seq, 2);
+        assert!(!state.has_unremediated_test_failure);
+    }
+
+    #[test]
+    fn test_runner_pass_requires_zero_tests_false() {
+        let settings = staged();
+        for zero_tests in [None, Some(true)] {
+            let mut state = Workflow {
+                stage: Stage::Execute,
+                workspace: "/work/repo".into(),
+                dirty_since_last_verification: true,
+                ..Workflow::default()
+            };
+            record_check(
+                &mut state,
+                &settings,
+                &CheckCall {
+                    zero_tests,
+                    ..test_pass(None)
+                },
+            );
+            assert!(
+                state.dirty_since_last_verification,
+                "zero_tests={zero_tests:?} must not clear"
+            );
+        }
+
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            workspace: "/work/repo".into(),
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        record_check(&mut state, &settings, &test_pass(None));
+        assert!(!state.dirty_since_last_verification);
+
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            workspace: "/work/repo".into(),
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        record_check(
+            &mut state,
+            &settings,
+            &CheckCall {
+                program: "cargo",
+                args: &["check"],
+                zero_tests: None,
+                ..test_pass(None)
+            },
+        );
+        assert!(
+            !state.dirty_since_last_verification,
+            "a verifier without a test runner does not need zero_tests"
+        );
+    }
+
+    #[test]
+    fn non_test_pass_cannot_clear_an_unresolved_test_failure() {
+        let settings = staged();
+        let lint = CheckCall {
+            status: "passed",
+            seq: None,
+            program: "cargo",
+            args: &["clippy"],
+            exit_code: Some(0),
+            proof_eligible: true,
+            zero_tests: None,
+            process_spawned: None,
+            cleanup_incomplete: None,
+        };
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            workspace: "/work/repo".into(),
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        record_check(&mut state, &settings, &test_fail(None));
+        assert!(state.dirty_since_last_verification);
+        assert_eq!(state.failed_checks, 1);
+        assert!(state.has_unremediated_test_failure);
+
+        record_check(&mut state, &settings, &lint);
+        assert!(
+            state.dirty_since_last_verification,
+            "lint must not clear dirty while a test failure is unresolved"
+        );
+        assert_eq!(
+            state.failed_checks, 1,
+            "lint must not clear failed_checks while a test failure is unresolved"
+        );
+
+        record_check(&mut state, &settings, &test_pass(None));
+        assert!(!state.dirty_since_last_verification);
+        assert_eq!(state.failed_checks, 0);
+        assert!(!state.has_unremediated_test_failure);
+
+        state.dirty_since_last_verification = true;
+        record_check(&mut state, &settings, &lint);
+        assert!(
+            !state.dirty_since_last_verification,
+            "lint still clears dirty when no test failure is unresolved"
+        );
     }
 }

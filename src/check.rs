@@ -164,6 +164,9 @@ pub fn classify_check_invocation(
     if program.is_empty() {
         return rejected("empty_invocation", true);
     }
+    if workdir_outside_workspace(workdir, workspace) {
+        return rejected("external_scope", true);
+    }
     let base = policy::command_base(program);
     match base {
         "cargo" => classify_cargo(args, workdir, workspace),
@@ -171,7 +174,7 @@ pub fn classify_check_invocation(
         "git" => classify_git(args),
         "node" => classify_node(args),
         "pytest" | "py.test" => classify_pytest(args),
-        "python" | "python3" => classify_python(args),
+        _ if is_python_program(base) => classify_python(args),
         "ruff" => classify_ruff(args, false),
         "black" => classify_black(args),
         "mypy" => classify_mypy(args),
@@ -181,6 +184,52 @@ pub fn classify_check_invocation(
         "check-local.sh" => classify_check_local(args),
         _ => unknown(),
     }
+}
+
+fn is_python_program(base: &str) -> bool {
+    if base == "python" {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("python") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn workdir_outside_workspace(workdir: &str, workspace: &str) -> bool {
+    let workspace = workspace.trim();
+    if workspace.is_empty() {
+        return false;
+    }
+    let workdir = workdir.trim();
+    if workdir.is_empty() {
+        return false;
+    }
+    if workdir == "~"
+        || workdir.starts_with("~/")
+        || workdir.starts_with("$HOME")
+        || workdir.starts_with("${HOME}")
+    {
+        return true;
+    }
+    let workspace_path = normalize_path(Path::new(workspace));
+    let input = Path::new(workdir);
+    let resolved = if input.is_absolute() {
+        normalize_path(input)
+    } else {
+        normalize_path(&workspace_path.join(input))
+    };
+    if workspace_path.is_absolute() != resolved.is_absolute() {
+        return true;
+    }
+    !resolved.starts_with(&workspace_path)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -307,6 +356,9 @@ fn cargo_scope_blocked(args: &[String], workdir: &str, workspace: &str) -> bool 
 }
 
 fn classify_cargo(args: &[String], workdir: &str, workspace: &str) -> CheckClassification {
+    if workdir_outside_workspace(workdir, workspace) {
+        return rejected("external_scope", true);
+    }
     if cargo_scope_blocked(args, workdir, workspace) {
         return rejected("external_scope", true);
     }
@@ -328,6 +380,8 @@ fn classify_cargo(args: &[String], workdir: &str, workspace: &str) -> CheckClass
                 rejected("list_only", false)
             } else if no_run {
                 compile_only(false)
+            } else if cargo_test_mutating(sub_args) {
+                rejected("mutating_flag", true)
             } else if cargo_test_filtered(sub_args) {
                 eligible("test", "filtered", "eligible_test", Some("cargo_test"))
             } else {
@@ -381,15 +435,19 @@ fn classify_cargo_nextest(
     list: bool,
     no_run: bool,
 ) -> CheckClassification {
+    if help {
+        return rejected("help_or_version", false);
+    }
     let Some(action) = sub_args.first().map(String::as_str) else {
         return unknown();
     };
+    if action.starts_with('-') {
+        return rejected("unsupported_invocation", false);
+    }
     match action {
         "list" => rejected("list_only", false),
         "run" => {
-            if help {
-                rejected("help_or_version", false)
-            } else if list {
+            if list {
                 rejected("list_only", false)
             } else if no_run {
                 compile_only(false)
@@ -410,6 +468,22 @@ fn classify_cargo_nextest(
         }
         _ => unknown(),
     }
+}
+
+fn cargo_test_mutating(args: &[String]) -> bool {
+    let mut after_separator = false;
+    for token in args {
+        if !after_separator {
+            if token == "--" {
+                after_separator = true;
+            }
+            continue;
+        }
+        if token == "--logfile" || token.starts_with("--logfile=") {
+            return true;
+        }
+    }
+    false
 }
 
 fn cargo_test_filtered(args: &[String]) -> bool {
@@ -557,6 +631,16 @@ fn nextest_filtered(args: &[String]) -> bool {
             }
             break;
         }
+        if token == "--run-ignored" || token == "--partition" {
+            filtered = true;
+            index += usize::from(args.get(index + 1).is_some()) + 1;
+            continue;
+        }
+        if token.starts_with("--run-ignored=") || token.starts_with("--partition=") {
+            filtered = true;
+            index += 1;
+            continue;
+        }
         if matches!(
             token,
             "-E" | "--filter-expr"
@@ -674,8 +758,10 @@ fn classify_rustfmt(args: &[String]) -> CheckClassification {
     }
 }
 
-fn git_subcommand_index(args: &[String]) -> Option<usize> {
+fn git_top_level_scan(args: &[String]) -> (Option<usize>, bool, bool) {
     let mut index = 0;
+    let mut external = false;
+    let mut dangerous_config = false;
     while index < args.len() {
         let token = args[index].as_str();
         match token {
@@ -688,53 +774,52 @@ fn git_subcommand_index(args: &[String]) -> Option<usize> {
             | "--glob-pathspecs"
             | "--noglob-pathspecs"
             | "--icase-pathspecs" => index += 1,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--exec-path" | "--namespace" => index += 2,
-            "--" => return None,
+            "-C" => {
+                external = true;
+                index += 2;
+            }
+            "-c" => {
+                external = true;
+                dangerous_config = true;
+                index += 2;
+            }
+            "--git-dir" | "--work-tree" | "--namespace" => {
+                external = true;
+                index += 2;
+            }
+            "--exec-path" => {
+                external = true;
+                dangerous_config = true;
+                index += 2;
+            }
+            "--" => return (None, external, dangerous_config),
+            token if token.starts_with("-C") && token.len() > 2 => {
+                external = true;
+                index += 1;
+            }
+            token if token.starts_with("-c") && token.len() > 2 && !token.starts_with("--") => {
+                external = true;
+                dangerous_config = true;
+                index += 1;
+            }
+            token
+                if token.starts_with("--git-dir=")
+                    || token.starts_with("--work-tree=")
+                    || token.starts_with("--namespace=") =>
+            {
+                external = true;
+                index += 1;
+            }
+            token if token.starts_with("--exec-path=") => {
+                external = true;
+                dangerous_config = true;
+                index += 1;
+            }
             _ if token.starts_with('-') => index += 1,
-            _ => return Some(index),
+            _ => return (Some(index), external, dangerous_config),
         }
     }
-    None
-}
-
-fn git_external_scope(args: &[String]) -> bool {
-    for token in args {
-        if token == "--" {
-            break;
-        }
-        if token == "-C"
-            || (token.starts_with("-C") && token.len() > 2)
-            || token == "-c"
-            || (token.starts_with("-c") && token.len() > 2 && !token.starts_with("--"))
-            || token == "--git-dir"
-            || token.starts_with("--git-dir=")
-            || token == "--work-tree"
-            || token.starts_with("--work-tree=")
-            || token == "--exec-path"
-            || token.starts_with("--exec-path=")
-            || token == "--namespace"
-            || token.starts_with("--namespace=")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn git_has_dangerous_config(args: &[String]) -> bool {
-    for token in args {
-        if token == "--" {
-            break;
-        }
-        if token == "-c"
-            || (token.starts_with("-c") && token.len() > 2 && !token.starts_with("--"))
-            || token == "--exec-path"
-            || token.starts_with("--exec-path=")
-        {
-            return true;
-        }
-    }
-    false
+    (None, external, dangerous_config)
 }
 
 fn git_has_output(args: &[String]) -> bool {
@@ -750,11 +835,11 @@ fn git_has_output(args: &[String]) -> bool {
 }
 
 fn classify_git(args: &[String]) -> CheckClassification {
-    let sub_index = git_subcommand_index(args);
+    let (sub_index, external, dangerous_config) = git_top_level_scan(args);
     let sub = sub_index.map(|index| args[index].as_str());
     let sub_args = sub_index.map(|index| &args[index + 1..]).unwrap_or(&[]);
-    if git_external_scope(args) {
-        let may_mutate = git_has_output(args) || git_has_dangerous_config(args);
+    if external {
+        let may_mutate = git_has_output(args) || dangerous_config;
         return rejected("external_scope", may_mutate);
     }
     if sub == Some("diff") {
@@ -881,6 +966,16 @@ fn classify_node(args: &[String]) -> CheckClassification {
             index += 1;
             continue;
         }
+        if token == "--test-shard" {
+            filtered = true;
+            index += usize::from(args.get(index + 1).is_some()) + 1;
+            continue;
+        }
+        if token.starts_with("--test-shard=") {
+            filtered = true;
+            index += 1;
+            continue;
+        }
         if matches!(
             token,
             "-r" | "--require"
@@ -1001,7 +1096,7 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
                         _ => None,
                     },
                 };
-                if report.is_some_and(|value| !value.starts_with("term")) {
+                if !matches!(report, Some("term") | Some("term-missing")) {
                     return rejected("mutating_flag", true);
                 }
                 index += 1 + usize::from(consumed);
@@ -1019,6 +1114,9 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
                     index += usize::from(args.get(index + 1).is_some()) + 1;
                     continue;
                 }
+            }
+            if matches!(name, "deselect" | "ignore" | "ignore-glob") {
+                filtered = true;
             }
             if value.is_none()
                 && matches!(
@@ -1105,7 +1203,7 @@ fn classify_pytest(args: &[String]) -> CheckClassification {
 }
 
 fn classify_python(args: &[String]) -> CheckClassification {
-    let Some(module_index) = args.iter().position(|arg| arg == "-m") else {
+    let Some(module_index) = python_module_index(args) else {
         return unknown();
     };
     let Some(module) = args.get(module_index + 1).map(String::as_str) else {
@@ -1134,29 +1232,62 @@ fn classify_python(args: &[String]) -> CheckClassification {
     }
 }
 
+fn python_module_index(args: &[String]) -> Option<usize> {
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            return None;
+        }
+        if token == "-m" {
+            return Some(index);
+        }
+        if token == "-c"
+            || (token.starts_with("-c") && token.len() > 2)
+            || (token.starts_with('-') && !token.starts_with("--") && token[1..].contains('c'))
+        {
+            return None;
+        }
+        if !token.starts_with('-') || token == "-" {
+            return None;
+        }
+        if matches!(token, "-W" | "-X" | "-Q") {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
 fn classify_ruff(args: &[String], _via_python: bool) -> CheckClassification {
     if has_help_or_version(args) {
         return rejected("help_or_version", false);
     }
-    match args.first().map(String::as_str) {
+    let first = args.first().map(String::as_str);
+    let mutating = args.iter().any(|token| {
+        matches!(token.as_str(), "--fix" | "--fix-only")
+            || token.starts_with("--fix=")
+            || token.starts_with("--fix-only=")
+    });
+    match first {
         Some("check") => {
-            if args.iter().skip(1).any(|token| {
-                matches!(token.as_str(), "--fix" | "--fix-only")
-                    || token.starts_with("--fix=")
-                    || token.starts_with("--fix-only=")
-            }) {
+            if mutating {
                 rejected("mutating_flag", true)
             } else {
                 eligible("lint", "lint", "eligible_lint", None)
             }
         }
         Some("format") => {
-            if args.iter().skip(1).any(|token| token == "--check") {
+            if mutating {
+                rejected("mutating_flag", true)
+            } else if args.iter().skip(1).any(|token| token == "--check") {
                 eligible("format", "format", "eligible_format", None)
             } else {
                 rejected("mutating_flag", true)
             }
         }
+        Some(first) if first.starts_with('-') => rejected("unsupported_invocation", mutating),
         _ => unknown(),
     }
 }
@@ -1165,10 +1296,16 @@ fn classify_black(args: &[String]) -> CheckClassification {
     if has_help_or_version(args) {
         return rejected("help_or_version", false);
     }
-    if args
-        .iter()
-        .any(|token| matches!(token.as_str(), "--check" | "--diff"))
-    {
+    let mut has_check_or_diff = false;
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if matches!(token.as_str(), "--check" | "--diff") {
+            has_check_or_diff = true;
+        }
+    }
+    if has_check_or_diff {
         eligible("format", "format", "eligible_format", None)
     } else {
         rejected("mutating_flag", true)
@@ -1200,6 +1337,9 @@ fn classify_go(args: &[String]) -> CheckClassification {
             || token.starts_with("--test.list=")
     }) {
         return rejected("list_only", false);
+    }
+    if rest.iter().any(|token| token == "-c" || token == "--c") {
+        return compile_only(false);
     }
     let filtered = rest.iter().any(|token| {
         matches!(token.as_str(), "-run" | "--run" | "-bench" | "--bench")
@@ -1265,30 +1405,83 @@ fn classify_make(args: &[String]) -> CheckClassification {
         "--old-file",
         "-W",
         "--what-if",
-        "-j",
-        "--jobs",
         "-l",
         "--load-average",
+        "--eval",
+        "--makefile",
+        "--jobserver-auth",
+        "--jobserver-fds",
     ];
+    let mut targets = Vec::new();
     let mut index = 0;
-    while let Some(token) = args.get(index) {
-        if !token.starts_with('-') {
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            for rest in &args[index + 1..] {
+                if !is_make_variable_assignment(rest) {
+                    targets.push(rest.as_str());
+                }
+            }
             break;
         }
-        if VALUED.contains(&token.as_str()) {
-            index += 2;
-        } else {
+        if token.starts_with('-') && token != "-" {
+            if matches!(token, "-j" | "--jobs")
+                && args.get(index + 1).is_some_and(|next| {
+                    !next.is_empty() && next.chars().all(|ch| ch.is_ascii_digit())
+                })
+            {
+                index += 2;
+                continue;
+            }
+            if VALUED.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--") && token.contains('=') {
+                index += 1;
+                continue;
+            }
+            if !token.starts_with("--")
+                && token.len() > 2
+                && matches!(
+                    token.as_bytes()[1],
+                    b'f' | b'C' | b'I' | b'o' | b'W' | b'l' | b'j'
+                )
+            {
+                index += 1;
+                continue;
+            }
             index += 1;
+            continue;
         }
+        if is_make_variable_assignment(token) {
+            index += 1;
+            continue;
+        }
+        targets.push(token);
+        index += 1;
     }
-    let Some(target) = args.get(index).map(String::as_str) else {
-        return unknown();
-    };
-    if target == "test" || target == "check" {
+    if !targets.is_empty()
+        && targets
+            .iter()
+            .all(|target| *target == "test" || *target == "check")
+    {
         eligible("test", "full", "eligible_test", None)
     } else {
-        unknown()
+        rejected("unsupported_invocation", true)
     }
+}
+
+fn is_make_variable_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn classify_check_local(args: &[String]) -> CheckClassification {
@@ -1321,24 +1514,27 @@ pub fn check_denial_rule(
     tokens.push(program.to_string());
     tokens.extend(args.iter().cloned());
 
-    if is_shell_base(base) {
-        if let Some(script) = shell_c_payload(&tokens) {
+    let unwrapped = policy::unwrap_command_tokens(&tokens);
+    let unwrapped_head = unwrapped.first().map(|token| policy::command_base(token));
+    let head = unwrapped_head.unwrap_or(base);
+    let mut env_split = false;
+    if let Some(payload) = policy::env_split_string_command(unwrapped) {
+        env_split = true;
+        if let Some(denied) = policy::hard_shell_denial_rule(&payload, workspace, host) {
+            return Some(denied);
+        }
+    }
+    if unwrapped_head.is_some_and(is_shell_base) {
+        if let Some(script) = shell_c_payload(unwrapped) {
             if let Some(denied) = policy::hard_shell_denial_rule(script, workspace, host) {
                 return Some(denied);
             }
         }
     }
-    let mut env_split = false;
-    if base == "env" {
-        if let Some(payload) = policy::env_split_string_command(&tokens) {
-            env_split = true;
-            if let Some(denied) = policy::hard_shell_denial_rule(&payload, workspace, host) {
-                return Some(denied);
-            }
+    if policy::is_search_command(head) {
+        if blocked_tokens_rule(head, &unwrapped[1..], host) {
+            return Some(policy::blocked_command_denial());
         }
-    }
-    if policy::is_search_command(base) {
-        let unwrapped = policy::unwrap_command_tokens(&tokens);
         for target in policy::search_targets(unwrapped) {
             if let Some(kind) = policy::secret_path_for_operand(&target, host) {
                 return Some(policy::secret_path_denial(kind));
@@ -1357,8 +1553,6 @@ pub fn check_denial_rule(
             return Some(policy::secret_path_denial(kind));
         }
     }
-    let unwrapped = policy::unwrap_command_tokens(&tokens);
-    let head = policy::command_base(unwrapped.first()?);
     if matches!(head, "echo" | "printf")
         && unwrapped
             .iter()
@@ -1454,11 +1648,109 @@ fn force_push_tokens(args: &[String]) -> bool {
     let Some(relative) = args.iter().position(|token| token == "push") else {
         return false;
     };
-    args.iter().skip(relative + 1).any(|token| {
-        token == "--force"
+    for token in args.iter().skip(relative + 1) {
+        if token == "--" {
+            break;
+        }
+        if token == "--force"
             || token == "--force-with-lease"
             || token.starts_with("--force-with-lease=")
             || token == "-f"
             || (token.starts_with('-') && !token.starts_with("--") && token.contains('f'))
-    })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::HostPolicy;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn check_denial_unwraps_wrappers_before_shell_and_env_split() {
+        let host = HostPolicy::default();
+        for (program, argv, expected_rule) in [
+            (
+                "command",
+                vec!["bash", "-c", "systemctl reboot"],
+                "blocked-command",
+            ),
+            ("nohup", vec!["sh", "-c", "rm -rf /"], "forced-removal"),
+            (
+                "command",
+                vec!["env", "-S", "systemctl reboot"],
+                "blocked-command",
+            ),
+            ("env", vec!["-S", "git push --force"], "history-rewrite"),
+        ] {
+            let denied = check_denial_rule(
+                program,
+                &args(&argv),
+                "/work/repo",
+                Some("/work/repo"),
+                &host,
+            )
+            .unwrap_or_else(|| panic!("expected denial for {program} {argv:?}"));
+            assert_eq!(denied.rule, expected_rule, "{program} {argv:?}");
+        }
+        assert!(check_denial_rule(
+            "command",
+            &args(&["bash", "-c", "echo ok"]),
+            "/work/repo",
+            Some("/work/repo"),
+            &host
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn blocked_commands_are_checked_before_search_early_return() {
+        let host = HostPolicy {
+            blocked_commands: vec![
+                vec!["grep".to_string()],
+                vec!["rg".to_string(), "--hidden".to_string()],
+            ],
+            ..HostPolicy::default()
+        };
+        for (program, argv) in [
+            ("grep", vec!["foo", "src"]),
+            ("nohup", vec!["grep", "foo", "src"]),
+            ("rg", vec!["--hidden", "foo", "src"]),
+        ] {
+            let denied = check_denial_rule(
+                program,
+                &args(&argv),
+                "/work/repo",
+                Some("/work/repo"),
+                &host,
+            )
+            .unwrap_or_else(|| panic!("expected blocked denial for {program} {argv:?}"));
+            assert_eq!(denied.rule, "blocked-command", "{program} {argv:?}");
+        }
+    }
+
+    #[test]
+    fn force_push_stops_scanning_flags_at_double_dash() {
+        let host = HostPolicy::default();
+        let deny = |items: &[&str]| {
+            check_denial_rule("git", &args(items), "/work/repo", Some("/work/repo"), &host)
+                .map(|denied| denied.rule)
+        };
+        assert_eq!(
+            deny(&["push", "--force", "origin", "main"]),
+            Some("history-rewrite")
+        );
+        assert_eq!(
+            deny(&["push", "origin", "main", "-f"]),
+            Some("history-rewrite")
+        );
+        assert_eq!(deny(&["push", "origin", "--", "--force"]), None);
+    }
 }

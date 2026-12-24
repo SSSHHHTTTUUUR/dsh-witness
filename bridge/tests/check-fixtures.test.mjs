@@ -17,11 +17,12 @@ test("structured check fixtures keep verification scopes aligned", () => {
       workspace: fixture.workspace,
     });
     assert.ok(classified && typeof classified === "object", fixture.id);
+    assert.equal(classified.verifier_kind, fixture.verifier_kind, fixture.id);
     assert.equal(classified.verification_scope, fixture.verification_scope, fixture.id);
-    assert.equal(typeof classified.verifier_kind, "string", fixture.id);
-    assert.equal(typeof classified.proof_eligible, "boolean", fixture.id);
-    assert.equal(typeof classified.may_mutate, "boolean", fixture.id);
-    assert.equal(typeof classified.eligibility_reason, "string", fixture.id);
+    assert.equal(classified.proof_eligible, fixture.proof_eligible, fixture.id);
+    assert.equal(classified.eligibility_reason, fixture.eligibility_reason, fixture.id);
+    assert.equal(classified.may_mutate, fixture.may_mutate, fixture.id);
+    assert.equal(classified.test_runner, fixture.test_runner, fixture.id);
   }
 });
 

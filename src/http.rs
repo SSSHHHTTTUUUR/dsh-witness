@@ -1517,15 +1517,26 @@ struct PreBody {
 }
 
 fn parse_run_check_args(args: &Value) -> Option<(String, Vec<String>, String)> {
+    const MAX_ARGS: usize = 256;
+    const MAX_ARG_BYTES: usize = 64 * 1024;
     let object = args.as_object()?;
     let program = object.get("program")?.as_str()?.trim();
     if program.is_empty() {
         return None;
     }
     let args_array = object.get("args")?.as_array()?;
+    if args_array.len() > MAX_ARGS {
+        return None;
+    }
+    let mut total_bytes = 0usize;
     let mut parsed = Vec::with_capacity(args_array.len());
     for item in args_array {
-        parsed.push(item.as_str()?.to_string());
+        let value = item.as_str()?;
+        total_bytes = total_bytes.checked_add(value.len())?;
+        if total_bytes > MAX_ARG_BYTES {
+            return None;
+        }
+        parsed.push(value.to_string());
     }
     let workdir = object.get("workdir")?.as_str()?;
     Some((program.to_string(), parsed, workdir.to_string()))
@@ -2271,6 +2282,10 @@ struct PostExecBody {
     #[serde(default)]
     zero_tests: Option<bool>,
     #[serde(default)]
+    process_spawned: Option<bool>,
+    #[serde(default)]
+    cleanup_incomplete: Option<bool>,
+    #[serde(default)]
     program: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
@@ -2305,6 +2320,8 @@ async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl 
                 check_scope: req.check_scope.as_deref(),
                 proof_eligible: req.proof_eligible,
                 zero_tests: req.zero_tests,
+                process_spawned: req.process_spawned,
+                cleanup_incomplete: req.cleanup_incomplete,
                 program: req.program.as_deref(),
                 args: req.args.as_deref(),
                 workdir: req.workdir.as_deref().unwrap_or(""),

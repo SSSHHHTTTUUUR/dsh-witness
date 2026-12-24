@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs, {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  rmSync, statSync, symlinkSync, writeFileSync,
+  realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -979,7 +979,8 @@ test("run_check timeout wins even when a SIGTERM-trapping process exits zero", a
   assert.match(result.output_tail, /ready/);
   assert.ok(result.duration_ms >= 100);
   assert.equal(result.cleanup_incomplete, false);
-  assert.equal(result.log_status, "complete");
+  assert.equal(result.log_status, "incomplete");
+  assert.equal(result.log_complete, false);
 });
 
 test("run_check supports cancellation before spawn and mid-run", async (t) => {
@@ -2105,7 +2106,7 @@ test("run_check passes completeOutput=false when stdout drain times out", async 
           const completeOutput = options?.completeOutput !== false;
           return completeOutput
             ? { zero_tests: true, reason: "missing_test_summary" }
-            : { zero_tests: false, reason: null };
+            : { zero_tests: true, reason: "incomplete_output" };
         },
       };
     },
@@ -2137,6 +2138,420 @@ test("run_check passes completeOutput=false when stdout drain times out", async 
   assert.equal(seen.length, 1);
   assert.equal(seen[0].exitCode, 0);
   assert.deepEqual(seen[0].options, { completeOutput: false });
+  assert.equal(result.status, "zero_tests");
+  assert.equal(result.zero_tests, true);
+  assert.equal(result.eligibility_reason, "incomplete_output");
+  assert.equal(result.log_complete, false);
+  assert.equal(result.log_status, "incomplete");
+});
+
+test("run_check passes workspace and canonical paths to classifier and authorize", async (t) => {
+  const classified = [];
+  const authorized = [];
+  const h2 = makeHarness(t, {
+    limits: { graceMs: 100 },
+    verifier: {
+      classifyCheckInvocation(input) {
+        classified.push(input);
+        return {
+          verifier_kind: "unknown",
+          verification_scope: "non_proof",
+          proof_eligible: false,
+          may_mutate: true,
+          test_runner: null,
+          eligibility_reason: null,
+          normalized_invocation: { program: input.program, args: input.args },
+        };
+      },
+    },
+    authorize(exec, invocation) {
+      authorized.push(invocation);
+      return null;
+    },
+  });
+  const sub = makePrivateSubdir(h2.workspace, "real-sub");
+  const link = join(h2.workspace, "sub-link");
+  symlinkSync(sub, link);
+  const binLink = join(h2.workspace, "node-link");
+  symlinkSync(process.execPath, binLink);
+  const result = await h2.runtime.runCheck(
+    { program: binLink, args: ["-e", "process.exit(0)"], workdir: "sub-link" },
+    h2.exec,
+  );
   assert.equal(result.status, "passed");
-  assert.equal(result.zero_tests, false);
+  assert.equal(classified.length, 1);
+  assert.equal(classified[0].workspace, h2.workspace);
+  assert.equal(authorized.length, 1);
+  assert.equal(authorized[0].workspace, h2.workspace);
+  assert.equal(authorized[0].workdir, realpathSync(sub));
+  assert.equal(authorized[0].cwd, realpathSync(sub));
+  assert.equal(authorized[0].program, realpathSync(binLink));
+  assert.deepEqual(authorized[0].args, ["-e", "process.exit(0)"]);
+});
+
+test("run_check scrubs secret and DSH_JEV env vars from shellEnv", async (t) => {
+  const h = makeHarness(t, {
+    limits: { graceMs: 100 },
+    shellEnv: {
+      collect() {
+        return {
+          PATH: "/usr/bin:/bin",
+          HOME: "/home/tester",
+          LANG: "C.UTF-8",
+          TEST_FLAG: "keep",
+          DSH_JEV_CHECK_LOG_DIR: "/secret/log/dir",
+          DSH_JEV_SESSION_TOKEN: "internal",
+          OPENCODE_GO_API_KEY: "k",
+          OPENROUTER_API_KEY: "k",
+          OPENCODE_API_KEY: "k",
+          ANTHROPIC_API_KEY: "k",
+          OPENAI_API_KEY: "k",
+          DEEPSEEK_API_KEY: "k",
+          GITHUB_TOKEN: "t",
+          GH_TOKEN: "t",
+          AWS_SECRET_ACCESS_KEY: "a",
+          AWS_SESSION_TOKEN: "s",
+          CUSTOM_API_KEY: "k",
+          MY_TOKEN: "t",
+          APP_SECRET: "s",
+          DB_PASSWORD: "p",
+          CLOUD_CREDENTIALS: "c",
+          CLIENT_CREDENTIAL: "c",
+          TLS_PRIVATE_KEY: "p",
+        };
+      },
+    },
+  });
+  const result = await h.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+    },
+    h.exec,
+  );
+  assert.equal(result.status, "passed");
+  const childEnv = JSON.parse(result.output_tail);
+  assert.equal(childEnv.PATH, "/usr/bin:/bin");
+  assert.equal(childEnv.HOME, "/home/tester");
+  assert.equal(childEnv.LANG, "C.UTF-8");
+  assert.equal(childEnv.TEST_FLAG, "keep");
+  for (const key of [
+    "DSH_JEV_CHECK_LOG_DIR", "DSH_JEV_SESSION_TOKEN", "OPENCODE_GO_API_KEY",
+    "OPENROUTER_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN", "CUSTOM_API_KEY", "MY_TOKEN", "APP_SECRET", "DB_PASSWORD",
+    "CLOUD_CREDENTIALS", "CLIENT_CREDENTIAL", "TLS_PRIVATE_KEY",
+  ]) {
+    assert.equal(Object.hasOwn(childEnv, key), false, key);
+    assert.equal(Object.hasOwn(h.calls.spawn[0].env, key), false, key);
+  }
+});
+
+test("run_check reports process_spawned for pre- and post-spawn outcomes", async (t) => {
+  const deniedHarness = makeHarness(t, {
+    authorize() {
+      return { rule: "deny_rule", message: "not allowed" };
+    },
+  });
+  const denied = await deniedHarness.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "0"] },
+    deniedHarness.exec,
+  );
+  assert.equal(denied.status, "denied");
+  assert.equal(denied.process_spawned, false);
+
+  const h = makeHarness(t, { limits: { graceMs: 100 } });
+  const invalid = await h.runtime.runCheck({ program: "   " }, h.exec);
+  assert.equal(invalid.status, "spawn_error");
+  assert.equal(invalid.process_spawned, false);
+  const beforeController = new AbortController();
+  beforeController.abort();
+  const preAbort = await h.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "1"] },
+    { ...h.exec, signal: beforeController.signal },
+  );
+  assert.equal(preAbort.status, "cancelled");
+  assert.equal(preAbort.process_spawned, false);
+  const ok = await h.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "process.exit(0)"] },
+    h.exec,
+  );
+  assert.equal(ok.process_spawned, true);
+
+  const errorHarness = makeHarness(t, {
+    limits: { graceMs: 30 },
+    spawn() {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.end();
+      stderr.end();
+      return {
+        stdout,
+        stderr,
+        done: Promise.reject(new Error("runner failed after spawn")),
+        terminate() {},
+        waitForExit() {
+          return Promise.resolve();
+        },
+      };
+    },
+  });
+  const postError = await errorHarness.runtime.runCheck(
+    { program: "cargo", args: ["test"] },
+    errorHarness.exec,
+  );
+  assert.equal(postError.status, "infrastructure_error");
+  assert.equal(postError.process_spawned, true);
+  assert.equal(postError.log_status, "incomplete");
+  assert.equal(postError.log_complete, false);
+});
+
+test("run_check uses built-in bwrap defaults without runner rules and honors snake_case rules", async (t) => {
+  const hArray = makeHarness(t, { limits: { graceMs: 100 } });
+  const infra = await hArray.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("bwrap: Creating namespace failed\\n");process.exit(1)'],
+    },
+    hArray.exec,
+  );
+  assert.equal(infra.status, "infrastructure_error");
+  assert.equal(infra.exit_code, 1);
+  const execvp = await hArray.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("bwrap: execvp missing: No such file or directory\\n");process.exit(1)'],
+    },
+    hArray.exec,
+  );
+  assert.equal(execvp.status, "spawn_error");
+
+  const hObject = makeHarness(t, {
+    limits: { graceMs: 100 },
+    confine(argv) {
+      return { argv };
+    },
+  });
+  const objectInfra = await hObject.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("bwrap: Creating namespace failed\\n");process.exit(1)'],
+    },
+    hObject.exec,
+  );
+  assert.equal(objectInfra.status, "infrastructure_error");
+
+  const snake = makeHarness(t, {
+    limits: { graceMs: 100 },
+    policy: {
+      runner_failure_rules: [{
+        fatal_signatures: ["snake-boom"],
+        informational_lines: ["snake-noise"],
+        allowed_exit_codes: [3],
+      }],
+    },
+  });
+  const snakeInfra = await snake.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("snake-boom\\n");process.exit(3)'],
+    },
+    snake.exec,
+  );
+  assert.equal(snakeInfra.status, "infrastructure_error");
+  const snakeMismatch = await snake.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("snake-boom\\n");process.exit(1)'],
+    },
+    snake.exec,
+  );
+  assert.equal(snakeMismatch.status, "failed");
+  const snakeInfo = await snake.runtime.runCheck(
+    {
+      program: process.execPath,
+      args: ["-e", 'process.stderr.write("snake-noise\\n");process.exit(3)'],
+    },
+    snake.exec,
+  );
+  assert.equal(snakeInfo.status, "failed");
+});
+
+test("classifyProcessOutcome scopes runner rules and ignores arbitrary rule keys", () => {
+  const arbitrary = classifyProcessOutcome({
+    exitCode: 1,
+    confined: { runnerFailureRules: [{ label: "error" }] },
+    stderrText: "error\n",
+  });
+  assert.equal(arbitrary.status, "failed");
+
+  const scoped = {
+    runnerFailureRules: [
+      { fatalSignatures: ["noise"], informationalLines: ["noise"], allowedExitCodes: [1] },
+      { fatalSignatures: ["boom"], allowedExitCodes: [2] },
+    ],
+  };
+  assert.equal(
+    classifyProcessOutcome({ exitCode: 1, confined: scoped, stderrText: "boom\n" }).status,
+    "failed",
+  );
+  assert.equal(
+    classifyProcessOutcome({ exitCode: 2, confined: scoped, stderrText: "boom\n" }).status,
+    "infrastructure_error",
+  );
+  const informationalScoped = {
+    runnerFailureRules: [
+      { fatalSignatures: ["shared"], informationalLines: ["shared"], allowedExitCodes: [1] },
+      { fatalSignatures: ["shared"], allowedExitCodes: [1] },
+    ],
+  };
+  assert.equal(
+    classifyProcessOutcome({
+      exitCode: 1,
+      confined: informationalScoped,
+      stderrText: "shared\n",
+    }).status,
+    "infrastructure_error",
+  );
+});
+
+test("createBoundedStderrCapture separates non-overlapping head and tail with a newline", () => {
+  const capture = createBoundedStderrCapture(8, 19);
+  capture.push(Buffer.from("HEADxxxx"));
+  capture.push(Buffer.alloc(100, 0x79));
+  capture.push(Buffer.from("bwrap: execvp tail\n"));
+  const text = capture.text();
+  assert.equal(text, "HEADxxxx\nbwrap: execvp tail\n");
+  assert.equal(text.includes("xxxxbwrap"), false);
+});
+
+test("createCheckLogWriter marks incomplete logs and rejects non-private run directories", (t) => {
+  const runDir = makeTempDir(t);
+  const writer = createCheckLogWriter({ runDir, checkId: "incomplete-log" });
+  writer.write("stdout", Buffer.from("partial"));
+  writer.close({ incomplete: true });
+  assert.equal(writer.log_status, "incomplete");
+  assert.equal(writer.log_complete, false);
+  assert.equal(writer.log_truncated, true);
+
+  const openDir = makePrivateSubdir(runDir, "open-mode");
+  chmodSync(openDir, 0o755);
+  const rejected = createCheckLogWriter({ runDir: openDir, checkId: "x" });
+  assert.equal(rejected.log_path, null);
+  assert.equal(rejected.log_status, "unavailable");
+  assert.equal(rejected.log_complete, false);
+  assert.equal(rejected.log_error, "EPERM");
+});
+
+test("readCheckLogSlice revalidates run_dir and never stalls on max_bytes below 4", (t) => {
+  const runDir = makeTempDir(t);
+  const record = makeRecord(runDir, "small-slices");
+  const text = "é🚀abc";
+  writeFileSync(record.log_path, text, { mode: 0o600 });
+  chmodSync(record.log_path, 0o600);
+  let cursor = 0;
+  let rebuilt = "";
+  for (let i = 0; i < 20; i += 1) {
+    const slice = readCheckLogSlice({ record, offset_bytes: cursor, max_bytes: 1 });
+    if (!slice.eof) {
+      assert.ok(slice.next_offset_bytes > cursor, JSON.stringify(slice));
+    }
+    rebuilt += slice.content;
+    if (slice.eof) break;
+    cursor = slice.next_offset_bytes;
+  }
+  assert.equal(rebuilt, text);
+  chmodSync(runDir, 0o755);
+  t.after(() => {
+    try {
+      chmodSync(runDir, 0o700);
+    } catch {
+      // Ignore cleanup failure.
+    }
+  });
+  assert.throws(
+    () => readCheckLogSlice({ record }),
+    error => error.code === "UNSAFE_RUN_DIR",
+  );
+});
+
+test("scopeKey uses JSON pairs and isolates empty scopes", (t) => {
+  const h = makeHarness(t);
+  const store = h.runtime.store;
+  const exec = { agent: { id: "agent-1", session: { id: "session-A" } } };
+  assert.equal(store.scopeKey(exec), JSON.stringify(["session-A", "agent-1"]));
+  const first = {};
+  const second = {};
+  assert.notEqual(store.scopeKey(first), store.scopeKey(second));
+  assert.notEqual(store.scopeKey(first), "\0");
+  assert.equal(store.scopeKey(first), store.scopeKey(first));
+});
+
+test("run_check bounds a stalled terminate and destroys stalled streams", async (t) => {
+  let destroyCalls = 0;
+  const h = makeHarness(t, {
+    limits: { graceMs: 20 },
+    spawn() {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const originalDestroy = stdout.destroy.bind(stdout);
+      stdout.destroy = (...args) => {
+        destroyCalls += 1;
+        return originalDestroy(...args);
+      };
+      return {
+        stdout,
+        stderr,
+        done: new Promise(resolveDone => {
+          setTimeout(() => resolveDone({ exitCode: null, signal: "SIGKILL" }), 30);
+        }),
+        terminate() {
+          return new Promise(() => {});
+        },
+        waitForExit() {
+          return Promise.resolve();
+        },
+      };
+    },
+  });
+  const started = Date.now();
+  const result = await h.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "x"], timeout_ms: 10 },
+    h.exec,
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, "timeout");
+  assert.equal(result.process_spawned, true);
+  assert.equal(result.cleanup_incomplete, true);
+  assert.equal(result.log_status, "incomplete");
+  assert.equal(result.log_complete, false);
+  assert.ok(destroyCalls > 0);
+  assert.ok(elapsed >= 2000, `expected bounded terminate wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 6000, `terminate wait hung for ${elapsed}ms`);
+});
+
+test("evictScopeRun enforces maxChecksPerRun on retained evicted records", async (t) => {
+  const h = makeHarness(t, {
+    limits: { maxTotalRuns: 1, maxChecksPerRun: 2, graceMs: 100 },
+  });
+  const scopeA = { agent: { id: "agent-a", session: { id: "session-a" } } };
+  const scopeB = { agent: { id: "agent-b", session: { id: "session-b" } } };
+  for (let i = 1; i <= 4; i += 1) {
+    const result = await h.runtime.runCheck(
+      { program: process.execPath, args: ["-e", `process.exit(0)`] },
+      scopeA,
+    );
+    assert.equal(result.status, "passed");
+  }
+  const stateA = h.runtime.store.getScopeState(scopeA);
+  assert.equal(stateA.checks.size, 2);
+  assert.equal(stateA.evictedChecks.size, 2);
+  const resultB = await h.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "process.exit(0)"] },
+    scopeB,
+  );
+  assert.equal(resultB.status, "passed");
+  assert.equal(stateA.runDir, null);
+  assert.equal(stateA.checks.size, 0);
+  assert.equal(stateA.evictedChecks.size, 2);
 });

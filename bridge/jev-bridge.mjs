@@ -227,7 +227,21 @@ export function apply(ctx, config) {
   const checkRuntime = createCheckRuntime({
     ctx,
     verifier: { classifyCheckInvocation, createTestOutcomeTracker },
-    authorize: (exec) => localDenyDetail(exec, registration.config?.host_policy ?? registration.initialPolicy),
+    authorize: (exec, invocation) => {
+      const synthetic = {
+        name: "run_check",
+        arguments: {
+          program: invocation?.program,
+          args: invocation?.args,
+          workdir: invocation?.workdir,
+        },
+        agent: exec?.agent,
+      };
+      return localDenyDetail(
+        synthetic,
+        registration.config?.host_policy ?? registration.initialPolicy,
+      );
+    },
     getRevision: (agent) => epochOf(agent),
   });
 
@@ -330,7 +344,6 @@ export function apply(ctx, config) {
 
   ctx.on("tools/post-execute", async (exec, result, next) => {
     forgetPendingCall(registration, exec);
-    const downstream = await next();
     const notes = [];
     const warningKey = pendingKey(exec);
     const stashed = warningKey === null ? undefined : pending.get(warningKey);
@@ -350,6 +363,7 @@ export function apply(ctx, config) {
     const stale = observedEpoch !== undefined && !!exec?.agent && observedEpoch !== epochOf(exec.agent) &&
       (!mutatingResult || !!mixedChecks(resultBody.command || "")?.tail.length);
     if (mutatingResult) bumpEpoch(exec.agent);
+    const downstream = await next();
     compaction.observeTool(exec, result, resultBody, stale);
     if (mutatingResult) {
       // A verifier started earlier cannot validate a later mutation even if
@@ -378,6 +392,9 @@ export function apply(ctx, config) {
           checkScope: resultBody.check_scope,
           proofEligible: resultBody.proof_eligible,
           zeroTests: resultBody.zero_tests,
+          processSpawned: resultBody.process_spawned,
+          cleanupIncomplete: result?.value?.cleanup_incomplete === true,
+          verifierKind: result?.value?.verifier_kind,
           checkSeq: resultBody.check_seq,
           freshness: stale || resultBody.stale ? "stale" : "fresh",
           authorization: result?.value?.authorization,
@@ -762,6 +779,19 @@ function checkSecretKind(text, host) {
     (dshCredentialsBasename(value.toLowerCase()) ? "credentials" : null);
 }
 
+function canonicalCheckPath(value, base = workspaceOf()) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text || text.includes("\0")) return null;
+  const candidate = posixPath.isAbsolute(text)
+    ? text
+    : posixPath.resolve(base || workspaceOf(), text);
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return null;
+  }
+}
+
 function checkShellCScript(tokensList) {
   const shells = new Set(["bash", "sh", "dash", "zsh", "ksh", "fish"]);
   if (!shells.has(baseName(tokensList[0] || "").toLowerCase())) return null;
@@ -793,10 +823,15 @@ function checkForcePushArgv(unwrapped) {
   if (git !== "git") return false;
   const pushAt = unwrapped.findIndex((token, index) => index > 0 && token === "push");
   if (pushAt < 0) return false;
-  return unwrapped.slice(pushAt + 1).some((token) =>
-    token === "--force" || token === "--force-with-lease" ||
-    token.startsWith("--force-with-lease=") || token === "-f" ||
-    (token.startsWith("-") && !token.startsWith("--") && token.includes("f")));
+  for (const token of unwrapped.slice(pushAt + 1)) {
+    if (token === "--") break;
+    if (token === "--force" || token === "--force-with-lease" ||
+        token.startsWith("--force-with-lease=") || token === "-f" ||
+        (token.startsWith("-") && !token.startsWith("--") && token.includes("f"))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function checkDenyDetail(exec, host = linuxPolicy) {
@@ -829,6 +864,11 @@ function checkDenyDetail(exec, host = linuxPolicy) {
   if (typeof raw.workdir === "string") {
     const rawKind = checkSecretKind(raw.workdir, policy);
     if (rawKind) return { rule: "secret-path", message: secretMessage(rawKind) };
+    const canonicalRawWorkdir = canonicalCheckPath(raw.workdir, workspaceOf());
+    if (canonicalRawWorkdir && canonicalRawWorkdir !== raw.workdir) {
+      const canonicalKind = checkSecretKind(canonicalRawWorkdir, policy);
+      if (canonicalKind) return { rule: "secret-path", message: secretMessage(canonicalKind) };
+    }
   }
   const invocation = checkInvocationOf(exec);
   const { program, args, workdir } = invocation;
@@ -836,18 +876,30 @@ function checkDenyDetail(exec, host = linuxPolicy) {
   if (workdirKind) return { rule: "secret-path", message: secretMessage(workdirKind) };
   const programKind = checkSecretKind(program, policy);
   if (programKind) return { rule: "secret-path", message: secretMessage(programKind) };
+  const canonicalWorkdir = canonicalCheckPath(workdir, workspaceOf());
+  if (canonicalWorkdir) {
+    const canonicalKind = checkSecretKind(canonicalWorkdir, policy);
+    if (canonicalKind) return { rule: "secret-path", message: secretMessage(canonicalKind) };
+  }
+  const secretBase = canonicalWorkdir || workdir || workspaceOf();
+  if (program.includes("/")) {
+    const canonicalProgram = canonicalCheckPath(program, secretBase);
+    if (canonicalProgram) {
+      const canonicalKind = checkSecretKind(canonicalProgram, policy);
+      if (canonicalKind) return { rule: "secret-path", message: secretMessage(canonicalKind) };
+    }
+  }
   const list = [program, ...args];
-  const base = baseName(program.trim()).toLowerCase();
-  const script = checkShellCScript(list);
+  let unwrapped = unwrapCommandTokens(list);
+  const script = checkShellCScript(unwrapped);
   if (script !== null) {
     const denied = classifyLocal(script, workspaceOf(), policy);
     if (denied) return denied;
   }
   let envSplit = false;
-  let unwrapped = unwrapCommandTokens(list);
   const envHead = baseName(unwrapped[0] || "").toLowerCase();
   if (envHead === "env") {
-    const payload = envSplitStringCommand(list);
+    const payload = envSplitStringCommand(unwrapped);
     if (payload !== null) {
       envSplit = true;
       const denied = classifyLocal(payload, workspaceOf(), policy);
@@ -855,22 +907,40 @@ function checkDenyDetail(exec, host = linuxPolicy) {
     }
   }
   const head = baseName(unwrapped[0] || "").toLowerCase();
+  const quoted = unwrapped.map(singleQuote).join(" ");
   if (isSearchCommand(head)) {
     for (const target of searchTargets(unwrapped)) {
       const kind = checkSecretKind(target, policy);
       if (kind) return { rule: "secret-path", message: secretMessage(kind) };
+      const canonicalTarget = canonicalCheckPath(target, secretBase);
+      if (canonicalTarget) {
+        const canonicalKind = checkSecretKind(canonicalTarget, policy);
+        if (canonicalKind) return { rule: "secret-path", message: secretMessage(canonicalKind) };
+      }
     }
     for (const pre of searchPreCommands(unwrapped)) {
       const denied = classifyLocal(pre, workspaceOf(), policy);
       if (denied) return denied;
+    }
+    if (blockedCommand(quoted, policy)) {
+      return {
+        rule: "blocked-command",
+        message: "Blocked by jev-proxy: this command is forbidden by host policy.",
+      };
     }
     return null;
   }
   for (const arg of args) {
     const kind = checkSecretKind(arg, policy);
     if (kind) return { rule: "secret-path", message: secretMessage(kind) };
+    if (typeof arg === "string" && !arg.startsWith("-")) {
+      const canonicalArg = canonicalCheckPath(arg, secretBase);
+      if (canonicalArg) {
+        const canonicalKind = checkSecretKind(canonicalArg, policy);
+        if (canonicalKind) return { rule: "secret-path", message: secretMessage(canonicalKind) };
+      }
+    }
   }
-  const quoted = unwrapped.map(singleQuote).join(" ");
   if (head === "env" && !envSplit) {
     return {
       rule: "env-print",
@@ -1625,10 +1695,10 @@ function consultTool(base) {
   );
 }
 
-// The consult answer is a choice string, a 0..1 score, or a boolean, but the
-// dsh-tools output schema accepts a single type only, so the schema declares
-// a string and non-string answers are serialized. An unavailable judge fails
-// open with "".
+// The consult answer is a choice string, a 0..1 score, or a boolean. DSH
+// 0.2.2-rc.5 supports `oneOf` output schemas, but this tool keeps a single
+// string declaration for compatibility with older dsh-tools builds, so
+// non-string answers are serialized. An unavailable judge fails open with "".
 function consultAnswerText(value) {
   if (typeof value === "string") return value.slice(0, 2000);
   if (typeof value === "number" || typeof value === "boolean") return String(value);
@@ -1781,6 +1851,18 @@ function workspaceOf() {
   return process.env.DSH_TUI_WORKSPACE_TARGET || process.cwd();
 }
 
+// `cancelled` and `infrastructure_error` only prove nothing ran when the
+// engine reports that it never called subprocess.spawn and cleanup finished.
+// Post-spawn cancellation or incomplete cleanup may have mutated the tree.
+function isPreLaunchCheckStatus(status, processSpawned, cleanupIncomplete) {
+  const value = String(status || "").toLowerCase();
+  if (value === "denied" || value === "spawn_error") return true;
+  if (value === "cancelled" || value === "infrastructure_error") {
+    return processSpawned === false && cleanupIncomplete !== true;
+  }
+  return false;
+}
+
 function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = false) {
   const name = String(exec?.name || "").toLowerCase();
   const tool = String(exec?.name || "");
@@ -1832,8 +1914,11 @@ function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = 
       classification = null;
     }
     const mayMutate = classification?.may_mutate !== false;
-    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
-      .includes(value.status);
+    const preLaunch = isPreLaunchCheckStatus(
+      value.status,
+      value.process_spawned,
+      value.cleanup_incomplete,
+    );
     const mutating = !preLaunch && value.authorization !== "denied" && mayMutate;
     const classScope = typeof classification?.verification_scope === "string"
       ? classification.verification_scope : "non_proof";
@@ -1852,7 +1937,8 @@ function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = 
       command: "",
       mutated: mutating,
       mutation: !mutating ? "unchanged"
-        : (value.status === "passed" && value.exit_code === 0 ? "changed" : "unknown"),
+        : (value.status === "passed" && value.exit_code === 0 &&
+            value.cleanup_incomplete !== true ? "changed" : "unknown"),
       call_id: callId,
       exit_code: exitCode,
       output_tail: typeof value.output_tail === "string"
@@ -1861,7 +1947,10 @@ function progressBody(exec, result, beforeDispatch, startEpoch, epochMismatch = 
       check_status: typeof value.status === "string" ? value.status : null,
       check_scope: checkScope,
       proof_eligible: effectiveProof,
-      zero_tests: value.zero_tests === true,
+      zero_tests: typeof value.zero_tests === "boolean" ? value.zero_tests : null,
+      process_spawned: typeof value.process_spawned === "boolean"
+        ? value.process_spawned
+        : null,
       program: invocation.program,
       args: invocation.args.slice(),
       workdir: invocation.workdir,
@@ -3375,18 +3464,17 @@ function forcePush(command) {
     if (baseName(unwrapped[0] || "") !== "git") continue;
     const pushAt = unwrapped.findIndex((token, index) => index > 0 && token === "push");
     if (pushAt < 0) continue;
-    if (
-      unwrapped.slice(pushAt + 1).some((token) => {
-        return (
-          token === "--force" ||
-          token === "--force-with-lease" ||
-          token.startsWith("--force-with-lease=") ||
-          token === "-f" ||
-          (token.startsWith("-") && !token.startsWith("--") && token.includes("f"))
-        );
-      })
-    ) {
-      return true;
+    for (const token of unwrapped.slice(pushAt + 1)) {
+      if (token === "--") break;
+      if (
+        token === "--force" ||
+        token === "--force-with-lease" ||
+        token.startsWith("--force-with-lease=") ||
+        token === "-f" ||
+        (token.startsWith("-") && !token.startsWith("--") && token.includes("f"))
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -4451,7 +4539,14 @@ export function noteToolOutcome(state, note) {
       next.seenCheckIds = [...next.seenCheckIds, checkId].slice(-512);
     }
   }
-  const outcome = note?.mutation ?? mutationOutcome(note);
+  const checkStatus = checkNote ? String(note?.checkStatus || "").toLowerCase() : "";
+  const checkPreLaunch = checkNote &&
+    isPreLaunchCheckStatus(checkStatus, note?.processSpawned, note?.cleanupIncomplete);
+  const postSpawnUncertain = checkNote && !checkPreLaunch &&
+    ((checkStatus === "cancelled" || checkStatus === "infrastructure_error") ||
+      note?.cleanupIncomplete === true);
+  let outcome = note?.mutation ?? mutationOutcome(note);
+  if (postSpawnUncertain && outcome === "unchanged") outcome = "unknown";
   const kind = outcome === "unchanged" && isShell(note?.name)
     ? verificationKind(note.command || "", note.exitCode)
     : null;
@@ -4467,7 +4562,7 @@ export function noteToolOutcome(state, note) {
     }
   }
   if (checkNote) {
-    const status = String(note?.checkStatus || "").toLowerCase();
+    const status = checkStatus;
     const seq = typeof note?.checkSeq === "number" && Number.isFinite(note.checkSeq)
       ? note.checkSeq : null;
     const previousLastCheck = typeof next.lastCheckSeq === "number" ? next.lastCheckSeq : null;
@@ -4476,8 +4571,7 @@ export function noteToolOutcome(state, note) {
     }
     const freshness = note?.freshness === undefined ? "fresh" : String(note.freshness);
     if (freshness !== "fresh") return next;
-    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
-      .includes(status);
+    const preLaunch = checkPreLaunch;
     const zeroTests = note?.zeroTests === true || status === "zero_tests";
     const failureSignal = ["failed", "signaled", "timeout"].includes(status) ||
       (typeof note?.exitCode === "number" && note.exitCode !== 0 && !preLaunch &&
@@ -4501,11 +4595,17 @@ export function noteToolOutcome(state, note) {
     }
     const allowedScope = ["full", "compile_only", "format", "lint", "diff"]
       .includes(String(note?.checkScope || ""));
+    const nonTestVerifierScope = ["diff", "format", "lint", "compile_only"]
+      .includes(String(note?.checkScope || ""));
+    const nonTestVerifierKind = ["diff", "format", "lint", "compile"]
+      .includes(String(note?.verifierKind || "").toLowerCase());
+    const unresolvedFailedTest = next.verification === "failed" &&
+      (nonTestVerifierScope || nonTestVerifierKind);
     const clear = outcome === "unchanged" && status === "passed" &&
       note?.exitCode === 0 && !note?.signal && note?.proofEligible === true &&
       !zeroTests && allowedScope && !outOfOrder && note?.authorization === "allowed" &&
       !(seq !== null && typeof next.lastFailedCheckSeq === "number" &&
-        seq < next.lastFailedCheckSeq);
+        seq < next.lastFailedCheckSeq) && !unresolvedFailedTest;
     if (clear) {
       next.verification = "passed";
       next.failedCommand = "";
@@ -5467,8 +5567,11 @@ function taskDiagnostics(registration) {
       status = "unverified";
       reason = statusRaw ? `check_${statusRaw}` : "unknown_check_status";
     }
-    const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
-      .includes(statusRaw);
+    const preLaunch = isPreLaunchCheckStatus(
+      statusRaw,
+      value.process_spawned,
+      value.cleanup_incomplete,
+    );
     const mutating = !preLaunch && authorization === "allowed" &&
       classification.may_mutate !== false;
     if (mutating) {
@@ -6568,16 +6671,8 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
     if (resultErrorCode(result) === "ABORTED_BEFORE_DISPATCH") return;
     if (isCheckLogTool(toolName)) return;
     if (isCheckTool(toolName)) {
-      if (stale) return;
       const value = result?.value;
       if (!value || typeof value !== "object") return;
-      const checkId = typeof value.check_id === "string" && value.check_id ? value.check_id : "";
-      if (checkId) {
-        state.seenCheckIds = Array.isArray(state.seenCheckIds) ? state.seenCheckIds : [];
-        if (state.seenCheckIds.includes(checkId)) return;
-        state.seenCheckIds.push(checkId);
-        if (state.seenCheckIds.length > 512) state.seenCheckIds.shift();
-      }
       const invocation = checkInvocationFromResult(exec, value);
       let classification = null;
       try {
@@ -6594,16 +6689,43 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
       const authorization = typeof value.authorization === "string" ? value.authorization : "";
       const effectiveEligible = classification?.proof_eligible === true &&
         value.proof_eligible === true;
-      const preLaunch = ["denied", "cancelled", "spawn_error", "infrastructure_error"]
-        .includes(statusRaw);
+      const preLaunch = isPreLaunchCheckStatus(
+        statusRaw,
+        value.process_spawned,
+        value.cleanup_incomplete,
+      );
       const mutating = !preLaunch && authorization === "allowed" &&
         classification?.may_mutate !== false;
+      // Even a stale mutating result may have changed the workspace, so clear
+      // evidence before returning. It still must not add proof or dead ends.
       if (mutating) state.evidence = [];
+      if (stale) return;
+      const checkId = typeof value.check_id === "string" && value.check_id ? value.check_id : "";
+      if (checkId) {
+        state.seenCheckIds = Array.isArray(state.seenCheckIds) ? state.seenCheckIds : [];
+        if (state.seenCheckIds.includes(checkId)) return;
+        state.seenCheckIds.push(checkId);
+        if (state.seenCheckIds.length > 512) state.seenCheckIds.shift();
+      }
+      const seq = typeof value.check_seq === "number" && Number.isFinite(value.check_seq)
+        ? value.check_seq : null;
+      const previousLastCheck = typeof state.lastCheckSeq === "number" ? state.lastCheckSeq : null;
+      if (seq !== null) {
+        state.lastCheckSeq = previousLastCheck === null ? seq : Math.max(previousLastCheck, seq);
+      }
+      const outOfOrder = seq !== null && (
+        (previousLastCheck !== null && seq < previousLastCheck) ||
+        (typeof state.lastFailedCheckSeq === "number" && seq < state.lastFailedCheckSeq));
       const label = diagnosticText(
         normalizedCheckInvocation(value.normalized_invocation, invocation), 380);
       const nonzeroExit = statusRaw === "passed" &&
         typeof value.exit_code === "number" && value.exit_code !== 0;
       if (["failed", "signaled", "timeout"].includes(statusRaw) || nonzeroExit) {
+        if (outOfOrder) return;
+        if (seq !== null) {
+          state.lastFailedCheckSeq = typeof state.lastFailedCheckSeq === "number"
+            ? Math.max(state.lastFailedCheckSeq, seq) : seq;
+        }
         const exit = typeof value.exit_code === "number" ? ` exit ${value.exit_code}` : "";
         state.evidence = state.evidence.filter((item) =>
           !(item?.kind === "check" && item?.tool === "run_check" &&
@@ -6620,6 +6742,9 @@ function createCompactionRuntime(registration, controlToken, diagnostics) {
         value.exit_code === 0 && !value.signal && effectiveEligible &&
         value.zero_tests !== true && authorization === "allowed" && !mutating;
       if (!passed) return;
+      // An older passing result arriving after a newer failure must not erase
+      // the newer failed check.
+      if (outOfOrder) return;
       state.failures = state.failures.filter((item) => item?.label !== label);
       addEvidence(state, {
         kind: "check",
