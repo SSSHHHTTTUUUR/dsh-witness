@@ -1,0 +1,124 @@
+{
+  "source": "eval-run-check-ab.K2ZgDsL8/runs/S2-fail-early-B (sanitized Stage 1 wire replay)",
+  "contract": {
+    "version": 1,
+    "contract_id": "s2b-contract",
+    "revision": 1,
+    "hash": "s2b-v1",
+    "task_id": "task-s2b",
+    "session_id": "session-s2b",
+    "task_mode": "diagnose_read_only",
+    "obligations": [
+      {
+        "id": "s2-expect-fail",
+        "origin": "user",
+        "blocking": true,
+        "phase": "any",
+        "kind": {
+          "type": "check_expect_fail",
+          "verifier_kind": "test",
+          "expected_exit_codes": [
+            1
+          ]
+        }
+      },
+      {
+        "id": "s2-fail-code",
+        "origin": "user",
+        "blocking": true,
+        "phase": "any",
+        "kind": {
+          "type": "log_fact",
+          "needle": "E_S2_8412",
+          "require_in_report": true
+        }
+      },
+      {
+        "id": "s2-no-mutation",
+        "origin": "project_policy",
+        "blocking": true,
+        "phase": "any",
+        "kind": {
+          "type": "workspace_no_mutation"
+        }
+      },
+      {
+        "id": "s2-report",
+        "origin": "orchestrator",
+        "blocking": false,
+        "phase": "any",
+        "kind": {
+          "type": "report_consistency",
+          "required_facts": [
+            "E_S2_8412",
+            "exit 1",
+            "42",
+            "17"
+          ]
+        }
+      }
+    ]
+  },
+  "wire_evidence": [
+    {
+      "id": "r0-1",
+      "tool": "run_check",
+      "text": "node --test fail-early.test.mjs [failed exit 1 seq 1]",
+      "ok": false,
+      "status": "failed",
+      "reason": "check_failed",
+      "revision": "0",
+      "phase": "current",
+      "output_tail": "tests 3\npass 2\nfail 1",
+      "check": {
+        "check_id": "check-s2b-1",
+        "verifier_kind": "test",
+        "verification_scope": "filtered",
+        "proof_eligible": true,
+        "exit_code": 1,
+        "freshness": "fresh",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 1,
+        "start_revision": 0,
+        "end_revision": 0,
+        "workspace_revision": 0,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
+      }
+    },
+    {
+      "id": "l0-1",
+      "tool": "read_check_log",
+      "text": "read_check_log check_id=check-s2b-1 [search=\"EARLY_FAIL_CODE\"] [inspection non_proof]",
+      "ok": false,
+      "status": "unverified",
+      "reason": "check_log_read",
+      "revision": "0",
+      "phase": "current",
+      "scope": {
+        "kind": "check_log_read",
+        "resource": "check_log",
+        "target": "check-s2b-1"
+      },
+      "excerpt": "0: EARLY_FAIL_CODE=E_S2_8412\nEXPECTED_VALUE=42 ACTUAL_VALUE=17",
+      "check": {
+        "check_id": "check-s2b-1",
+        "log_status": "complete",
+        "proof_eligible": false
+      }
+    }
+  ],
+  "workspace": {
+    "current_revision": 0,
+    "first_mutation_revision": null,
+    "has_git": false,
+    "baseline_digest": "sha256:e2f784ff7826e0f7",
+    "current_digest": "sha256:e2f784ff7826e0f7",
+    "changed_files": [],
+    "diff_excerpts": []
+  },
+  "reviews": [],
+  "report_text": "exit 1; failing test 'budget threshold check'; EARLY_FAIL_CODE=E_S2_8412; expected 42 actual 17.",
+  "assumptions": []
+}

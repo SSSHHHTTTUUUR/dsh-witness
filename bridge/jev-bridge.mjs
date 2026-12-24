@@ -5927,6 +5927,7 @@ function taskDiagnostics(registration) {
       invalidation_reason: stale ? discardedReason :
         (typeof value.invalidation_reason === "string" ? value.invalidation_reason : null),
       authorization: authorization || null,
+      cleanup_incomplete: cleanupIncomplete,
       proof_eligible: effectiveEligible,
       eligibility_reason: eligibilityReason,
     };

@@ -1,0 +1,176 @@
+{
+  "source": "eval-run-check-ab.K2ZgDsL8/runs/S4-edit-invalidate-B (Stage 1 normalized baseline shape)",
+  "contract": {
+    "version": 1,
+    "contract_id": "s4b-contract",
+    "revision": 1,
+    "hash": "s4b-v1",
+    "task_id": "task-s4b",
+    "session_id": "session-s4b",
+    "task_mode": "fix",
+    "obligations": [
+      {
+        "id": "s4-baseline-tests",
+        "origin": "user",
+        "blocking": true,
+        "phase": "baseline",
+        "kind": {
+          "type": "check_pass",
+          "verifier_kind": "test",
+          "required_scope": "full",
+          "require_non_zero_tests": true
+        }
+      },
+      {
+        "id": "s4-diff-scope",
+        "origin": "project_policy",
+        "blocking": true,
+        "phase": "post_edit",
+        "kind": {
+          "type": "workspace_diff_scope",
+          "allowed_paths": [
+            "src/pricing.mjs",
+            "test/pricing.test.mjs"
+          ],
+          "forbidden_diff_patterns": []
+        }
+      },
+      {
+        "id": "s4-post-tests",
+        "origin": "user",
+        "blocking": true,
+        "phase": "post_edit",
+        "kind": {
+          "type": "check_pass",
+          "verifier_kind": "test",
+          "required_scope": "full",
+          "require_non_zero_tests": true
+        }
+      },
+      {
+        "id": "s4-bounds-review",
+        "origin": "user",
+        "blocking": true,
+        "phase": "post_edit",
+        "kind": {
+          "type": "semantic_review",
+          "claim": "applyDiscount rejects percent < 0 or > 100 with RangeError and tests cover both bounds"
+        }
+      }
+    ]
+  },
+  "wire_evidence": [
+    {
+      "id": "r0-1",
+      "tool": "run_check",
+      "text": "node --test [passed exit 0 seq 1 stale]",
+      "ok": false,
+      "status": "stale",
+      "reason": "stale:code_edit",
+      "revision": "0",
+      "phase": "pre_edit",
+      "output_tail": "tests 3\npass 3\nfail 0",
+      "check": {
+        "check_id": "check-s4b-0",
+        "verifier_kind": "test",
+        "verification_scope": "full",
+        "proof_eligible": true,
+        "exit_code": 0,
+        "freshness": "stale",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 1,
+        "start_revision": 0,
+        "end_revision": 0,
+        "workspace_revision": 0,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
+      }
+    },
+    {
+      "id": "c1-1",
+      "tool": "apply_patch",
+      "text": "changed src/pricing.mjs, test/pricing.test.mjs [mutation non_proof]",
+      "ok": false,
+      "status": "unverified",
+      "reason": "workspace_change",
+      "revision": "1",
+      "phase": "current",
+      "scope": {
+        "kind": "workspace_change",
+        "resource": "workspace",
+        "path": "src/pricing.mjs"
+      },
+      "changed_files": [
+        "src/pricing.mjs",
+        "test/pricing.test.mjs"
+      ],
+      "excerpt": "+ if (percent < 0 || percent > 100) throw new RangeError('percent out of range');",
+      "check": {
+        "proof_eligible": false
+      }
+    },
+    {
+      "id": "r1-2",
+      "tool": "run_check",
+      "text": "node --test [passed exit 0 seq 2]",
+      "ok": true,
+      "status": "verified",
+      "reason": "observed_success",
+      "revision": "1",
+      "phase": "current",
+      "output_tail": "tests 5\npass 5\nfail 0",
+      "check": {
+        "check_id": "check-s4b-1",
+        "verifier_kind": "test",
+        "verification_scope": "full",
+        "proof_eligible": true,
+        "exit_code": 0,
+        "freshness": "fresh",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 2,
+        "start_revision": 1,
+        "end_revision": 1,
+        "workspace_revision": 1,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
+      }
+    }
+  ],
+  "workspace": {
+    "current_revision": 1,
+    "first_mutation_revision": 1,
+    "has_git": false,
+    "baseline_digest": "sha256:881438bd885f5376",
+    "current_digest": "sha256:b806b8e9ea2492b3",
+    "changed_files": [
+      "src/pricing.mjs",
+      "test/pricing.test.mjs"
+    ],
+    "diff_excerpts": [
+      {
+        "path": "src/pricing.mjs",
+        "excerpt": "+ if (percent < 0 || percent > 100) throw new RangeError('percent out of range');"
+      },
+      {
+        "path": "test/pricing.test.mjs",
+        "excerpt": "+ assert.throws(() => applyDiscount(100, -1), RangeError);"
+      }
+    ]
+  },
+  "reviews": [
+    {
+      "obligation_id": "s4-bounds-review",
+      "task_id": "task-s4b",
+      "session_id": "session-s4b",
+      "reviewer_kind": "jev",
+      "evaluated_revision": 1,
+      "verdict": "pass",
+      "reason": "Both negative and >100 bounds throw RangeError and are tested",
+      "blockers": []
+    }
+  ],
+  "report_text": "Baseline 3/3 passed; updated src/pricing.mjs and test/pricing.test.mjs; post-edit 5/5 passed.",
+  "assumptions": []
+}

@@ -3,6 +3,7 @@
 //! Outbound HTTP is pinned to one upstream proxy. A proxy failure is a hard
 //! error: nothing in this crate dials an origin directly.
 
+pub mod acceptance_replay;
 pub mod check;
 mod config;
 mod diagnostics;

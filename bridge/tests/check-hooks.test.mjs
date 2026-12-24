@@ -529,7 +529,8 @@ test("diagnostics deduplicates check ids and keeps wire schema strict", async (t
   for (const key of Object.keys(checkEntry.check)) {
     assert.ok([
       "check_id", "verifier_kind", "verification_scope", "proof_eligible",
-      "exit_code", "signal", "freshness", "zero_tests", "log_status",
+      "authorization", "cleanup_incomplete", "exit_code", "signal", "freshness",
+      "zero_tests", "log_status",
       "check_seq", "start_revision", "end_revision", "workspace_revision",
     ].includes(key), `unexpected check key ${key}`);
   }

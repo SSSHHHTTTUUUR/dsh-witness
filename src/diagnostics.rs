@@ -9,71 +9,75 @@ use std::sync::LazyLock;
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
-struct CheckEvidence {
+pub(crate) struct CheckEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    check_id: Option<String>,
+    pub(crate) check_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    verifier_kind: Option<String>,
+    pub(crate) verifier_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    verification_scope: Option<String>,
+    pub(crate) verification_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    proof_eligible: Option<bool>,
+    pub(crate) proof_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    exit_code: Option<i32>,
+    pub(crate) authorization: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    signal: Option<String>,
+    pub(crate) cleanup_incomplete: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    freshness: Option<String>,
+    pub(crate) exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    zero_tests: Option<bool>,
+    pub(crate) signal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    log_status: Option<String>,
+    pub(crate) freshness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    check_seq: Option<u64>,
+    pub(crate) zero_tests: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    start_revision: Option<u64>,
+    pub(crate) log_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    end_revision: Option<u64>,
+    pub(crate) check_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_revision: Option<u64>,
+    pub(crate) start_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) end_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_revision: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Evidence {
-    id: String,
-    tool: String,
-    text: String,
+pub(crate) struct Evidence {
+    pub(crate) id: String,
+    pub(crate) tool: String,
+    pub(crate) text: String,
     #[serde(default)]
-    ok: bool,
+    pub(crate) ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    requirement_id: Option<String>,
+    pub(crate) requirement_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<Value>,
+    pub(crate) scope: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    timestamp: Option<Value>,
+    pub(crate) timestamp: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
+    pub(crate) revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    phase: Option<String>,
+    pub(crate) phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    fingerprint: Option<String>,
+    pub(crate) fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    artifact: Option<String>,
+    pub(crate) artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    output_tail: Option<String>,
+    pub(crate) output_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    excerpt: Option<String>,
+    pub(crate) excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    changed_files: Option<Vec<String>>,
+    pub(crate) changed_files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    check: Option<CheckEvidence>,
+    pub(crate) check: Option<CheckEvidence>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -275,6 +279,7 @@ impl Input {
                         || c.signal.as_deref().is_some_and(|v| v.len() > 64)
                         || c.freshness.as_deref().is_some_and(|v| v.len() > 64)
                         || c.log_status.as_deref().is_some_and(|v| v.len() > 64)
+                        || c.authorization.as_deref().is_some_and(|v| v.len() > 64)
                 })
             {
                 return Err("invalid or duplicate observation".into());
@@ -315,6 +320,7 @@ impl Input {
                     &mut check.signal,
                     &mut check.freshness,
                     &mut check.log_status,
+                    &mut check.authorization,
                 ] {
                     if let Some(value) = field.as_mut() {
                         *value = scrub(value);
@@ -357,6 +363,8 @@ impl Input {
             if let Some(check) = e.check.as_ref() {
                 let trusted_pass = tool_lower == "run_check"
                     && check.proof_eligible == Some(true)
+                    && check.authorization.as_deref() == Some("allowed")
+                    && check.cleanup_incomplete == Some(false)
                     && check.freshness.as_deref() == Some("fresh")
                     && check.exit_code == Some(0)
                     && check.signal.is_none()
@@ -1065,6 +1073,8 @@ mod tests {
         assert_eq!(s1_check["check"]["verifier_kind"], "test");
         assert_eq!(s1_check["check"]["verification_scope"], "filtered");
         assert_eq!(s1_check["check"]["proof_eligible"], true);
+        assert_eq!(s1_check["check"]["authorization"], "allowed");
+        assert_eq!(s1_check["check"]["cleanup_incomplete"], false);
         assert_eq!(s1_check["check"]["exit_code"], 0);
         assert_eq!(s1_check["check"]["freshness"], "fresh");
         assert_eq!(s1_check["check"]["zero_tests"], false);
@@ -1126,6 +1136,8 @@ mod tests {
                         "verifier_kind":"test",
                         "verification_scope":"full",
                         "proof_eligible":true,
+                        "authorization":"allowed",
+                        "cleanup_incomplete":false,
                         "exit_code":0,
                         "freshness":"fresh",
                         "zero_tests":false,
@@ -1146,6 +1158,9 @@ mod tests {
         let mut unknown = base();
         unknown["evidence"][0]["check"]["log_path"] = json!("/tmp/secret.log");
         assert!(Input::parse(unknown).is_err());
+        let mut oversized_auth = base();
+        oversized_auth["evidence"][0]["check"]["authorization"] = json!("x".repeat(65));
+        assert!(Input::parse(oversized_auth).is_err());
 
         let mut bad_phase = base();
         bad_phase["evidence"][0]["phase"] = json!("future");
@@ -1166,6 +1181,8 @@ mod tests {
 
         let cases = [
             ("proof_eligible", json!(false)),
+            ("authorization", json!("denied")),
+            ("cleanup_incomplete", json!(true)),
             ("freshness", json!("stale")),
             ("exit_code", json!(1)),
             ("zero_tests", json!(true)),
@@ -1185,6 +1202,18 @@ mod tests {
             assert!(
                 parsed.questions()["item_0"]["criteria"].get("e0").is_none(),
                 "forged ok must not become citable when check.{field} is invalid"
+            );
+        }
+        for missing_field in ["authorization", "cleanup_incomplete"] {
+            let mut missing = base();
+            missing["evidence"][0]["check"]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing_field);
+            let parsed = Input::parse(missing).unwrap();
+            assert!(
+                parsed.questions()["item_0"]["criteria"].get("e0").is_none(),
+                "missing check.{missing_field} must not be citable"
             );
         }
         let mut missing_check = base();

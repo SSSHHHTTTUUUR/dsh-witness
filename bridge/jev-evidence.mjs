@@ -929,6 +929,7 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
       (typeof check.verification_scope !== "string" || !check.verification_scope.trim() || check.verification_scope === "non_proof") ||
       (typeof check.verifier_kind !== "string" || !check.verifier_kind.trim() || check.verifier_kind === "unknown") ||
       check.authorization !== "allowed" ||
+      check.cleanup_incomplete === true ||
       badExit || badSignal;
     if (check.freshness === "stale" || status === "stale") {
       status = "stale";
@@ -1703,6 +1704,8 @@ function wireCheckMetadata(check, scrub) {
   str("verifier_kind", WIRE_LIMITS.checkTokenBytes);
   str("verification_scope", WIRE_LIMITS.checkTokenBytes);
   if (typeof check.proof_eligible === "boolean") out.proof_eligible = check.proof_eligible;
+  str("authorization", WIRE_LIMITS.checkTokenBytes);
+  if (typeof check.cleanup_incomplete === "boolean") out.cleanup_incomplete = check.cleanup_incomplete;
   if (Number.isSafeInteger(check.exit_code) && check.exit_code >= -2147483648 && check.exit_code <= 2147483647) {
     out.exit_code = check.exit_code;
   }

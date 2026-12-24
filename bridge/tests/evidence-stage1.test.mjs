@@ -181,6 +181,8 @@ test("S1-B: large run_check preserves bounded scrubbed output_tail and check met
   assert.equal(rc.check.verifier_kind, "test");
   assert.equal(rc.check.verification_scope, "filtered");
   assert.equal(rc.check.proof_eligible, true);
+  assert.equal(rc.check.authorization, "allowed");
+  assert.equal(rc.check.cleanup_incomplete, false);
   assert.equal(rc.check.exit_code, 0);
   assert.equal(rc.check.freshness, "fresh");
   assert.equal(rc.check.zero_tests, false);
@@ -206,6 +208,40 @@ test("S1-B: large run_check preserves bounded scrubbed output_tail and check met
   assert.match(log.excerpt, /EARLY_PASS_MARKER=OK_S1_7391/);
   assert.doesNotMatch(JSON.stringify(log), /top-secret-token/);
   assert.equal(f.worker.steered.length, 0);
+});
+
+test("run_check wire carries explicit cleanup_incomplete and authorization", async (t) => {
+  const f = await stage1Fixture(t);
+  await f.step("Run the test suite.");
+  await f.runCheck(
+    { program: "node", args: ["--test"] },
+    { check_id: "cleanup-1", check_seq: 1, cleanup_incomplete: true },
+  );
+  await f.runCheck(
+    { program: "node", args: ["--test", "denied.test.mjs"] },
+    {
+      check_id: "denied-2",
+      check_seq: 2,
+      authorization: "denied",
+      authorization_reason: "policy_denied",
+    },
+  );
+  await f.stop();
+  const acceptance = f.calls.find((c) => c.kind === "acceptance");
+  assert.ok(acceptance);
+  const entries = acceptance.evidence.filter((entry) => entry.tool === "run_check");
+  const cleanup = entries.find((entry) => entry.check?.check_id === "cleanup-1");
+  assert.ok(cleanup);
+  assert.equal(cleanup.ok, false);
+  assert.equal(cleanup.status, "unverified");
+  assert.equal(cleanup.check.authorization, "allowed");
+  assert.equal(cleanup.check.cleanup_incomplete, true);
+  const denied = entries.find((entry) => entry.check?.check_id === "denied-2");
+  assert.ok(denied);
+  assert.equal(denied.ok, false);
+  assert.equal(denied.status, "unavailable");
+  assert.equal(denied.check.authorization, "denied");
+  assert.equal(denied.check.cleanup_incomplete, false);
 });
 
 test("S2-B: read-only diagnostic expected failure skips continuation, while fix/post-edit failures still continue", async (t) => {
@@ -519,6 +555,7 @@ test("wireEvidence output matches the shared JS->Rust contract fixture exactly",
         end_revision: 0,
         workspace_revision: 0,
         authorization: "allowed",
+        cleanup_incomplete: false,
       },
     },
     {
@@ -577,6 +614,7 @@ test("wireEvidence output matches the shared JS->Rust contract fixture exactly",
         verification_scope: "lint",
         proof_eligible: true,
         authorization: "allowed",
+        cleanup_incomplete: false,
         exit_code: 101,
         freshness: "stale",
         zero_tests: false,
@@ -605,6 +643,7 @@ test("wireEvidence output matches the shared JS->Rust contract fixture exactly",
         verification_scope: "lint",
         proof_eligible: true,
         authorization: "allowed",
+        cleanup_incomplete: false,
         exit_code: 0,
         freshness: "fresh",
         zero_tests: false,

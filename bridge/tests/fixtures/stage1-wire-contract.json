@@ -34,7 +34,9 @@
         "check_seq": 1,
         "start_revision": 0,
         "end_revision": 0,
-        "workspace_revision": 0
+        "workspace_revision": 0,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
       }
     },
     {
@@ -130,7 +132,9 @@
         "check_seq": 1,
         "start_revision": 0,
         "end_revision": 0,
-        "workspace_revision": 0
+        "workspace_revision": 0,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
       }
     },
     {
@@ -162,7 +166,9 @@
         "check_seq": 2,
         "start_revision": 1,
         "end_revision": 1,
-        "workspace_revision": 1
+        "workspace_revision": 1,
+        "authorization": "allowed",
+        "cleanup_incomplete": false
       }
     }
   ]
