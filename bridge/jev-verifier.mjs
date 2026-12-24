@@ -967,16 +967,11 @@ function classifyNode(ctx, args) {
     const token = args[i];
 
     if (token === "--") {
-      const rest = args.slice(i + 1);
-      if (rest.length > 0) {
-        if (testMode) {
-          hasPositional = true;
-        } else if (!hasPositional) {
-          firstPositional = rest[0];
-          hasPositional = true;
-        }
+      if (testMode) {
+        if (i + 1 < args.length) hasPositional = true;
+        break;
       }
-      break;
+      return reject(ctx, "unsupported_invocation", true);
     }
 
     if (!token.startsWith("-") || token === "-") {
@@ -1308,17 +1303,16 @@ function classifyRuff(ctx, args) {
   const subcommand = args[0];
   const subArgs = args.slice(1);
 
-  if (subcommand === "check") {
-    if (mutatingFlag) return reject(ctx, "mutating_flag", true);
-    return eligible(ctx, "lint", "lint", "eligible_lint", null);
-  }
-
-  if (subcommand === "format") {
-    if (mutatingFlag) return reject(ctx, "mutating_flag", true);
+  if (subcommand === "check" || subcommand === "format") {
+    let mutating = false;
     let hasCheck = false;
     for (let i = 0; i < subArgs.length; i++) {
       const token = subArgs[i];
       if (token === "--") break;
+      if (isRuffMutatingToken(token)) {
+        mutating = true;
+        continue;
+      }
       const valueMatch = matchValueOpt(
         token,
         [
@@ -1345,7 +1339,11 @@ function classifyRuff(ctx, args) {
         if (valueMatch.exact && i + 1 < subArgs.length) i++;
         continue;
       }
-      if (token === "--check") hasCheck = true;
+      if (subcommand === "format" && token === "--check") hasCheck = true;
+    }
+    if (mutating) return reject(ctx, "mutating_flag", true);
+    if (subcommand === "check") {
+      return eligible(ctx, "lint", "lint", "eligible_lint", null);
     }
     if (hasCheck) {
       return eligible(ctx, "format", "format", "eligible_format", null);
@@ -1368,6 +1366,7 @@ const BLACK_VALUE_LONG = [
   "--workers",
   "--python-cell-magics",
   "--stdin-filename",
+  "--code",
 ];
 const BLACK_VALUE_SHORT = ["-l", "-t", "-c"];
 
@@ -1492,13 +1491,13 @@ function classifyNodePackageManager(ctx, args) {
   if (hasStandardHelp(args, { includeLowerV: true })) {
     return reject(ctx, "help_or_version", false);
   }
-  if (args.some((token) => isNpmListToken(token))) {
-    return reject(ctx, "list_only", false);
-  }
   const isTest =
     args[0] === "test" ||
     (args[0] === "run" && (args[1] === "test" || args[1] === "check"));
   if (!isTest) return reject(ctx, "unsupported_invocation", true);
+  if (args.some((token) => isNpmListToken(token))) {
+    return reject(ctx, "list_only", false);
+  }
   return eligible(ctx, "test", "full", "eligible_test", null);
 }
 

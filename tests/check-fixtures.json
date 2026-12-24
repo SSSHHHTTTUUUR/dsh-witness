@@ -2081,6 +2081,71 @@
       "eligibility_reason": "mutating_flag",
       "may_mutate": true,
       "test_runner": null
+    },
+    {
+      "id": "black-code-consumes-check",
+      "program": "black",
+      "args": ["--code", "--check"],
+      "workdir": "/work/repo",
+      "workspace": "/work/repo",
+      "verifier_kind": "unknown",
+      "verification_scope": "non_proof",
+      "proof_eligible": false,
+      "eligibility_reason": "mutating_flag",
+      "may_mutate": true,
+      "test_runner": null
+    },
+    {
+      "id": "ruff-check-fix-after-separator",
+      "program": "ruff",
+      "args": ["check", "--", "--fix"],
+      "workdir": "/work/repo",
+      "workspace": "/work/repo",
+      "verifier_kind": "lint",
+      "verification_scope": "lint",
+      "proof_eligible": true,
+      "eligibility_reason": "eligible_lint",
+      "may_mutate": false,
+      "test_runner": null
+    },
+    {
+      "id": "ruff-format-config-consumes-fix",
+      "program": "ruff",
+      "args": ["format", "--config", "--fix", "--check"],
+      "workdir": "/work/repo",
+      "workspace": "/work/repo",
+      "verifier_kind": "format",
+      "verification_scope": "format",
+      "proof_eligible": true,
+      "eligibility_reason": "eligible_format",
+      "may_mutate": false,
+      "test_runner": null
+    },
+    {
+      "id": "node-verify-separator-before-test",
+      "program": "node",
+      "args": ["verify.mjs", "--", "foo"],
+      "workdir": "/work/repo",
+      "workspace": "/work/repo",
+      "verifier_kind": "unknown",
+      "verification_scope": "non_proof",
+      "proof_eligible": false,
+      "eligibility_reason": "unsupported_invocation",
+      "may_mutate": true,
+      "test_runner": null
+    },
+    {
+      "id": "npm-install-list-equals",
+      "program": "npm",
+      "args": ["install", "--list=foo"],
+      "workdir": "/work/repo",
+      "workspace": "/work/repo",
+      "verifier_kind": "unknown",
+      "verification_scope": "non_proof",
+      "proof_eligible": false,
+      "eligibility_reason": "unsupported_invocation",
+      "may_mutate": true,
+      "test_runner": null
     }
   ]
 }
