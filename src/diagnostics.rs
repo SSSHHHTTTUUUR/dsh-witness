@@ -7,6 +7,37 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+struct CheckEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verifier_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freshness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_tests: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_revision: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
@@ -26,6 +57,8 @@ struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
@@ -33,6 +66,14 @@ struct Evidence {
     artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changed_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<CheckEvidence>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -217,6 +258,24 @@ impl Input {
                             | "stale"
                     )
                 })
+                || e.phase
+                    .as_deref()
+                    .is_some_and(|v| !matches!(v, "pre_edit" | "current"))
+                || e.output_tail.as_deref().is_some_and(|v| v.len() > 1500)
+                || e.excerpt.as_deref().is_some_and(|v| v.len() > 1500)
+                || e.changed_files.as_ref().is_some_and(|files| {
+                    files.len() > 32 || files.iter().any(|f| f.trim().is_empty() || f.len() > 512)
+                })
+                || e.check.as_ref().is_some_and(|c| {
+                    c.check_id.as_deref().is_some_and(|v| v.len() > 128)
+                        || c.verifier_kind.as_deref().is_some_and(|v| v.len() > 64)
+                        || c.verification_scope
+                            .as_deref()
+                            .is_some_and(|v| v.len() > 64)
+                        || c.signal.as_deref().is_some_and(|v| v.len() > 64)
+                        || c.freshness.as_deref().is_some_and(|v| v.len() > 64)
+                        || c.log_status.as_deref().is_some_and(|v| v.len() > 64)
+                })
             {
                 return Err("invalid or duplicate observation".into());
             }
@@ -236,13 +295,83 @@ impl Input {
                 &mut e.artifact,
                 &mut e.revision,
                 &mut e.fingerprint,
+                &mut e.output_tail,
+                &mut e.excerpt,
             ] {
                 if let Some(value) = field.as_mut() {
                     *value = scrub(value);
                 }
             }
+            if let Some(files) = e.changed_files.as_mut() {
+                for file in files {
+                    *file = scrub(file);
+                }
+            }
+            if let Some(check) = e.check.as_mut() {
+                for field in [
+                    &mut check.check_id,
+                    &mut check.verifier_kind,
+                    &mut check.verification_scope,
+                    &mut check.signal,
+                    &mut check.freshness,
+                    &mut check.log_status,
+                ] {
+                    if let Some(value) = field.as_mut() {
+                        *value = scrub(value);
+                    }
+                }
+            }
             if let Some(Value::String(value)) = e.timestamp.as_mut() {
                 *value = scrub(value);
+            }
+            let tool_lower = e.tool.to_ascii_lowercase();
+            let scope_kind = e
+                .scope
+                .as_ref()
+                .and_then(|s| s.get("kind"))
+                .and_then(|k| k.as_str());
+            let scope_mutation = e
+                .scope
+                .as_ref()
+                .and_then(|s| s.get("mutation"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if e.phase.as_deref() == Some("pre_edit")
+                || matches!(
+                    tool_lower.as_str(),
+                    "read_check_log"
+                        | "edit"
+                        | "write"
+                        | "apply_patch"
+                        | "applypatch"
+                        | "notebookedit"
+                        | "str_replace_editor"
+                        | "str_replace_based_edit_tool"
+                )
+                || matches!(scope_kind, Some("check_log_read" | "workspace_change"))
+                || scope_mutation
+                || (tool_lower == "run_check" && e.check.is_none())
+            {
+                e.ok = false;
+            }
+            if let Some(check) = e.check.as_ref() {
+                let trusted_pass = tool_lower == "run_check"
+                    && check.proof_eligible == Some(true)
+                    && check.freshness.as_deref() == Some("fresh")
+                    && check.exit_code == Some(0)
+                    && check.signal.is_none()
+                    && check.zero_tests == Some(false)
+                    && check
+                        .verification_scope
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty() && v != "non_proof")
+                    && check
+                        .verifier_kind
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty() && v != "unknown");
+                if !trusted_pass {
+                    e.ok = false;
+                }
             }
         }
         let goal = scrub(&input.goal);
@@ -389,7 +518,7 @@ impl Input {
         for i in 0..self.targets().len() {
             let proof_rule = if matches!(self.kind.as_str(), "acceptance" | "review" | "fact_check")
             {
-                " Never credit an assertion, echoed text, plan, command alone, or mere exit code as proof of the requested behavior. Check for contradictory observations before citing evidence."
+                " A structured `run_check` observation with check.proof_eligible=true, check.freshness=\"fresh\", and native check.exit_code=0 is trusted verifier execution evidence (inspect its verification_scope, zero_tests, and output_tail). Never credit an assertion, echoed shell text, plan, bare command without structured verifier proof, or mere exit code alone as proof of the requested behavior; `read_check_log` excerpts, edit summaries, and stale/pre_edit entries are never verifier execution proof. Check for contradictory observations before citing evidence."
             } else {
                 ""
             };
@@ -919,5 +1048,195 @@ mod tests {
             let answers = json!({"coverage":{"choice":"complete"},"item_0":{"choice":"e0"}});
             assert!(evaluate(request.clone(), answers).is_err());
         }
+    }
+
+    #[test]
+    fn stage1_wire_contract_deserializes_and_enforces_fail_closed_and_scrubbing() {
+        let raw = include_str!("../bridge/tests/fixtures/stage1-wire-contract.json");
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        let input = Input::parse(parsed).unwrap();
+        assert_eq!(input.observations(), 6);
+        let state = json!(input);
+        // S1-B run_check retains structured check metadata and scrubbed output_tail.
+        let s1_check = &state["evidence"][0];
+        assert_eq!(s1_check["tool"], "run_check");
+        assert_eq!(s1_check["ok"], true);
+        assert_eq!(s1_check["phase"], "current");
+        assert_eq!(s1_check["check"]["verifier_kind"], "test");
+        assert_eq!(s1_check["check"]["verification_scope"], "filtered");
+        assert_eq!(s1_check["check"]["proof_eligible"], true);
+        assert_eq!(s1_check["check"]["exit_code"], 0);
+        assert_eq!(s1_check["check"]["freshness"], "fresh");
+        assert_eq!(s1_check["check"]["zero_tests"], false);
+        assert_eq!(s1_check["check"]["log_status"], "complete");
+        assert_eq!(s1_check["check"]["workspace_revision"], 0);
+        assert!(s1_check["output_tail"].as_str().unwrap().contains("pass 3"));
+        assert!(!s1_check["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("sk-secret"));
+        // S1-B read_check_log, S3-B edit summary, and pre_edit stale check stay non-proof.
+        let questions = input.questions();
+        for idx in [1, 2, 3, 4] {
+            assert_eq!(state["evidence"][idx]["ok"], false, "evidence[{idx}]");
+            assert!(questions["item_0"]["criteria"]
+                .get(format!("e{idx}"))
+                .is_none());
+        }
+        assert!(state["evidence"][1]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("EARLY_PASS_MARKER=OK_S1_7391"));
+        assert!(!state["evidence"][1]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("drop-me"));
+        assert!(!state["evidence"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("sk-secret"));
+        assert_eq!(state["evidence"][3]["changed_files"], json!(["src/lib.rs"]));
+        assert_eq!(state["evidence"][4]["phase"], "pre_edit");
+        assert_eq!(state["evidence"][4]["status"], "stale");
+        assert_eq!(state["evidence"][5]["ok"], true);
+        assert!(questions["item_0"]["criteria"].get("e5").is_some());
+        assert!(questions["item_0"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("check.proof_eligible=true"));
+    }
+
+    #[test]
+    fn stage1_rejects_unknown_check_fields_oversized_excerpts_and_forged_ok() {
+        let base = || {
+            json!({
+                "kind":"acceptance",
+                "goal":"Verify checks",
+                "requirements":["Run cargo test"],
+                "evidence":[{
+                    "id":"r1-1",
+                    "tool":"run_check",
+                    "text":"cargo test [passed exit 0]",
+                    "ok":true,
+                    "status":"verified",
+                    "phase":"current",
+                    "output_tail":"API_KEY=leak-value ok",
+                    "check":{
+                        "check_id":"c1",
+                        "verifier_kind":"test",
+                        "verification_scope":"full",
+                        "proof_eligible":true,
+                        "exit_code":0,
+                        "freshness":"fresh",
+                        "zero_tests":false,
+                        "log_status":"complete",
+                        "check_seq":1,
+                        "start_revision":1,
+                        "end_revision":1,
+                        "workspace_revision":1
+                    }
+                }]
+            })
+        };
+        let clean = Input::parse(base()).unwrap();
+        assert!(!json!(clean)["evidence"][0]["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("leak-value"));
+        let mut unknown = base();
+        unknown["evidence"][0]["check"]["log_path"] = json!("/tmp/secret.log");
+        assert!(Input::parse(unknown).is_err());
+
+        let mut bad_phase = base();
+        bad_phase["evidence"][0]["phase"] = json!("future");
+        assert!(Input::parse(bad_phase).is_err());
+
+        let mut huge_tail = base();
+        huge_tail["evidence"][0]["output_tail"] = json!("x".repeat(1501));
+        assert!(Input::parse(huge_tail).is_err());
+
+        let mut huge_excerpt = base();
+        huge_excerpt["evidence"][0]["excerpt"] = json!("x".repeat(1501));
+        assert!(Input::parse(huge_excerpt).is_err());
+
+        let mut too_many_files = base();
+        too_many_files["evidence"][0]["changed_files"] =
+            json!((0..33).map(|i| format!("f{i}.rs")).collect::<Vec<_>>());
+        assert!(Input::parse(too_many_files).is_err());
+
+        let cases = [
+            ("proof_eligible", json!(false)),
+            ("freshness", json!("stale")),
+            ("exit_code", json!(1)),
+            ("zero_tests", json!(true)),
+            ("zero_tests", Value::Null),
+            ("verifier_kind", json!("unknown")),
+            ("verifier_kind", json!("")),
+            ("verifier_kind", Value::Null),
+            ("verification_scope", json!("non_proof")),
+            ("verification_scope", json!("   ")),
+            ("verification_scope", Value::Null),
+            ("signal", json!("SIGTERM")),
+        ];
+        for (field, value) in cases {
+            let mut forged = base();
+            forged["evidence"][0]["check"][field] = value;
+            let parsed = Input::parse(forged).unwrap();
+            assert!(
+                parsed.questions()["item_0"]["criteria"].get("e0").is_none(),
+                "forged ok must not become citable when check.{field} is invalid"
+            );
+        }
+        let mut missing_check = base();
+        missing_check["evidence"][0]["check"] = Value::Null;
+        assert!(
+            Input::parse(missing_check).unwrap().questions()["item_0"]["criteria"]
+                .get("e0")
+                .is_none()
+        );
+
+        for (tool, scope, phase) in [
+            (
+                "read_check_log",
+                json!({"kind": "check_log_read"}),
+                "current",
+            ),
+            ("READ_CHECK_LOG", json!({"kind": "local_file"}), "current"),
+            ("edit", json!({"kind": "workspace_change"}), "current"),
+            (
+                "edit",
+                json!({"kind": "local_file", "path": "src/lib.rs", "mutation": true}),
+                "current",
+            ),
+            (
+                "apply_patch",
+                json!({"kind": "local_file", "path": "src/lib.rs"}),
+                "current",
+            ),
+            ("run_check", json!({"kind": "local_check"}), "pre_edit"),
+            ("bash", json!({"kind": "local_check"}), "current"),
+        ] {
+            let mut forged = base();
+            forged["evidence"][0]["tool"] = json!(tool);
+            forged["evidence"][0]["scope"] = scope;
+            forged["evidence"][0]["phase"] = json!(phase);
+            let parsed = Input::parse(forged).unwrap();
+            assert!(
+                parsed.questions()["item_0"]["criteria"].get("e0").is_none(),
+                "forged ok must not become citable for {tool}/{phase}"
+            );
+        }
+        let mut scrubbed = base();
+        scrubbed["evidence"][0]["excerpt"] = json!("Authorization: Bearer secret-abc");
+        scrubbed["evidence"][0]["changed_files"] = json!(["API_KEY=secret-file.rs"]);
+        let scrubbed_state = json!(Input::parse(scrubbed).unwrap());
+        assert!(!scrubbed_state["evidence"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("secret-abc"));
+        assert!(!scrubbed_state["evidence"][0]["changed_files"][0]
+            .as_str()
+            .unwrap()
+            .contains("secret-file"));
     }
 }

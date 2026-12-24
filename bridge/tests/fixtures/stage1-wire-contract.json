@@ -1,0 +1,169 @@
+{
+  "kind": "acceptance",
+  "goal": "Stage 1 JS->Rust wire contract",
+  "requirements": [
+    "Run verification"
+  ],
+  "evidence": [
+    {
+      "id": "r0-1",
+      "tool": "run_check",
+      "text": "node --test pass-large.test.mjs [passed exit 0 seq 1 observed_success]\nℹ pass 3\nℹ fail 0",
+      "ok": true,
+      "status": "verified",
+      "source": "local_check",
+      "revision": "0",
+      "fingerprint": "aeb43ab2c2c90715",
+      "reason": "observed_success",
+      "phase": "current",
+      "scope": {
+        "kind": "local_check",
+        "resource": "code",
+        "path": ""
+      },
+      "output_tail": "[redacted]\nℹ tests 3\nℹ pass 3\nℹ fail 0",
+      "check": {
+        "check_id": "s1-1",
+        "verifier_kind": "test",
+        "verification_scope": "filtered",
+        "proof_eligible": true,
+        "exit_code": 0,
+        "freshness": "fresh",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 1,
+        "start_revision": 0,
+        "end_revision": 0,
+        "workspace_revision": 0
+      }
+    },
+    {
+      "id": "r0-2",
+      "tool": "read_check_log",
+      "text": "read_check_log check_id=s1-1 [search=\"EARLY_PASS_MARKER\"] log_status=complete [inspection non_proof]\n0: EARLY_PASS_MARKER=OK_S1_7391",
+      "ok": false,
+      "status": "unverified",
+      "source": "check_log_read",
+      "revision": "0",
+      "fingerprint": "19bc1ce4652a5a65",
+      "reason": "check_log_read",
+      "phase": "current",
+      "scope": {
+        "kind": "check_log_read",
+        "resource": "check_log",
+        "target": "s1-1"
+      },
+      "excerpt": "0: EARLY_PASS_MARKER=OK_S1_7391\nAPI_KEY=[redacted]",
+      "check": {
+        "check_id": "s1-1",
+        "proof_eligible": false,
+        "log_status": "complete"
+      }
+    },
+    {
+      "id": "r0-3",
+      "tool": "bash",
+      "text": "node --test fail-early.test.mjs [exit 1]\n17 !== 42",
+      "ok": false,
+      "status": "failed",
+      "source": "local_check",
+      "revision": "0",
+      "fingerprint": "c06b0233785fa87c",
+      "reason": "observation_failed",
+      "phase": "current",
+      "scope": {
+        "kind": "local_check",
+        "resource": "code",
+        "path": "fail-early.test.mjs"
+      }
+    },
+    {
+      "id": "c1-1",
+      "tool": "edit",
+      "text": "changed src/lib.rs [mutation non_proof]\n- return 0;\n+ 0",
+      "ok": false,
+      "status": "unverified",
+      "source": "workspace_change",
+      "revision": "1",
+      "fingerprint": "ed345d60bd09e662",
+      "reason": "workspace_change",
+      "phase": "current",
+      "scope": {
+        "kind": "workspace_change",
+        "resource": "workspace",
+        "path": "src/lib.rs"
+      },
+      "excerpt": "- return 0;\n+ 0",
+      "changed_files": [
+        "src/lib.rs"
+      ],
+      "check": {
+        "proof_eligible": false
+      }
+    },
+    {
+      "id": "r0-4",
+      "tool": "run_check",
+      "text": "cargo clippy -- -D warnings [failed exit 101 seq 1 check_failed]",
+      "ok": false,
+      "status": "stale",
+      "source": "local_check",
+      "revision": "0",
+      "fingerprint": "d7d160f859d19862",
+      "reason": "stale:code_edit",
+      "phase": "pre_edit",
+      "scope": {
+        "kind": "local_check",
+        "resource": "code",
+        "path": ""
+      },
+      "output_tail": "error: unneeded `return` statement",
+      "check": {
+        "check_id": "s3-pre",
+        "verifier_kind": "lint",
+        "verification_scope": "lint",
+        "proof_eligible": true,
+        "exit_code": 101,
+        "freshness": "stale",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 1,
+        "start_revision": 0,
+        "end_revision": 0,
+        "workspace_revision": 0
+      }
+    },
+    {
+      "id": "r1-5",
+      "tool": "run_check",
+      "text": "cargo clippy -- -D warnings [passed exit 0 seq 2 observed_success]\nFinished",
+      "ok": true,
+      "status": "verified",
+      "source": "local_check",
+      "revision": "1",
+      "fingerprint": "2873c9e45af4381c",
+      "reason": "observed_success",
+      "phase": "current",
+      "scope": {
+        "kind": "local_check",
+        "resource": "code",
+        "path": ""
+      },
+      "output_tail": "Finished",
+      "check": {
+        "check_id": "s3-post",
+        "verifier_kind": "lint",
+        "verification_scope": "lint",
+        "proof_eligible": true,
+        "exit_code": 0,
+        "freshness": "fresh",
+        "zero_tests": false,
+        "log_status": "complete",
+        "check_seq": 2,
+        "start_revision": 1,
+        "end_revision": 1,
+        "workspace_revision": 1
+      }
+    }
+  ]
+}

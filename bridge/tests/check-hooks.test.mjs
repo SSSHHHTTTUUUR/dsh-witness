@@ -515,12 +515,34 @@ test("diagnostics deduplicates check ids and keeps wire schema strict", async (t
   const acceptance = lastDiagnose("acceptance");
   assert.ok(acceptance);
   const evidence = acceptance.body.evidence;
-  assert.equal(evidence.length, 1);
-  assert.ok(evidence.some((entry) => /seq 1/.test(entry.text) && entry.ok === true));
+  assert.equal(evidence.length, 2);
+  const checkEntry = evidence.find((entry) => entry.tool === "run_check");
+  assert.ok(checkEntry);
+  assert.match(checkEntry.text, /seq 1/);
+  assert.equal(checkEntry.ok, true);
+  assert.ok(checkEntry.check);
+  assert.equal(checkEntry.check.check_id, "dup-1");
+  assert.equal(checkEntry.check.proof_eligible, true);
+  assert.equal(checkEntry.check.freshness, "fresh");
+  assert.equal(checkEntry.check.exit_code, 0);
+  assert.equal("log_path" in checkEntry.check, false);
+  for (const key of Object.keys(checkEntry.check)) {
+    assert.ok([
+      "check_id", "verifier_kind", "verification_scope", "proof_eligible",
+      "exit_code", "signal", "freshness", "zero_tests", "log_status",
+      "check_seq", "start_revision", "end_revision", "workspace_revision",
+    ].includes(key), `unexpected check key ${key}`);
+  }
   assert.equal(evidence.some((entry) => /seq 2/.test(entry.text)), false);
-  assert.equal(JSON.stringify(acceptance.body).includes("FULL LOG SECRET"), false);
+  const logEntry = evidence.find((entry) => entry.tool === "read_check_log");
+  assert.ok(logEntry);
+  assert.equal(logEntry.ok, false);
+  assert.equal(logEntry.status, "unverified");
+  assert.equal(logEntry.scope?.kind, "check_log_read");
+  assert.equal(logEntry.check?.proof_eligible, false);
+  assert.equal(logEntry.check?.check_id, "dup-1");
+  assert.ok(typeof logEntry.excerpt === "string" && Buffer.byteLength(logEntry.excerpt) <= 1200);
   for (const entry of evidence) {
-    assert.equal("check" in entry, false);
     if (entry.scope) {
       for (const key of Object.keys(entry.scope)) {
         assert.ok(["kind", "resource", "path", "target", "step"].includes(key), `unexpected scope key ${key}`);

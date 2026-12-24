@@ -462,7 +462,16 @@ test("experimental review invalidates stale checks and parallel code plus docs e
   assert.ok(fresh, "fresh verifier evidence must carry the twice-advanced task revision");
   assert.equal(fresh.tool, "bash");
   assert.match(fresh.text, /fresh pass/);
-  assert.equal(acceptance.body.evidence.some((entry) => /src\/lib\.rs|docs\/guide\.md|baseline|still old state/.test(entry.text)), false);
+  const nonChange = acceptance.body.evidence.filter((entry) => entry.scope?.kind !== "workspace_change");
+  assert.equal(nonChange.some((entry) => /src\/lib\.rs|docs\/guide\.md|baseline|still old state/.test(entry.text)), false);
+  const changeEntries = acceptance.body.evidence.filter((entry) => entry.scope?.kind === "workspace_change");
+  assert.ok(changeEntries.length >= 2);
+  for (const entry of changeEntries) {
+    assert.equal(entry.ok, false);
+    assert.equal(entry.status, "unverified");
+    assert.equal(entry.check?.proof_eligible, false);
+    assert.doesNotMatch(entry.text, /baseline|still old state/);
+  }
 });
 
 test("compaction anchor ignores stale verifiers in both orders and keeps the workspace changes", async (t) => {

@@ -32,6 +32,7 @@ import {
   normalizeEvidence, normalizeRequirements, planChangedSignificantly, planSignature,
   isPythonInvocation, isReadOnlyPythonCommand, precheckDiagnostic, readDiagnostic, recordEvidence,
   rememberVerdict, removeDiagnostic, saveDiagnostic, selectAddressableEvidence, selectEvidence,
+  serializeWireEvidence, WIRE_LIMITS,
 } from "./jev-evidence.mjs";
 import { createProgressDetector } from "./jev-progress.mjs";
 import { createCheckRuntime } from "./jev-check.mjs";
@@ -5114,6 +5115,58 @@ function evidenceText(text, bytes) {
   return clipExcerpt(redactDiagnostic(text).text, bytes);
 }
 
+export function wireEvidence(entries) {
+  return serializeWireEvidence(entries, (value) => redactDiagnostic(value).text);
+}
+
+const READ_ONLY_WORKSPACE_TARGET_EN = "(?:any\\s+(?:files?|code|source)|the\\s+(?:workspace|repo(?:sitory)?|codebase|files?|source|project)|files?|anything)";
+const READ_ONLY_WORKSPACE_TARGET_RU = "(?:(?:каких-либо|любых)\\s+)?(?:файл\\p{L}*|код\\p{L}*|репозитори\\p{L}*|проект\\p{L}*|рабоч\\p{L}*\\s+област\\p{L}*|исходник\\p{L}*)";
+const READ_ONLY_NO_MODIFY_PATTERN =
+  `\\b(?:without\\s+(?:modifying|editing|changing|writing)\\s+${READ_ONLY_WORKSPACE_TARGET_EN}|` +
+  `(?:do\\s+not|don't)\\s+(?:modify|edit|change|write|fix)\\s+${READ_ONLY_WORKSPACE_TARGET_EN}|` +
+  `read[\\s-]only)\\b|` +
+  `(?<!\\p{L})(?:без\\s+(?:изменени\\p{L}*|прав\\p{L}*|редактировани\\p{L}*)\\s+${READ_ONLY_WORKSPACE_TARGET_RU}|` +
+  `не\\s+(?:изменя\\p{L}*|меня\\p{L}*|редактиру\\p{L}*|правь\\p{L}*|исправля\\p{L}*)\\s+(?:ничег\\p{L}*|никак\\p{L}*\\s+файл\\p{L}*|${READ_ONLY_WORKSPACE_TARGET_RU}))`;
+const READ_ONLY_NO_MODIFY_RE = new RegExp(READ_ONLY_NO_MODIFY_PATTERN, "iu");
+const READ_ONLY_NO_MODIFY_CLAUSE_RE = new RegExp(READ_ONLY_NO_MODIFY_PATTERN, "giu");
+const READ_ONLY_DIAGNOSTIC_VERB_RE = /\b(?:diagnose|investigate|inspect|reproduce|report|explain|identify|triage|analyze|analyse)\b|(?<!\p{L})(?:диагностир\p{L}*|проанализир\p{L}*|исследу\p{L}*|воспроизвед\p{L}*|объясни\p{L}*|определи\p{L}*|проверь\p{L}*)/iu;
+const MUTATING_GOAL_VERB_RE = /\b(?:fix|repair|patch|edit|modify|update|implement|add|create|remove|delete|refactor|resolve|apply|rewrite|change|commit|migrate|upgrade|install|correct|replace|write|set|ensure|revert|adjust|restore|make\s+(?:it|them|tests?|builds?|checks?|ci|lint|everything|this)\s+pass)\b|(?<!\p{L})(?:исправ\p{L}*|почин\p{L}*|измени\p{L}*|отредактир\p{L}*|обнов\p{L}*|реализ\p{L}*|добав\p{L}*|удал\p{L}*|созда\p{L}*|перепиш\p{L}*|примен\p{L}*|перенес\p{L}*|устрани\p{L}*|поправ\p{L}*|замени\p{L}*|скорректиру\p{L}*|верни\p{L}*|восстанов\p{L}*|настро\p{L}*|сдела\p{L}*|перевед\p{L}*|откат\p{L}*|запиш\p{L}*|поменя\p{L}*)/iu;
+
+export function enforceBodyByteCap(body, keepCount = 0, maxBytes = WIRE_LIMITS.maxBodyBytes) {
+  if (!body || !Array.isArray(body.evidence)) return body;
+  const fits = () => Buffer.byteLength(JSON.stringify(body)) <= maxBytes;
+  if (fits()) return body;
+  const shedFields = (start, end, fields) => {
+    for (const field of fields) {
+      for (let i = end - 1; i >= start; i -= 1) {
+        if (fits()) return true;
+        if (Object.prototype.hasOwnProperty.call(body.evidence[i] || {}, field)) {
+          delete body.evidence[i][field];
+        }
+      }
+    }
+    return fits();
+  };
+  const keep = Math.max(0, Math.min(keepCount, body.evidence.length));
+  if (shedFields(keep, body.evidence.length, ["changed_files", "excerpt", "output_tail"])) return body;
+  while (body.evidence.length > keep && !fits()) body.evidence.pop();
+  if (fits()) return body;
+  if (shedFields(0, body.evidence.length, ["changed_files", "excerpt", "output_tail"])) return body;
+  while (body.evidence.length > 0 && !fits()) body.evidence.shift();
+  return body;
+}
+
+export function isReadOnlyDiagnosticGoal(task) {
+  const goal = String(task?.goal || "");
+  if (!goal.trim()) return false;
+  const noModify = READ_ONLY_NO_MODIFY_RE.test(goal);
+  const diagnostic = READ_ONLY_DIAGNOSTIC_VERB_RE.test(goal);
+  if (!diagnostic) return false;
+  if (!noModify && task?.classification !== "read_only") return false;
+  const stripped = goal.replace(READ_ONLY_NO_MODIFY_CLAUSE_RE, " ");
+  return !MUTATING_GOAL_VERB_RE.test(stripped);
+}
+
 function taskDiagnostics(registration) {
   const tasks = new WeakMap();
   const starts = new WeakMap();
@@ -5146,36 +5199,164 @@ function taskDiagnostics(registration) {
     return meta;
   }
 
-  function wireEvidence(entries) {
-    return entries.map((entry) => {
-      const originalTimestamp = entry?.timestamp ?? entry?.ts;
-      const normalized = normalizeEvidence(entry);
-      const out = {
-        id: normalized.id,
-        tool: normalized.tool,
-        text: normalized.text,
-        ok: normalized.ok,
-        status: normalized.status,
-      };
-      for (const key of ["requirement_id", "source", "revision", "fingerprint", "artifact", "reason"]) {
-        if (typeof normalized[key] === "string" && normalized[key]) out[key] = normalized[key].slice(0, 1024);
+  function selectDiagnosticExtras(task, wireSelected, kind, experimental) {
+    if (!["acceptance", "review"].includes(kind) || wireSelected.length === 0) {
+      return [];
+    }
+    const preEditChecks = experimental ? (task.evidence || [])
+      .filter((entry) => entry && entry.tool === "run_check" &&
+        (entry.status === "stale" || entry.phase === "pre_edit"))
+      .slice(-4)
+      .map((entry) => ({
+        ...entry,
+        status: "stale",
+        phase: "pre_edit",
+        ok: false,
+        check: entry.check && typeof entry.check === "object"
+          ? { ...entry.check, freshness: "stale" }
+          : entry.check,
+      })) : [];
+    const changes = experimental ? (task.changeSummaries || []).slice(-4) : [];
+    const logReads = (task.logReads || []).slice(-4);
+    const wiredCandidates = wireEvidence([...changes, ...logReads, ...preEditChecks]);
+    const extras = [];
+    let remainingSlots = Math.max(0, WIRE_LIMITS.maxItems - wireSelected.length);
+    let remainingBytes = Math.max(
+      0,
+      WIRE_LIMITS.totalTextBytes - wireSelected.reduce((sum, e) => sum + Buffer.byteLength(String(e?.text || "")), 0),
+    );
+    for (const candidate of wiredCandidates) {
+      if (remainingSlots <= 0) break;
+      const bytes = Buffer.byteLength(String(candidate?.text || ""));
+      if (bytes > remainingBytes) continue;
+      extras.push(candidate);
+      remainingSlots -= 1;
+      remainingBytes -= bytes;
+    }
+    return extras;
+  }
+
+  function staleLogReads(task) {
+    if (!Array.isArray(task.logReads) || !task.logReads.length) return;
+    for (const entry of task.logReads) {
+      if (!entry || entry.status === "stale") continue;
+      entry.status = "stale";
+      entry.phase = "pre_edit";
+      entry.ok = false;
+      if (entry.check && typeof entry.check === "object") {
+        entry.check = { ...entry.check, freshness: "stale" };
       }
-      if (originalTimestamp != null && normalized.timestamp != null) {
-        if (typeof normalized.timestamp === "number" && Number.isFinite(normalized.timestamp)) out.timestamp = normalized.timestamp;
-        else if (typeof normalized.timestamp === "string") out.timestamp = normalized.timestamp.slice(0, 128);
-      }
-      const scope = normalized.scope;
-      if (scope && typeof scope === "object") {
-        const clean = {};
-        for (const key of ["kind", "resource", "path", "target", "step"]) {
-          const value = scope[key];
-          if (typeof value === "string") clean[key] = value.slice(0, 512);
-          else if (Number.isInteger(value)) clean[key] = value;
-        }
-        if (Object.keys(clean).length) out.scope = clean;
-      }
-      return out;
+    }
+  }
+
+  function recordEditSummary(task, exec, args, result) {
+    const name = String(exec?.name || "").toLowerCase();
+    if (!EDIT_TOOLS.has(name) || result?.isError === true) return;
+    const rawFiles = fsOperands(exec);
+    const seen = new Set();
+    const files = [];
+    for (const item of rawFiles) {
+      if (files.length >= WIRE_LIMITS.changedFiles) break;
+      const clean = clipUtf8(redactDiagnostic(String(item || "")).text, WIRE_LIMITS.pathBytes);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      files.push(clean);
+    }
+    let rawDetail = "";
+    if (typeof args?.old_string === "string" || typeof args?.new_string === "string") {
+      const oldPart = typeof args.old_string === "string" ? `- ${args.old_string}` : "";
+      const newPart = typeof args.new_string === "string" ? `+ ${args.new_string}` : "";
+      rawDetail = [oldPart, newPart].filter(Boolean).join("\n");
+    } else if (typeof args?.patch === "string" || typeof args?.input === "string") {
+      rawDetail = String(args.patch || args.input || "");
+    } else if (typeof args?.new_source === "string") {
+      rawDetail = args.new_source;
+    } else if (typeof args?.content === "string") {
+      rawDetail = args.content;
+    } else {
+      rawDetail = resultText(result);
+    }
+    const excerpt = rawDetail
+      ? clipExcerpt(redactDiagnostic(rawDetail).text, WIRE_LIMITS.excerptBytes)
+      : "";
+    const label = files.length ? files.join(", ") : name;
+    const header = `changed ${label} [mutation non_proof]`;
+    const text = diagnosticText(excerpt ? `${header}\n${excerpt}` : header, 1550);
+    task.changeSeq = (task.changeSeq || 0) + 1;
+    task.changeSummaries = Array.isArray(task.changeSummaries) ? task.changeSummaries : [];
+    task.changeSummaries.push({
+      id: `c${task.revision}-${task.changeSeq}`,
+      tool: name,
+      text,
+      ok: false,
+      status: "unverified",
+      reason: "workspace_change",
+      revision: String(task.revision),
+      phase: "current",
+      scope: { kind: "workspace_change", resource: "workspace", path: files[0] || "" },
+      ...(files.length ? { changed_files: files } : {}),
+      ...(excerpt ? { excerpt } : {}),
+      check: { proof_eligible: false },
     });
+    if (task.changeSummaries.length > 16) {
+      task.changeSummaries.shift();
+    }
+  }
+
+  function recordCheckLogRead(task, exec, result) {
+    const args = argsOf(exec);
+    const value = result?.value && typeof result.value === "object" ? result.value : null;
+    const checkId = clipUtf8(
+      redactDiagnostic(String(value?.check_id || args.check_id || "")).text,
+      WIRE_LIMITS.checkIdBytes,
+    );
+    const logStatus = typeof value?.log_status === "string"
+      ? clipUtf8(redactDiagnostic(value.log_status).text, WIRE_LIMITS.checkTokenBytes)
+      : "";
+    const query = [];
+    if (typeof args.search === "string" && args.search.trim()) {
+      query.push(`search=${JSON.stringify(clipUtf8(redactDiagnostic(args.search).text, 160))}`);
+    }
+    if (Number.isFinite(args.offset_bytes)) {
+      query.push(`offset_bytes=${Math.trunc(args.offset_bytes)}`);
+    } else if (Number.isFinite(value?.offset_bytes)) {
+      query.push(`offset_bytes=${Math.trunc(value.offset_bytes)}`);
+    }
+    if (args.from_end === true) query.push("from_end=true");
+    if (Number.isFinite(args.max_bytes)) query.push(`max_bytes=${Math.trunc(args.max_bytes)}`);
+    const rawContent = typeof value?.content === "string" ? value.content : resultText(result);
+    const excerpt = rawContent
+      ? clipExcerpt(redactDiagnostic(rawContent).text, WIRE_LIMITS.excerptBytes)
+      : "";
+    const header = [
+      "read_check_log",
+      checkId ? `check_id=${checkId}` : "",
+      query.length ? `[${query.join(" ")}]` : "",
+      logStatus ? `log_status=${logStatus}` : "",
+      "[inspection non_proof]",
+    ].filter(Boolean).join(" ");
+    const text = diagnosticText(excerpt ? `${header}\n${excerpt}` : header, 1550);
+    const check = { proof_eligible: false };
+    if (checkId) check.check_id = checkId;
+    if (logStatus) check.log_status = logStatus;
+    task.logReadSeq = (task.logReadSeq || 0) + 1;
+    task.logReads = Array.isArray(task.logReads) ? task.logReads : [];
+    const entry = normalizeEvidence({
+      id: `l${task.revision}-${task.logReadSeq}`,
+      tool: "read_check_log",
+      text,
+      ok: false,
+      status: "unverified",
+      reason: "check_log_read",
+      revision: String(task.revision),
+      phase: "current",
+      scope: { kind: "check_log_read", resource: "check_log", target: checkId },
+      ...(excerpt ? { excerpt } : {}),
+      check,
+    }, 0, Date.now());
+    if (!entry) return;
+    task.logReads.push(entry);
+    if (task.logReads.length > 16) task.logReads.shift();
   }
 
   function normalizeStatus(status) {
@@ -5360,17 +5541,32 @@ function taskDiagnostics(registration) {
       reason: task.phase || "",
     });
     const experimental = experimentalMode(registration.config);
-    const evidence = kind === "triage" || kind === "plan_review" ? [] :
+    const selected = kind === "triage" || kind === "plan_review" ? [] :
       kind === "course_check" ? task.trace :
       experimental ? selectAddressableEvidence(task, items, kind) : selectEvidence(task, items, kind);
+    const wireSelected = wireEvidence(selected);
+    const wireExtras = selectDiagnosticExtras(task, wireSelected, kind, experimental);
+    const wireEntries = wireExtras.length ? [...wireSelected, ...wireExtras] : wireSelected;
+    const cachePayload = {
+      kind, goal: task.goal, partial_goal: task.partial,
+      requirements: task.requirements, plan: task.plan,
+      context: diagnosticText(context, 4000), items,
+      evidence: selected,
+      ...(wireExtras.length ? { extra_evidence: wireExtras } : {}),
+      ...(experimental ? {
+        experimental_review: true,
+        requirement_specs: normalizeRequirements(items.length ? items :
+          task.requirementSpecs?.length ? task.requirementSpecs : task.requirements),
+      } : {}),
+    };
     trace(task, "request", {
       diagnosticId: id, kind, trigger,
-      reason: `evidence=${evidence.length}`,
+      reason: `evidence=${selected.length}`,
     });
     const body = {
       kind, goal: task.goal, partial_goal: task.partial,
       requirements: task.requirements, plan: task.plan,
-      evidence: wireEvidence(evidence),
+      evidence: wireEntries,
       context: diagnosticText(context, 4000), items,
       diagnostic_id: id,
       metadata: sessionMetadata(),
@@ -5381,18 +5577,19 @@ function taskDiagnostics(registration) {
         task.requirementSpecs?.length ? task.requirementSpecs : task.requirements);
       if (specs.length) body.requirement_specs = specs;
     }
-    const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, evidence.length) : null;
+    enforceBodyByteCap(body, wireSelected.length);
+    const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, selected.length) : null;
     function reportFunnel(verdict) {
       if (!snapshot) return;
-      const selected = new Set(evidence.map(e => e.id));
-      const cited = new Set(verdict.items.flatMap(item => item.evidence || []).filter(id => selected.has(id)));
+      const selectedIds = new Set(selected.map(e => e.id));
+      const cited = new Set(verdict.items.flatMap(item => item.evidence || []).filter(cid => selectedIds.has(cid)));
       trace(task, "evidence_funnel", {
         diagnosticId: id, kind, trigger,
         detail: JSON.stringify({ ...snapshot, cited: cited.size }),
       });
     }
     if (experimental && ["acceptance", "review", "fact_check"].includes(kind)) {
-      const local = precheckDiagnostic(task, kind, { ...body, evidence });
+      const local = precheckDiagnostic(task, kind, cachePayload);
       if (local) {
         const verdict = normalizeResponse({ ...local, diagnostic_id: id }, kind);
         reportFunnel(verdict);
@@ -5420,7 +5617,7 @@ function taskDiagnostics(registration) {
     task.lastDiagnosticId = verdict.diagnostic_id;
     if (experimental && ["acceptance", "review", "fact_check"].includes(kind) &&
         verdict.status !== "unavailable") {
-      rememberVerdict(task, kind, { ...body, evidence }, verdict);
+      rememberVerdict(task, kind, cachePayload, verdict);
     }
     trace(task, "verdict", {
       diagnosticId: verdict.diagnostic_id, kind, trigger, reason: verdict.status,
@@ -5529,7 +5726,7 @@ function taskDiagnostics(registration) {
       headers, goal, turn, partial: Buffer.byteLength(redactedGoal.text) > 8000 || redactedGoal.redacted ||
         (step > 1 && !!previous?.partial),
       requirements: [], requirementSpecs: [], plan: "", workerPlan: previous?.workerPlan,
-      evidence: [], evidenceArchive: [], revision: 0, seq: 0,
+      evidence: [], evidenceArchive: [], changeSummaries: [], changeSeq: 0, logReads: [], logReadSeq: 0, revision: 0, seq: 0,
       // A new goal does not stop older background writes. A completion
       // releases the writer but its output belongs to the previous goal.
       unknownWriter: previous?.unknownWriter,
@@ -5669,10 +5866,12 @@ function taskDiagnostics(registration) {
           sourceWrite: true,
           paths: [],
         });
+        staleLogReads(task);
         counters.invalidated_stale += impact.invalidated.length;
       } else {
         counters.invalidated_stale += task.evidence.length;
         task.evidence = [];
+        task.logReads = [];
       }
       task.revision++;
       task.sourceRevision++;
@@ -5706,8 +5905,12 @@ function taskDiagnostics(registration) {
       workdir: typeof value.workdir === "string" && value.workdir
         ? value.workdir : invocation.workdir,
       verification_scope: effectiveScope,
-      start_revision: Number.isFinite(value.start_revision) ? value.start_revision : null,
-      end_revision: Number.isFinite(value.end_revision) ? value.end_revision : null,
+      start_revision: Number.isSafeInteger(value.start_revision) && value.start_revision >= 0
+        ? value.start_revision : null,
+      end_revision: Number.isSafeInteger(value.end_revision) && value.end_revision >= 0
+        ? value.end_revision : null,
+      workspace_revision: Number.isSafeInteger(value.workspace_revision) && value.workspace_revision >= 0
+        ? value.workspace_revision : null,
       check_seq: checkSeq,
       status: statusRaw || "unknown",
       exit_code: exitCode,
@@ -5728,13 +5931,19 @@ function taskDiagnostics(registration) {
       eligibility_reason: eligibilityReason,
     };
     const commandText = normalizedInvocation || checkInvocationText(invocation.program, invocation.args);
+    const rawTail = typeof value.output_tail === "string" ? value.output_tail : "";
+    const scrubbedTail = rawTail
+      ? clipUtf8Tail(redactDiagnostic(rawTail).text, WIRE_LIMITS.outputTailBytes)
+      : "";
     const meta = [
       statusRaw || status,
       exitCode !== null ? `exit ${exitCode}` : "",
       checkSeq !== null ? `seq ${checkSeq}` : "",
       reason,
     ].filter(Boolean).join(" ");
-    const text = diagnosticText(`${commandText} [${meta}]`, 380);
+    const text = scrubbedTail
+      ? diagnosticText(`${commandText} [${meta}]\n${scrubbedTail}`, 1550)
+      : diagnosticText(`${commandText} [${meta}]`, 380);
     let entry = normalizeEvidence({
       id: `r${task.revision}-${++task.seq}`,
       tool: "run_check",
@@ -5742,6 +5951,9 @@ function taskDiagnostics(registration) {
       ok,
       status,
       reason,
+      revision: String(task.revision),
+      phase: stale ? "pre_edit" : "current",
+      ...(scrubbedTail ? { output_tail: scrubbedTail } : {}),
       ...(discardedReason ? { discarded_reason: discardedReason } : {}),
       command: commandText,
       path: "",
@@ -5762,7 +5974,6 @@ function taskDiagnostics(registration) {
     const task = tasks.get(key(exec.agent));
     if (!task || task.cancelled || exec.name.startsWith("jev_")) return;
     const rawName = String(exec.name || "").toLowerCase();
-    if (isCheckLogTool(rawName)) return;
     let checkRecordKey = "";
     if (isCheckTool(rawName)) {
       const checkValue = result?.value;
@@ -5794,6 +6005,12 @@ function taskDiagnostics(registration) {
     const args = argsOf(exec);
     const start = starts.get(exec);
     const late = start && start.task !== task;
+    if (isCheckLogTool(rawName)) {
+      if (late) return;
+      recordCheckLogRead(task, exec, result);
+      checkpoint(task);
+      return;
+    }
     if (late && !isShell(name) && name !== "job_output" && !EDIT_TOOLS.has(name)) return;
     if (isCheckTool(name)) {
       observeCheckResult(task, counters, exec, result, { experimental, start });
@@ -5898,6 +6115,7 @@ function taskDiagnostics(registration) {
         const impact = applyAddressableMutation(task, mutationEvent);
         counters.invalidated_stale += impact.invalidated.length;
         if (impact.kind === "read_only") write = false;
+        else if (impact.kind !== "check") staleLogReads(task);
         if (invalidatingFailure || write) {
           task.outcome = null;
           task.finished = false;
@@ -5908,6 +6126,7 @@ function taskDiagnostics(registration) {
       if (dispatched && isShell(body.tool) && failureInvalidates(body.command, failed)) {
         counters.invalidated_stale += task.evidence.length;
         task.evidence = [];
+        task.logReads = [];
         task.outcome = null;
         task.finished = false;
       }
@@ -5917,6 +6136,7 @@ function taskDiagnostics(registration) {
         task.revision++;
         counters.invalidated_stale += task.evidence.length;
         task.evidence = [];
+        task.logReads = [];
         task.outcome = null;
         task.finished = false;
       }
@@ -5985,6 +6205,9 @@ function taskDiagnostics(registration) {
       checkpoint(task);
       if (signal) checkProgress(task, signal);
       return;
+    }
+    if (EDIT_TOOLS.has(name) && !failed && write) {
+      recordEditSummary(task, exec, args, result);
     }
     const text = resultText(result).replace(/\[(?:exit code|status):[^\]\n]+\]\s*$/i, "").trim();
     const content = evidenceText(text, 1550);
@@ -6104,14 +6327,36 @@ function taskDiagnostics(registration) {
       return;
     }
     const checks = activeEvidence.filter(e => e.scope?.kind === "local_check");
-    const missingCheck = task.revision > 0 && !checks.length && task.classification !== "read_only";
-    const failedCheck = checks.some(e => !e.ok);
-    const fixable = ["failed", "unverified"].includes(response.status) || failedCheck ||
+    const hasMutation = task.revision > 0 || (task.changeSummaries?.length || 0) > 0 ||
+      task.unknownWriter === true || Array.from(task.jobs.values()).some(job => job.mayWrite);
+    const missingCheck = hasMutation && !checks.length && task.classification !== "read_only";
+    const failedChecks = checks.filter(e => !e.ok);
+    const failedCheck = failedChecks.length > 0;
+    const isExpectedNonZeroExit = (entry) => {
+      if (entry.status !== "failed") return false;
+      if (entry.tool === "run_check") {
+        if (entry.reason !== "check_failed") return false;
+        if (entry.check?.signal) return false;
+        const code = entry.check?.exit_code;
+        return Number.isInteger(code) && code > 0 && code !== 124 && code < 128;
+      }
+      if (entry.reason !== "observation_failed") return false;
+      const header = String(entry.text || "").split("\n", 1)[0];
+      const match = header.match(/\[exit (-?\d+)\]\s*$/);
+      if (!match) return false;
+      const code = Number.parseInt(match[1], 10);
+      return Number.isInteger(code) && code > 0 && code !== 124 && code < 128;
+    };
+    const onlyExpectedExitFailures = failedCheck && failedChecks.every(isExpectedNonZeroExit);
+    const expectedDiagnosticFailure = !hasMutation && onlyExpectedExitFailures &&
+      isReadOnlyDiagnosticGoal(task) && response.status !== "failed";
+    const blockingFailedCheck = failedCheck && !expectedDiagnosticFailure;
+    const fixable = ["failed", "unverified"].includes(response.status) || blockingFailedCheck ||
       (missingCheck && task.claim && checkIntent(task.claim).requires);
-    const inspection = !task.revision && !failedCheck &&
+    const inspection = (!hasMutation && !failedCheck &&
       (task.classification === "read_only" || task.classification === "unclassified" ||
-       activeEvidence.some(e => e.ok && versionProbe(e.command)));
-    const gap = !inspection && (response.status === "failed" || failedCheck || missingCheck ||
+       activeEvidence.some(e => e.ok && versionProbe(e.command)))) || expectedDiagnosticFailure;
+    const gap = !inspection && (response.status === "failed" || blockingFailedCheck || missingCheck ||
       (!activeEvidence.length && !task.funnel?.tool_results));
     if (fixable && gap && (task.continuations || 0) < 1 && !task.partial && typeof agent.steer === "function") {
       const items = (response.items || [])
@@ -6298,12 +6543,12 @@ function taskDiagnostics(registration) {
         } : null,
         confirmed: confirmed.slice(0, 6).map(entry => ({
           tool: String(entry.tool || ""),
-          text: String(entry.text || ""),
+          text: entry.tool === "run_check" ? String(entry.text || "").split("\n", 1)[0] : String(entry.text || ""),
           status: String(entry.status || "verified"),
         })),
         deadEnds: deadEnds.slice(0, 6).map(entry => ({
           tool: String(entry.tool || ""),
-          text: String(entry.text || ""),
+          text: entry.tool === "run_check" ? String(entry.text || "").split("\n", 1)[0] : String(entry.text || ""),
           status: String(entry.status || "unverified"),
         })),
         openChecks,

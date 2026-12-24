@@ -183,8 +183,11 @@ export function recordEvidence(task, entry, command = "") {
   }
   const inert = entry?.status === "stale" || entry?.status === "unavailable";
   const check = command && digest(command.trim());
-  // A failed or empty rerun supersedes the old success too.
-  if (check && !inert) task.evidence = task.evidence.filter(e => verifiers.get(e) !== check ||
+  // A failed or empty rerun supersedes the old active check too. Retained
+  // pre-edit/stale records stay untouched as historical evidence.
+  if (check && !inert) task.evidence = task.evidence.filter(e =>
+    e?.status === "stale" || e?.phase === "pre_edit" ||
+    verifiers.get(e) !== check ||
     (entry && (checkScope(e) !== checkScope(entry) || e.requirement_id !== entry.requirement_id)));
   if (!entry) return;
   if (check) verifiers.set(entry, check);
@@ -505,12 +508,330 @@ function pathFromValue(value) {
   return match ? match[1] : "";
 }
 
+const FILE_PATH_GLOBAL_RE = /(?:^|[\s"'`(=])((?:~|\.{0,2}\/)?[A-Za-z0-9_@.+/-]+\.(?:rs|js|mjs|cjs|ts|tsx|jsx|py|go|java|kt|swift|c|cc|cpp|h|hpp|sh|bash|zsh|nix|md|mdx|rst|txt|toml|json|lock|yaml|yml|html|css|vue))(?=$|[\s"'`),;:])/g;
+
+function pathsFromValue(value) {
+  const text = String(value || "");
+  const out = [];
+  const seen = new Set();
+  for (const match of text.matchAll(FILE_PATH_GLOBAL_RE)) {
+    const p = match[1];
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+const EDIT_TOOL_NAMES = new Set([
+  "edit", "write", "apply_patch", "applypatch", "notebookedit",
+  "str_replace_editor", "str_replace_based_edit_tool",
+]);
+const SHELL_TOOL_NAMES = new Set(["bash", "shell", "exec", "terminal"]);
+
+function stripHeredocBodies(command) {
+  const lines = String(command || "").split("\n");
+  const out = [];
+  const pending = [];
+  for (const line of lines) {
+    if (pending.length) {
+      const current = pending[0];
+      const matches = current.stripTabs
+        ? line.replace(/^\t+/, "") === current.delim
+        : line === current.delim;
+      if (matches) pending.shift();
+      continue;
+    }
+    out.push(line);
+    for (const m of line.matchAll(/<<(-?)[ \t]*(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|([A-Za-z0-9_.-]+))/g)) {
+      const delim = m[2] || m[3] || m[4];
+      if (delim) pending.push({ delim, stripTabs: m[1] === "-" });
+    }
+  }
+  return out.join("\n");
+}
+
+function splitShellCommandSegments(command) {
+  const segments = [];
+  const text = stripHeredocBodies(command);
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        current += text[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      current += ch + text[i + 1];
+      i += 1;
+      continue;
+    }
+    if ((ch === "&" && text[i + 1] === "&") || (ch === "|" && text[i + 1] === "|")) {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function tokenizeSegment(segment) {
+  const out = [];
+  let token = "";
+  let quote = null;
+  let started = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        token += segment[i + 1];
+        i += 1;
+      } else {
+        token += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      token += segment[i + 1];
+      i += 1;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        out.push(token);
+        token = "";
+        started = false;
+      }
+      continue;
+    }
+    if (ch === ">" || ch === "<") break;
+    if (/^\d$/.test(ch) && (segment[i + 1] === ">" || segment[i + 1] === "<") && !started) break;
+    token += ch;
+    started = true;
+  }
+  if (started) out.push(token);
+  return out;
+}
+
+function unwrapCommandArgs(rawTokens) {
+  let i = 0;
+  while (i < rawTokens.length) {
+    const tok = rawTokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      i += 1;
+      continue;
+    }
+    const base = tok.slice(tok.lastIndexOf("/") + 1);
+    if (base === "env" || base === "command") {
+      i += 1;
+      while (i < rawTokens.length && (rawTokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[i]))) {
+        if (rawTokens[i] === "-u" || rawTokens[i] === "-C") i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      i += 1;
+      while (i < rawTokens.length && rawTokens[i].startsWith("-")) {
+        if (rawTokens[i] === "-k" || rawTokens[i] === "-s" || rawTokens[i] === "--kill-after" || rawTokens[i] === "--signal") i += 1;
+        i += 1;
+      }
+      if (i < rawTokens.length) i += 1; // duration
+      continue;
+    }
+    if (base === "nice") {
+      i += 1;
+      if (rawTokens[i] === "-n" && i + 1 < rawTokens.length) i += 2;
+      else if (/^-(?:n\d+|\d+)$/.test(rawTokens[i] || "")) i += 1;
+      continue;
+    }
+    break;
+  }
+  return rawTokens.slice(i);
+}
+
+function unwrapSubshell(segment) {
+  let s = String(segment || "").trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let quote = null;
+    let balanced = true;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < s.length) i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < s.length - 1) { balanced = false; break; }
+      }
+    }
+    if (!balanced || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function packageManagerSubcommand(rest) {
+  let i = 0;
+  while (i < rest.length) {
+    const tok = rest[i];
+    if (["--prefix", "-C", "--cwd", "-w", "--workspace", "--dir"].includes(tok)) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return [tok, rest[i + 1] || ""];
+  }
+  return ["", ""];
+}
+
+function gitSubcommandOf(tokens) {
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok === "--") return tokens[i + 1] || "";
+    if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree" || tok === "--namespace") {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return tok;
+  }
+  return "";
+}
+
+function classifyShellCommand(command, depth = 0) {
+  if (depth > 2) return null;
+  let sawGit = false;
+  let sawGitWorktree = false;
+  let sawPython = false;
+  let sawRemote = false;
+  for (const rawSegment of splitShellCommandSegments(command)) {
+    const segment = unwrapSubshell(rawSegment);
+    if (segment !== rawSegment.trim()) {
+      const inner = classifyShellCommand(segment, depth + 1);
+      if (inner === "local_check") return "local_check";
+      if (inner === "git_worktree") sawGitWorktree = true;
+      else if (inner === "git") sawGit = true;
+      else if (inner === "remote_api") sawRemote = true;
+      else if (inner === "local_read") sawPython = true;
+      continue;
+    }
+    const list = unwrapCommandArgs(tokenizeSegment(segment));
+    if (!list.length) continue;
+    const head = list[0].slice(list[0].lastIndexOf("/") + 1).toLowerCase();
+    const rest = list.slice(1);
+    if ((head === "bash" || head === "sh" || head === "zsh") && rest.includes("-c")) {
+      const idx = rest.indexOf("-c");
+      if (idx + 1 < rest.length) {
+        const inner = classifyShellCommand(rest[idx + 1], depth + 1);
+        if (inner === "local_check") return "local_check";
+        if (inner === "git_worktree") sawGitWorktree = true;
+        else if (inner === "git") sawGit = true;
+        else if (inner === "remote_api") sawRemote = true;
+        else if (inner === "local_read") sawPython = true;
+        continue;
+      }
+    }
+    if (head === "curl" || head === "wget") {
+      sawRemote = true;
+      continue;
+    }
+    if (head === "cargo") {
+      let sub = rest[0] || "";
+      if (sub.startsWith("+")) sub = rest[1] || "";
+      if (["test", "check", "clippy", "build", "nextest"].includes(sub)) return "local_check";
+      if (sub === "fmt" && rest.includes("--check")) return "local_check";
+      continue;
+    }
+    if (head === "pytest" || head === "check-local.sh") return "local_check";
+    if (/^python[0-9.]*$/.test(head)) {
+      const mIdx = rest.indexOf("-m");
+      if (mIdx >= 0 && ["pytest", "unittest"].includes(rest[mIdx + 1] || "")) return "local_check";
+      if (rest.includes("-c") || rest.includes("-") || segment.includes("<<")) sawPython = true;
+      continue;
+    }
+    if (head === "npm" || head === "pnpm" || head === "yarn") {
+      const [sub, script] = packageManagerSubcommand(rest);
+      if (sub === "test" || (sub === "run" && ["test", "check", "lint"].includes(script))) return "local_check";
+      continue;
+    }
+    if (head === "go" && ["test", "vet", "build"].includes(rest[0] || "")) return "local_check";
+    if (head === "make" && ["test", "check"].includes(rest[0] || "")) return "local_check";
+    if (head === "node") {
+      if (rest.includes("--test")) return "local_check";
+      const script = rest.find(tok => !tok.startsWith("-")) || "";
+      if (script === "verify.mjs" || script.endsWith("/verify.mjs")) return "local_check";
+      continue;
+    }
+    if (head === "rustfmt" && rest.includes("--check")) return "local_check";
+    if (head === "git") {
+      const sub = gitSubcommandOf(list);
+      if (sub === "diff" && rest.includes("--check")) return "local_check";
+      if (["status", "diff", "ls-files"].includes(sub)) sawGitWorktree = true;
+      else sawGit = true;
+    }
+  }
+  if (sawRemote) return "remote_api";
+  if (sawGitWorktree) return "git_worktree";
+  if (sawGit) return "git";
+  if (sawPython) return "local_read";
+  return null;
+}
+
 export function classifyEvidenceScope(entry) {
   const tool = String(entry?.tool || "").toLowerCase();
   const text = String(entry?.text || "");
   const command = String(entry?.command || entry?.scope?.command || "");
   const hint = entry?.scope && typeof entry.scope === "object" ? entry.scope : null;
   const explicitPath = String(entry?.path || entry?.scope?.path || "");
+  if (tool === "read_check_log") {
+    return {
+      kind: "check_log_read",
+      resource: "check_log",
+      target: String(hint?.target || entry?.check?.check_id || ""),
+    };
+  }
   if (tool === "run_check") {
     const check = entry?.check && typeof entry.check === "object" ? entry.check : {};
     const normalized = check.normalized_invocation;
@@ -530,20 +851,24 @@ export function classifyEvidenceScope(entry) {
   }
   if (hint?.kind) return { ...hint };
   if (["gui", "screenshot", "computer", "browser", "desktop", "window", "click", "screen"].some(name => tool.includes(name)) ||
-      /\b(?:gui|screenshot|dialog|button|window|applied|rendered)\b/i.test(text) && !/\b(?:cargo|pytest|go test|node --test)\b/.test(command)) {
+      (!SHELL_TOOL_NAMES.has(tool) &&
+        /\b(?:gui|screenshot|dialog|button|window|applied|rendered)\b/i.test(text) && !classifyShellCommand(command))) {
     return { kind: "gui", target: text.slice(0, 120) || tool || "gui" };
   }
   if (tool === "bash" || tool === "shell" || tool === "exec" || tool === "terminal") {
-    if (/\b(?:curl|wget)\b|https?:\/\//i.test(command) ||
+    const headerCmd = !command && /^([^\n]+?)\s+\[exit\s+[01]\]$/.exec(text.trim())?.[1] || "";
+    const parsedSource = command || headerCmd;
+    const parsedKind = parsedSource ? classifyShellCommand(parsedSource) : null;
+    if (parsedKind === "remote_api" || /https?:\/\//i.test(command) ||
         (/\b(?:api|catalog|models?)\b/i.test(command) && /\b(?:api|catalog|models?|opencode-go)\b/i.test(text))) {
       return { kind: "remote_api", resource: /catalog|opencode-go/i.test(command + " " + text) ? "model_catalog" : "remote_api" };
     }
-    if (/\bgit\b/.test(command) || /\bgit\b/.test(text)) return { kind: "git", resource: "git" };
-    if (/\b(?:cargo\s+(?:test|check|clippy|build|nextest)|pytest|npm\s+test|pnpm\s+test|yarn\s+test|go\s+test|make\s+(?:test|check)|node\s+--test|node\s+verify\.mjs|check-local\.sh)\b/i.test(command) ||
-        /\[exit\s+[01]\]/.test(text) && /\b(?:test|check|passed|failed)\b/i.test(text)) {
-      return { kind: "local_check", resource: "code", command: command.slice(0, 240), path: explicitPath || pathFromValue(command) };
+    if (parsedKind === "git_worktree") return { kind: "git", resource: "worktree" };
+    if (parsedKind === "git") return { kind: "git", resource: "git" };
+    if (parsedKind === "local_check") {
+      return { kind: "local_check", resource: "code", command: parsedSource.slice(0, 240), path: explicitPath || pathFromValue(parsedSource) };
     }
-    if (/\bpython[0-9.]*\s+(?:-c|-|<<)/.test(command) || /^python[0-9.]*\b/.test(command)) {
+    if (parsedKind === "local_read") {
       return { kind: "local_read", resource: "python", command: command.slice(0, 240), path: explicitPath || pathFromValue(command) };
     }
     const path = explicitPath || pathFromValue(command) || pathFromValue(text);
@@ -584,16 +909,27 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
     ? entry.status
     : entry.ok ? "verified" : "unverified";
   let reason = String(entry.reason || (status === "verified" ? "observed_success" : "observation_failed"));
-  if (String(entry.tool || "").toLowerCase() === "run_check" &&
-      entry.check && typeof entry.check === "object") {
+  const toolLower = String(entry.tool || "").toLowerCase();
+  if (toolLower === "run_check") {
+    if (!entry.check || typeof entry.check !== "object") {
+      if (status !== "stale") status = "unverified";
+      reason = String(entry.reason || "missing_check_metadata");
+    }
+  }
+  if (entry.check && typeof entry.check === "object") {
     const check = entry.check;
-    const badStatus = String(check.status || "") !== "passed";
-    const badExit = String(check.status || "") === "passed" && check.exit_code !== 0;
-    const badSignal = String(check.status || "") === "passed" && Boolean(check.signal);
-    const badProof = check.zero_tests === true || check.proof_eligible !== true ||
-      check.verification_scope === "non_proof" || check.verifier_kind === "unknown" ||
-      (typeof check.verifier_kind !== "string" || !check.verifier_kind) ||
-      check.authorization !== "allowed" || badExit || badSignal;
+    const isRunCheck = toolLower === "run_check";
+    const badStatus = isRunCheck && String(check.status || "") !== "passed";
+    const badExit = isRunCheck ? check.exit_code !== 0 : (check.exit_code != null && check.exit_code !== 0);
+    const badSignal = Boolean(check.signal);
+    const badProof = !isRunCheck ||
+      check.zero_tests === true ||
+      check.zero_tests !== false ||
+      check.proof_eligible !== true ||
+      (typeof check.verification_scope !== "string" || !check.verification_scope.trim() || check.verification_scope === "non_proof") ||
+      (typeof check.verifier_kind !== "string" || !check.verifier_kind.trim() || check.verifier_kind === "unknown") ||
+      check.authorization !== "allowed" ||
+      badExit || badSignal;
     if (check.freshness === "stale" || status === "stale") {
       status = "stale";
       reason = "stale";
@@ -608,21 +944,43 @@ export function normalizeEvidence(entry, index = 0, now = Date.now()) {
             ? "nonzero_exit"
             : badSignal
               ? "signaled"
-          : (check.eligibility_reason || (badStatus ? `check_${check.status || "unknown"}` : "not_proof_eligible"));
+              : (check.eligibility_reason || (badStatus ? `check_${check.status || "unknown"}` : "not_proof_eligible"));
     }
+  }
+  if (toolLower === "read_check_log" || EDIT_TOOL_NAMES.has(toolLower) ||
+      scope.kind === "check_log_read" || scope.kind === "workspace_change" ||
+      scope.mutation === true) {
+    if (status !== "stale") status = "unverified";
+    reason = String(entry.reason || (status === "stale" ? "stale" : scope.kind));
+  } else if (entry.phase === "pre_edit") {
+    status = "stale";
+    reason = String(entry.reason || "stale");
   }
   // Only verified observations may support a requirement. Conditional
   // not_applicable results and unavailable checks are outcomes, not proof.
   const ok = status === "verified";
+  const phase = status === "stale" || entry.phase === "pre_edit"
+    ? "pre_edit"
+    : entry.phase === "current"
+      ? "current"
+      : undefined;
+  const commandPaths = SHELL_TOOL_NAMES.has(toolLower) && scope.kind === "local_file"
+    ? pathsFromValue(entry.command || entry.scope?.command || "")
+    : [];
+  const mergedPaths = Array.isArray(entry.paths) && entry.paths.length
+    ? entry.paths
+    : (commandPaths.length > 1 ? commandPaths : undefined);
   const id = String(entry.id || `e${index + 1}`);
   const requirementId = entry.requirement_id ?? entry.requirementId ?? null;
   return {
     ...entry,
+    ...(mergedPaths ? { paths: mergedPaths } : {}),
     id,
     tool: String(entry.tool || scope.kind || "observation"),
     text: String(entry.text || ""),
     ok,
     status,
+    ...(phase ? { phase } : {}),
     requirement_id: requirementId == null || requirementId === "" ? null : String(requirementId),
     requirement_ids: Array.isArray(entry.requirement_ids)
       ? entry.requirement_ids.map(String)
@@ -830,15 +1188,26 @@ function sameOrRelatedPath(a, b) {
   return leftDir && leftDir === rightDir && (TEST_FILE.test(left) || TEST_FILE.test(right) || CODE_FILE.test(left) && CODE_FILE.test(right));
 }
 
+function entryLocalPaths(entry, scope) {
+  if (Array.isArray(entry.paths) && entry.paths.length) return entry.paths;
+  const cmdPaths = entry.command ? pathsFromValue(entry.command) : [];
+  if (cmdPaths.length > 1) return cmdPaths;
+  return scope.path ? [scope.path] : [];
+}
+
 function invalidatesEntry(entry, impact) {
   const scope = entry.scope || classifyEvidenceScope(entry);
   if (impact.kind === "read_only" || impact.kind === "check") return false;
   if (impact.kind === "docs_edit") {
-    return scope.kind === "local_file" && DOC_FILE.test(scope.path || "") &&
-      (impact.paths.length === 0 || impact.paths.some(path => sameOrRelatedPath(scope.path, path)));
+    if (scope.kind === "git" && scope.resource === "worktree") return true;
+    const paths = entryLocalPaths(entry, scope);
+    return scope.kind === "local_file" && paths.some(p => DOC_FILE.test(p)) &&
+      (impact.paths.length === 0 || impact.paths.some(path => paths.some(p => sameOrRelatedPath(p, path))));
   }
   if (impact.kind === "code_edit") {
     if (scope.kind === "remote_api" || scope.kind === "gui") return false;
+    if (scope.kind === "git" && scope.resource === "worktree") return true;
+    if (scope.kind === "check_log_read") return true;
     if (scope.kind === "local_check") {
       // Only single-file checks have a known dependency boundary.
       const file = /^(?:rustfmt --check|git diff --check --) ([\w./-]+)$/.exec(checkCommand(entry))?.[1];
@@ -849,16 +1218,23 @@ function invalidatesEntry(entry, impact) {
       });
     }
     if (scope.kind === "local_file") {
-      const path = scope.path || "";
-      if (DOC_FILE.test(path) && !CODE_FILE.test(path) && !impact.paths.some(target => sameOrRelatedPath(path, target))) return false;
-      return impact.paths.length === 0 || impact.paths.some(target => sameOrRelatedPath(path, target));
+      const entryPaths = entryLocalPaths(entry, scope);
+      if (entryPaths.length > 0 && entryPaths.every(p => DOC_FILE.test(p) && !CODE_FILE.test(p)) &&
+          !impact.paths.some(target => entryPaths.some(p => sameOrRelatedPath(p, target)))) {
+        return false;
+      }
+      return impact.paths.length === 0 || entryPaths.length === 0 ||
+        impact.paths.some(target => entryPaths.some(p => sameOrRelatedPath(p, target)));
     }
     return false;
   }
   if (impact.kind === "gui_action") return scope.kind === "gui";
-  if (impact.kind === "git_mutation") return scope.kind === "git" || scope.kind === "local_check";
+  if (impact.kind === "git_mutation") return scope.kind === "git" || scope.kind === "local_check" || scope.kind === "check_log_read";
   if (impact.kind === "unknown_mutation") {
-    return scope.kind === "local_check" || scope.kind === "local_file" && !DOC_FILE.test(scope.path || "");
+    const paths = entryLocalPaths(entry, scope);
+    return scope.kind === "local_check" || scope.kind === "check_log_read" ||
+      (scope.kind === "git" && scope.resource === "worktree") ||
+      (scope.kind === "local_file" && (paths.length === 0 || paths.some(p => !DOC_FILE.test(p))));
   }
   return false;
 }
@@ -886,6 +1262,10 @@ export function applyAddressableMutation(task, event) {
     if (invalidatesEntry(entry, impact)) {
       entry.status = "stale";
       entry.ok = false;
+      entry.phase = "pre_edit";
+      if (entry.check && typeof entry.check === "object") {
+        entry.check = { ...entry.check, freshness: "stale" };
+      }
       entry.reason = `stale:${impact.kind}`;
       entry.discarded_reason = `invalidated_by:${impact.reason}`;
       invalidated.push(entry.id);
@@ -946,13 +1326,23 @@ function checkTarget(req, entry) {
 }
 
 function typedProof(req, entry) {
-  if (String(entry.tool || "").toLowerCase() === "run_check" &&
-      entry.check && typeof entry.check === "object") {
+  const toolLower = String(entry.tool || "").toLowerCase();
+  if (toolLower === "run_check" && !(entry.check && typeof entry.check === "object")) {
+    return false;
+  }
+  if (entry.check && typeof entry.check === "object") {
     const check = entry.check;
-    if (check.proof_eligible !== true || check.status !== "passed" ||
-        check.freshness === "stale" || check.zero_tests === true ||
-        check.status === "zero_tests" || check.status === "unknown" ||
-        check.proof_eligible === false || check.verification_scope === "non_proof" ||
+    const isRunCheck = toolLower === "run_check";
+    if (!isRunCheck ||
+        check.proof_eligible !== true ||
+        check.status !== "passed" ||
+        check.freshness !== "fresh" ||
+        check.zero_tests !== false ||
+        check.exit_code !== 0 ||
+        Boolean(check.signal) ||
+        typeof check.verification_scope !== "string" || !check.verification_scope.trim() ||
+        check.verification_scope === "non_proof" ||
+        typeof check.verifier_kind !== "string" || !check.verifier_kind.trim() ||
         check.verifier_kind === "unknown" ||
         check.authorization !== "allowed") {
       return false;
@@ -1128,13 +1518,20 @@ function stableValue(value) {
 }
 
 export function verdictCacheKey(kind, payload = {}) {
-  const evidence = Array.isArray(payload.evidence) ? payload.evidence.map(entry => ({
+  const summarize = (list) => Array.isArray(list) ? list.map(entry => ({
     id: entry.id, tool: entry.tool, ok: entry.ok, status: entry.status,
+    phase: entry.phase || null,
     requirement_id: entry.requirement_id || null,
     fingerprint: entry.fingerprint || evidenceFingerprint(entry),
     scope: entry.scope, timestamp: entry.timestamp, revision: entry.revision, artifact: entry.artifact,
     text: digest(String(entry.text || "")).slice(0, 16),
+    output_tail: entry.output_tail ? digest(String(entry.output_tail)).slice(0, 16) : null,
+    excerpt: entry.excerpt ? digest(String(entry.excerpt)).slice(0, 16) : null,
+    changed_files: Array.isArray(entry.changed_files) ? entry.changed_files : null,
+    check: entry.check || null,
   })) : [];
+  const evidence = summarize(payload.evidence);
+  const extra_evidence = summarize(payload.extra_evidence);
   const requirements = normalizeRequirements(payload.requirements || []).map(req => ({
     id: req.id, kind: req.kind, text: req.text, members: req.members, condition: req.condition,
   }));
@@ -1150,6 +1547,7 @@ export function verdictCacheKey(kind, payload = {}) {
     items: Array.isArray(payload.items) ? payload.items : [],
     context: payload.context || "",
     evidence,
+    extra_evidence,
   })));
 }
 
@@ -1241,6 +1639,188 @@ export function compactObligations(rawRequirements, verdict = null) {
     open: critical.filter(req => req.kind === "required" || req.kind === "sequence").map(req => ({ id: req.id, kind: req.kind, text: req.text, members: req.members })),
     summary: critical.slice(0, 8).map(req => `${req.kind}: ${req.text}`).join("; ").slice(0, 1200),
   };
+}
+
+export const WIRE_LIMITS = Object.freeze({
+  idBytes: 128,
+  toolBytes: 128,
+  requirementIdBytes: 128,
+  sourceBytes: 512,
+  revisionBytes: 256,
+  fingerprintBytes: 256,
+  artifactBytes: 1024,
+  reasonBytes: 1024,
+  timestampJsonBytes: 128,
+  scopeJsonBytes: 2048,
+  textBytes: 2000,
+  outputTailBytes: 1200,
+  excerptBytes: 1200,
+  changedFiles: 32,
+  pathBytes: 512,
+  checkIdBytes: 128,
+  checkTokenBytes: 64,
+  totalTextBytes: 24_000,
+  maxItems: 24,
+  maxBodyBytes: 248 * 1024,
+});
+
+function scrubClip(scrub, raw, maxBytes) {
+  let cleaned = scrub(String(raw ?? ""));
+  if (!cleaned) return "";
+  let clipped = clipBytes(cleaned, maxBytes);
+  const redIdx = clipped.lastIndexOf("[redac");
+  if (redIdx >= 0 && clipped.length - redIdx < "[redacted]".length &&
+      cleaned.slice(redIdx).startsWith("[redacted]")) {
+    clipped = clipped.slice(0, redIdx);
+  }
+  const rescrubbed = scrub(clipped);
+  if (Buffer.byteLength(rescrubbed) <= maxBytes) return rescrubbed;
+  return clipBytes(rescrubbed, Math.max(0, maxBytes - 16));
+}
+
+function scrubClipJson(scrub, raw, maxJsonBytes) {
+  let value = scrubClip(scrub, raw, Math.max(0, maxJsonBytes - 2));
+  while (value && Buffer.byteLength(JSON.stringify(value)) > maxJsonBytes) {
+    value = clipBytes(value, Math.max(0, Buffer.byteLength(value) - 4));
+  }
+  return value;
+}
+
+function wireCheckMetadata(check, scrub) {
+  if (!check || typeof check !== "object") return null;
+  const out = {};
+  const str = (key, max) => {
+    const raw = check[key];
+    if (typeof raw !== "string" || !raw.trim()) return;
+    const cleaned = scrubClip(scrub, raw, max);
+    if (cleaned.trim()) out[key] = cleaned;
+  };
+  const nonNegInt = (key) => {
+    const raw = check[key];
+    if (Number.isSafeInteger(raw) && raw >= 0) out[key] = raw;
+  };
+  str("check_id", WIRE_LIMITS.checkIdBytes);
+  str("verifier_kind", WIRE_LIMITS.checkTokenBytes);
+  str("verification_scope", WIRE_LIMITS.checkTokenBytes);
+  if (typeof check.proof_eligible === "boolean") out.proof_eligible = check.proof_eligible;
+  if (Number.isSafeInteger(check.exit_code) && check.exit_code >= -2147483648 && check.exit_code <= 2147483647) {
+    out.exit_code = check.exit_code;
+  }
+  str("signal", WIRE_LIMITS.checkTokenBytes);
+  str("freshness", WIRE_LIMITS.checkTokenBytes);
+  if (typeof check.zero_tests === "boolean") out.zero_tests = check.zero_tests;
+  str("log_status", WIRE_LIMITS.checkTokenBytes);
+  nonNegInt("check_seq");
+  nonNegInt("start_revision");
+  nonNegInt("end_revision");
+  nonNegInt("workspace_revision");
+  return Object.keys(out).length ? out : null;
+}
+
+const OPTIONAL_STRING_CAPS = [
+  ["requirement_id", WIRE_LIMITS.requirementIdBytes],
+  ["source", WIRE_LIMITS.sourceBytes],
+  ["revision", WIRE_LIMITS.revisionBytes],
+  ["fingerprint", WIRE_LIMITS.fingerprintBytes],
+  ["artifact", WIRE_LIMITS.artifactBytes],
+  ["reason", WIRE_LIMITS.reasonBytes],
+];
+
+export function serializeWireEvidence(entries, scrub = (value) => String(value ?? "")) {
+  const outList = [];
+  const seenIds = new Set();
+  let usedTextBytes = 0;
+  for (const entry of entries || []) {
+    if (outList.length >= WIRE_LIMITS.maxItems) break;
+    const remainingText = WIRE_LIMITS.totalTextBytes - usedTextBytes;
+    if (remainingText <= 0) break;
+    const originalTimestamp = entry?.timestamp ?? entry?.ts;
+    const normalized = normalizeEvidence(entry);
+    if (!normalized) continue;
+    const cleanId = scrubClip(scrub, normalized.id, WIRE_LIMITS.idBytes);
+    const cleanTool = scrubClip(scrub, normalized.tool, WIRE_LIMITS.toolBytes);
+    if (!cleanId.trim() || !cleanTool.trim() || cleanTool.startsWith("jev_") || seenIds.has(cleanId)) continue;
+    const textCap = Math.min(WIRE_LIMITS.textBytes, remainingText);
+    const scrubbedText = scrub(normalized.text);
+    const cleanText = clipExcerpt(scrubbedText, textCap);
+    if (!cleanText.trim()) continue;
+    const finalText = Buffer.byteLength(scrub(cleanText)) <= textCap
+      ? scrub(cleanText)
+      : clipBytes(cleanText, textCap);
+    if (!finalText.trim()) continue;
+    usedTextBytes += Buffer.byteLength(finalText);
+    const out = {
+      id: cleanId,
+      tool: cleanTool,
+      text: finalText,
+      ok: normalized.ok,
+      status: normalized.status,
+    };
+    for (const [key, cap] of OPTIONAL_STRING_CAPS) {
+      if (typeof normalized[key] === "string" && normalized[key]) {
+        const cleaned = scrubClip(scrub, normalized[key], cap);
+        if (cleaned && (key !== "requirement_id" || cleaned.trim())) out[key] = cleaned;
+      }
+    }
+    if (normalized.phase === "pre_edit" || normalized.phase === "current") {
+      out.phase = normalized.phase;
+    }
+    if (originalTimestamp != null && normalized.timestamp != null) {
+      if (typeof normalized.timestamp === "number" && Number.isFinite(normalized.timestamp)) {
+        if (Buffer.byteLength(JSON.stringify(normalized.timestamp)) <= WIRE_LIMITS.timestampJsonBytes) {
+          out.timestamp = normalized.timestamp;
+        }
+      } else if (typeof normalized.timestamp === "string") {
+        const ts = scrubClipJson(scrub, normalized.timestamp, WIRE_LIMITS.timestampJsonBytes);
+        if (ts) out.timestamp = ts;
+      }
+    }
+    const scope = normalized.scope;
+    if (scope && typeof scope === "object") {
+      const clean = {};
+      for (const key of ["kind", "resource", "path", "target", "step"]) {
+        const value = scope[key];
+        if (typeof value === "string") clean[key] = scrubClip(scrub, value, WIRE_LIMITS.pathBytes);
+        else if (Number.isInteger(value)) clean[key] = value;
+      }
+      for (const dropKey of ["step", "target", "resource", "path"]) {
+        if (Buffer.byteLength(JSON.stringify(clean)) <= WIRE_LIMITS.scopeJsonBytes) break;
+        delete clean[dropKey];
+      }
+      if (Object.keys(clean).length &&
+          Buffer.byteLength(JSON.stringify(clean)) <= WIRE_LIMITS.scopeJsonBytes) {
+        out.scope = clean;
+      }
+    }
+    if (typeof normalized.output_tail === "string" && normalized.output_tail.length > 0) {
+      const tail = clipTailBytes(scrub(normalized.output_tail), WIRE_LIMITS.outputTailBytes);
+      const safeTail = Buffer.byteLength(scrub(tail)) <= WIRE_LIMITS.outputTailBytes ? scrub(tail) : clipTailBytes(tail, Math.max(0, WIRE_LIMITS.outputTailBytes - 16));
+      if (safeTail) out.output_tail = safeTail;
+    }
+    if (typeof normalized.excerpt === "string" && normalized.excerpt.length > 0) {
+      const excerpt = clipExcerpt(scrub(normalized.excerpt), WIRE_LIMITS.excerptBytes);
+      const safeExcerpt = Buffer.byteLength(scrub(excerpt)) <= WIRE_LIMITS.excerptBytes ? scrub(excerpt) : clipExcerpt(excerpt, Math.max(0, WIRE_LIMITS.excerptBytes - 16));
+      if (safeExcerpt) out.excerpt = safeExcerpt;
+    }
+    if (Array.isArray(normalized.changed_files) && normalized.changed_files.length > 0) {
+      const seen = new Set();
+      const files = [];
+      for (const file of normalized.changed_files) {
+        if (files.length >= WIRE_LIMITS.changedFiles) break;
+        if (typeof file !== "string" || !file.trim()) continue;
+        const clean = scrubClip(scrub, file.trim(), WIRE_LIMITS.pathBytes);
+        if (!clean || !clean.trim() || seen.has(clean)) continue;
+        seen.add(clean);
+        files.push(clean);
+      }
+      if (files.length) out.changed_files = files;
+    }
+    const check = wireCheckMetadata(normalized.check, scrub);
+    if (check) out.check = check;
+    seenIds.add(cleanId);
+    outList.push(out);
+  }
+  return outList;
 }
 
 export function planSignature(plan) {
