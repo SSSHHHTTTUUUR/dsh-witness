@@ -78,6 +78,7 @@ async fn spawn_proxy(tag: &str) -> (SocketAddr, PathBuf, PathBuf, Arc<AtomicUsiz
         port_file: None,
         control_token_file: Some(token_path),
         acceptance_mode: None,
+        run_id: None,
     };
     let mut settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
     settings.orchestrator_token = Some("authority".into());

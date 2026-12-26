@@ -26,7 +26,7 @@ const MAX_CACHE: usize = 8 << 20;
 const DIFF_LIMIT: usize = 256 << 10;
 const MAX_ENTRIES: usize = 16384;
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct Entry {
     kind: &'static str,
     mode: u32,
@@ -35,7 +35,7 @@ struct Entry {
     #[serde(skip)]
     bytes: Option<Vec<u8>>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct WorkspaceManifest {
     pub workspace_root: PathBuf,
     coverage_policy_id: &'static str,
@@ -225,10 +225,9 @@ impl WorkspaceManifest {
                 self.has_git = true;
             }
             if meta.is_dir() {
-                let is_root_excluded =
-                    depth == 0 && matches!(name.to_str(), Some(".git" | "target"));
-                let is_node_modules = name.to_str() == Some("node_modules");
-                if is_root_excluded || is_node_modules || b.excluded.contains(&abs_path) {
+                let is_excluded_dir = matches!(name.to_str(), Some(".git" | "node_modules"))
+                    || (depth == 0 && name.to_str() == Some("target"));
+                if is_excluded_dir || b.excluded.contains(&abs_path) {
                     continue;
                 }
                 self.walk(open(&path, true)?, &relative, b, depth + 1)?;
@@ -639,8 +638,11 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
         let root = temp("blocked-and-target");
         fs::create_dir_all(root.join("target/debug")).unwrap();
         fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::create_dir_all(root.join("vendor/sub/.git")).unwrap();
         fs::write(root.join("target/debug/ignored"), "build output").unwrap();
         fs::write(root.join("src/target/mod.rs"), "pub fn tracked() {}\n").unwrap();
+        fs::write(root.join("vendor/sub/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("vendor/sub/lib.rs"), "pub fn sub() {}\n").unwrap();
 
         let secret = root.join("blocked-secret.txt");
         fs::write(&secret, "TOP_SECRET_VALUE").unwrap();
@@ -654,6 +656,8 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
         assert!(snap.saw_blocked);
         assert!(!snap.complete, "blocked path must mark coverage incomplete");
         assert!(snap.entries.contains_key("src/target/mod.rs"));
+        assert!(snap.entries.contains_key("vendor/sub/lib.rs"));
+        assert!(!snap.entries.contains_key("vendor/sub/.git/HEAD"));
         assert!(!snap.entries.contains_key("target/debug/ignored"));
         assert!(!snap.entries.contains_key("blocked-secret.txt"));
 
@@ -666,6 +670,8 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
         assert!(!clean.saw_blocked);
         assert!(clean.complete);
         assert!(clean.entries.contains_key("src/target/mod.rs"));
+        assert!(clean.entries.contains_key("vendor/sub/lib.rs"));
+        assert!(!clean.entries.contains_key("vendor/sub/.git/HEAD"));
         assert!(!clean.entries.contains_key("target/debug/ignored"));
 
         fs::remove_dir_all(&root).unwrap();

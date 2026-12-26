@@ -50,10 +50,35 @@ pub struct ProxyApp {
 // A scoped bridge supplies the same identity on worker requests and hooks.
 type ScopeMap = HashMap<(String, String), ProxyApp>;
 
+#[derive(Clone, PartialEq, Eq)]
+enum RunBindState {
+    Pending,
+    Binding((String, String)),
+    Bound((String, String)),
+}
+
+struct PendingBaseline {
+    manifest: crate::workspace_observer::WorkspaceManifest,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+struct PendingRunContract {
+    run_id: String,
+    task_id: String,
+    contract_id: String,
+    contract_req: crate::goals::ContractRequest,
+    baseline: Option<PendingBaseline>,
+    payload_hash: String,
+    bind_state: RunBindState,
+}
+
+const MAX_RUN_CONTRACTS: usize = 64;
+
 #[derive(Clone)]
 struct Sessions {
     legacy: ProxyApp,
     scoped: Arc<Mutex<ScopeMap>>,
+    run_contracts: Arc<Mutex<HashMap<String, PendingRunContract>>>,
 }
 
 fn scope_part<'a>(
@@ -294,6 +319,14 @@ impl ProxyApp {
                 post(witness_contracts).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
             )
             .route(
+                "/witness/run-contract",
+                post(witness_run_contract).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/witness/run-bind",
+                post(witness_run_bind).layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+            )
+            .route(
                 "/witness/goals",
                 get(witness_goals_get)
                     .post(witness_goals_post)
@@ -311,6 +344,7 @@ impl ProxyApp {
             .with_state(Sessions {
                 legacy: self.clone(),
                 scoped: Default::default(),
+                run_contracts: Default::default(),
             })
     }
 
@@ -1463,11 +1497,23 @@ async fn witness_diagnose(
     Json(result).into_response()
 }
 
-async fn witness_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse {
+async fn witness_config(
+    State(sessions): State<Sessions>,
+    app: ProxyApp,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     store_meta_header(&app.inner, &headers);
+    let has_run_contract = app
+        .inner
+        .settings
+        .run_id
+        .as_deref()
+        .is_some_and(|rid| lock(&sessions.run_contracts).contains_key(rid));
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
         "acceptance_mode": app.inner.settings.acceptance_mode.to_string(),
+        "run_id": app.inner.settings.run_id,
+        "has_run_contract": has_run_contract,
         "workflow_mode": app.inner.settings.effective_workflow_mode(),
         "automatic_diagnostics": diagnostics_enabled(&app.inner.settings),
         "experimental_review": app.inner.settings.experimental_review,
@@ -2496,6 +2542,7 @@ struct ControlBody {
 }
 
 async fn witness_control(
+    State(sessions): State<Sessions>,
     app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<ControlBody>,
@@ -2530,6 +2577,12 @@ async fn witness_control(
             *lock(&app.inner.advisory) = AdvisoryGate::default();
             if let Some(mut goals) = goals {
                 goals.clear(explicit);
+            }
+            if explicit && !app.inner.session_id.is_empty() {
+                let scope = (app.inner.session_id.clone(), app.inner.agent_id.clone());
+                lock(&sessions.run_contracts).retain(|_, entry| {
+                    !matches!(&entry.bind_state, RunBindState::Bound(owner) if owner == &scope)
+                });
             }
         }
         (
@@ -3015,6 +3068,7 @@ fn orchestrator(app: &ProxyApp, headers: &HeaderMap) -> bool {
 }
 
 async fn witness_events(
+    State(sessions): State<Sessions>,
     app: ProxyApp,
     headers: HeaderMap,
     body: Bytes,
@@ -3031,6 +3085,21 @@ async fn witness_events(
     let Ok(event) = serde_json::from_slice::<crate::ledger::Event>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    {
+        let scope = (app.inner.session_id.as_str(), app.inner.agent_id.as_str());
+        let map = lock(&sessions.run_contracts);
+        let blocked = map.values().any(|entry| {
+            entry.task_id == event.task_id
+                && !matches!(&entry.bind_state, RunBindState::Bound((s, a)) if (s.as_str(), a.as_str()) == scope)
+        });
+        if blocked {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "run_contract_not_bound" })),
+            )
+                .into_response();
+        }
+    }
     let result = tokio::task::spawn_blocking(move || {
         app.inner
             .goals
@@ -3221,6 +3290,363 @@ async fn witness_contracts(
             msg,
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBindRequest {
+    run_id: String,
+}
+
+/// Orchestrator-only registration of a run-scoped pending explicit contract
+/// before any worker session exists. Captures the workspace baseline immediately.
+async fn witness_run_contract(
+    State(sessions): State<Sessions>,
+    app: ProxyApp,
+    headers: HeaderMap,
+    body: Result<Json<crate::goals::RunContractRequest>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    if !orchestrator(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if app.inner.settings.acceptance_mode != AcceptanceMode::EnforceExplicit {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "run_contract_requires_enforce_explicit" })),
+        )
+            .into_response();
+    }
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
+            return (StatusCode::BAD_REQUEST, "invalid run contract fields").into_response()
+        }
+        Err(err) => return err.into_response(),
+    };
+    let (task_id, contract_req, payload_hash) =
+        match crate::goals::validate_run_contract_request(&req) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                return (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                    Json(json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
+    let run_id = req.run_id.clone();
+    let contract_id = contract_req
+        .contract_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::diagnostics::scrub)
+        .unwrap_or_else(|| format!("contract-{task_id}"));
+
+    {
+        let map = lock(&sessions.run_contracts);
+        if let Some(existing) = map.get(&run_id) {
+            if existing.payload_hash == payload_hash {
+                return Json(json!({
+                    "run_id": existing.run_id,
+                    "task_id": existing.task_id,
+                    "contract_id": existing.contract_id,
+                    "contract_revision": 1,
+                    "bound": matches!(existing.bind_state, RunBindState::Bound(_)),
+                }))
+                .into_response();
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "run_contract_conflict" })),
+            )
+                .into_response();
+        }
+        if map.len() >= MAX_RUN_CONTRACTS {
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(json!({ "error": "run_contract_capacity_exhausted" })),
+            )
+                .into_response();
+        }
+    }
+
+    let root = app.inner.settings.workspace_root.clone();
+    let blocked = app.inner.settings.host_policy.blocked_paths.clone();
+    let baseline_res = tokio::task::spawn_blocking(move || {
+        let manifest = crate::workspace_observer::WorkspaceManifest::capture(&root, 0, &blocked);
+        let permit = crate::ledger::reserve_manifest_memory(&manifest)?;
+        Ok::<_, (u16, String)>(PendingBaseline {
+            manifest,
+            _permit: permit,
+        })
+    })
+    .await;
+    let baseline = match baseline_res {
+        Ok(Ok(b)) => b,
+        Ok(Err((code, msg))) => {
+            return (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::INSUFFICIENT_STORAGE),
+                Json(json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let mut map = lock(&sessions.run_contracts);
+    if let Some(existing) = map.get(&run_id) {
+        if existing.payload_hash == payload_hash {
+            return Json(json!({
+                "run_id": existing.run_id,
+                "task_id": existing.task_id,
+                "contract_id": existing.contract_id,
+                "contract_revision": 1,
+                "bound": matches!(existing.bind_state, RunBindState::Bound(_)),
+            }))
+            .into_response();
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "run_contract_conflict" })),
+        )
+            .into_response();
+    }
+    if map.len() >= MAX_RUN_CONTRACTS {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({ "error": "run_contract_capacity_exhausted" })),
+        )
+            .into_response();
+    }
+    map.insert(
+        run_id.clone(),
+        PendingRunContract {
+            run_id: run_id.clone(),
+            task_id: task_id.clone(),
+            contract_id: contract_id.clone(),
+            contract_req,
+            baseline: Some(baseline),
+            payload_hash,
+            bind_state: RunBindState::Pending,
+        },
+    );
+    Json(json!({
+        "run_id": run_id,
+        "task_id": task_id,
+        "contract_id": contract_id,
+        "contract_revision": 1,
+        "bound": false,
+    }))
+    .into_response()
+}
+
+/// Worker-scoped one-shot bind of a pre-registered pending run contract.
+/// Idempotent for the bound `(session_id, agent_id)`; rejects scope theft with 409.
+async fn witness_run_bind(
+    State(sessions): State<Sessions>,
+    app: ProxyApp,
+    headers: HeaderMap,
+    body: Result<Json<RunBindRequest>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    if app.inner.settings.control_token.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    if app.inner.settings.acceptance_mode != AcceptanceMode::EnforceExplicit {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "run_bind_requires_enforce_explicit" })),
+        )
+            .into_response();
+    }
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
+            return (StatusCode::BAD_REQUEST, "invalid run bind fields").into_response()
+        }
+        Err(err) => return err.into_response(),
+    };
+    if crate::config::validate_run_id(&req.run_id).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid run_id" })),
+        )
+            .into_response();
+    }
+    let scope = (app.inner.session_id.clone(), app.inner.agent_id.clone());
+    enum BindClaim {
+        AlreadyBound {
+            run_id: String,
+            task_id: String,
+            contract_id: String,
+        },
+        Claimed {
+            run_id: String,
+            contract_id: String,
+            payload: Box<(crate::goals::ContractRequest, PendingBaseline)>,
+        },
+    }
+    let claim = {
+        let mut map = lock(&sessions.run_contracts);
+        let Some(entry) = map.get_mut(&req.run_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "no_explicit_contract" })),
+            )
+                .into_response();
+        };
+        match &entry.bind_state {
+            RunBindState::Bound(owner) if owner == &scope => BindClaim::AlreadyBound {
+                run_id: entry.run_id.clone(),
+                task_id: entry.task_id.clone(),
+                contract_id: entry.contract_id.clone(),
+            },
+            RunBindState::Binding(owner) if owner == &scope => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "bind_in_progress" })),
+                )
+                    .into_response();
+            }
+            RunBindState::Bound(_) | RunBindState::Binding(_) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "run_id_already_bound" })),
+                )
+                    .into_response();
+            }
+            RunBindState::Pending => {
+                let Some(baseline) = entry.baseline.take() else {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "missing_pending_baseline" })),
+                    )
+                        .into_response();
+                };
+                entry.bind_state = RunBindState::Binding(scope.clone());
+                BindClaim::Claimed {
+                    run_id: entry.run_id.clone(),
+                    contract_id: entry.contract_id.clone(),
+                    payload: Box::new((entry.contract_req.clone(), baseline)),
+                }
+            }
+        }
+    };
+    let (run_id_for_task, contract_id, contract_req, baseline) = match claim {
+        BindClaim::AlreadyBound {
+            run_id,
+            task_id,
+            contract_id,
+        } => {
+            let inner = app.inner.clone();
+            let tid = task_id.clone();
+            let rev = tokio::task::spawn_blocking(move || {
+                inner
+                    .goals
+                    .blocking_lock()
+                    .query_goals(&crate::goals::GoalsRequest {
+                        task_id: Some(tid),
+                        full: false,
+                        since_revision: None,
+                        since_hash: None,
+                    })
+                    .contract_revision
+            })
+            .await
+            .unwrap_or(1);
+            return Json(json!({
+                "run_id": run_id,
+                "task_id": task_id,
+                "contract_id": contract_id,
+                "contract_revision": rev.max(1),
+                "bound": true,
+            }))
+            .into_response();
+        }
+        BindClaim::Claimed {
+            run_id,
+            contract_id,
+            payload,
+        } => {
+            let (contract_req, baseline) = *payload;
+            (run_id, contract_id, contract_req, baseline)
+        }
+    };
+    let inner = app.inner.clone();
+    let run_id_clone = run_id_for_task.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let PendingBaseline { manifest, _permit } = baseline;
+        let res = {
+            // Release the pending baseline permit before Ledger::from_baseline reserves its own.
+            let m = manifest;
+            drop(_permit);
+            let mut goals = inner.goals.blocking_lock();
+            let bind_res = goals.bind_run_contract(
+                &inner.session_id,
+                &run_id_clone,
+                contract_req.clone(),
+                m.clone(),
+            );
+            (bind_res, m)
+        };
+        res
+    })
+    .await;
+    match result {
+        Ok((Ok(goals_resp), _)) => {
+            let mut map = lock(&sessions.run_contracts);
+            if let Some(entry) = map.get_mut(&run_id_for_task) {
+                if matches!(&entry.bind_state, RunBindState::Binding(owner) if owner == &scope) {
+                    entry.bind_state = RunBindState::Bound(scope);
+                }
+            }
+            Json(json!({
+                "run_id": run_id_for_task,
+                "task_id": goals_resp.task_id,
+                "contract_id": contract_id,
+                "contract_revision": goals_resp.contract_revision,
+                "bound": true,
+            }))
+            .into_response()
+        }
+        Ok((Err((code, msg)), manifest)) => {
+            let restored = tokio::task::spawn_blocking(move || {
+                crate::ledger::reserve_manifest_memory(&manifest)
+                    .ok()
+                    .map(|_permit| PendingBaseline { manifest, _permit })
+            })
+            .await
+            .ok()
+            .flatten();
+            let mut map = lock(&sessions.run_contracts);
+            if let Some(entry) = map.get_mut(&run_id_for_task) {
+                if matches!(&entry.bind_state, RunBindState::Binding(owner) if owner == &scope) {
+                    if let Some(b) = restored {
+                        entry.baseline = Some(b);
+                        entry.bind_state = RunBindState::Pending;
+                    } else {
+                        map.remove(&run_id_for_task);
+                    }
+                }
+            }
+            (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                Json(json!({ "error": msg })),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            let mut map = lock(&sessions.run_contracts);
+            if let Some(entry) = map.get_mut(&run_id_for_task) {
+                if matches!(&entry.bind_state, RunBindState::Binding(owner) if owner == &scope) {
+                    map.remove(&run_id_for_task);
+                }
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -3447,6 +3873,8 @@ async fn witness_accept(
 struct ReceiptQuery {
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 /// Orchestrator-only terminal receipt endpoint (worker token -> 403).
@@ -3468,8 +3896,113 @@ async fn witness_receipt_get(
         }
         None => None,
     };
+    let run_id = match query.run_id.as_deref() {
+        Some(raw) => {
+            if crate::config::validate_run_id(raw).is_err() {
+                return (StatusCode::BAD_REQUEST, "invalid run_id").into_response();
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
 
-    let found = if !app.inner.session_id.is_empty() {
+    let found = if let Some(rid) = run_id {
+        let pending_meta = lock(&sessions.run_contracts)
+            .get(&rid)
+            .map(|e| (e.task_id.clone(), e.bind_state.clone()));
+        if let Some((entry_task_id, bind_state)) = pending_meta {
+            if task_id.as_deref().is_some_and(|tid| tid != entry_task_id) {
+                crate::goals::ReceiptLookup::Missing
+            } else if let RunBindState::Bound((s, a)) = bind_state {
+                if !app.inner.session_id.is_empty()
+                    && (app.inner.session_id != s || app.inner.agent_id != a)
+                {
+                    crate::goals::ReceiptLookup::Missing
+                } else {
+                    let target = lock(&sessions.scoped).get(&(s, a)).cloned();
+                    match target {
+                        Some(candidate) => {
+                            let tid = task_id.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                candidate
+                                    .inner
+                                    .goals
+                                    .blocking_lock()
+                                    .get_receipt_for_run(&rid, tid.as_deref())
+                            })
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                            }
+                        }
+                        None => crate::goals::ReceiptLookup::Missing,
+                    }
+                }
+            } else {
+                crate::goals::ReceiptLookup::NotFinalized
+            }
+        } else if !app.inner.session_id.is_empty() {
+            let inner = app.inner.clone();
+            match tokio::task::spawn_blocking(move || {
+                inner
+                    .goals
+                    .blocking_lock()
+                    .get_receipt_for_run(&rid, task_id.as_deref())
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        } else {
+            let mut apps = vec![sessions.legacy.clone()];
+            {
+                let scoped = lock(&sessions.scoped);
+                apps.extend(scoped.values().cloned());
+            }
+            let mut best = crate::goals::ReceiptLookup::Missing;
+            let mut best_seq = 0u64;
+            let mut saw_not_finalized = false;
+            for candidate in apps {
+                let tid = task_id.clone();
+                let rid_c = rid.clone();
+                let res = match tokio::task::spawn_blocking(move || {
+                    candidate
+                        .inner
+                        .goals
+                        .blocking_lock()
+                        .get_receipt_for_run(&rid_c, tid.as_deref())
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+                match &res {
+                    crate::goals::ReceiptLookup::Found(s, _)
+                    | crate::goals::ReceiptLookup::Stale(s) => {
+                        if matches!(
+                            best,
+                            crate::goals::ReceiptLookup::Missing
+                                | crate::goals::ReceiptLookup::NotFinalized
+                        ) || *s > best_seq
+                        {
+                            best_seq = *s;
+                            best = res;
+                        }
+                    }
+                    crate::goals::ReceiptLookup::NotFinalized => saw_not_finalized = true,
+                    crate::goals::ReceiptLookup::Missing => {}
+                }
+            }
+            if matches!(best, crate::goals::ReceiptLookup::Missing) && saw_not_finalized {
+                crate::goals::ReceiptLookup::NotFinalized
+            } else {
+                best
+            }
+        }
+    } else if !app.inner.session_id.is_empty() {
         let inner = app.inner.clone();
         match tokio::task::spawn_blocking(move || {
             inner.goals.blocking_lock().get_receipt(task_id.as_deref())
@@ -3487,6 +4020,7 @@ async fn witness_receipt_get(
         }
         let mut best = crate::goals::ReceiptLookup::Missing;
         let mut best_seq = 0u64;
+        let mut saw_not_finalized = false;
         for candidate in apps {
             let tid = task_id.clone();
             let res = match tokio::task::spawn_blocking(move || {
@@ -3501,19 +4035,28 @@ async fn witness_receipt_get(
                 Ok(res) => res,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
-            let seq = match &res {
+            match &res {
                 crate::goals::ReceiptLookup::Found(s, _)
-                | crate::goals::ReceiptLookup::Stale(s) => Some(*s),
-                crate::goals::ReceiptLookup::Missing => None,
-            };
-            if let Some(s) = seq {
-                if matches!(best, crate::goals::ReceiptLookup::Missing) || s > best_seq {
-                    best_seq = s;
-                    best = res;
+                | crate::goals::ReceiptLookup::Stale(s) => {
+                    if matches!(
+                        best,
+                        crate::goals::ReceiptLookup::Missing
+                            | crate::goals::ReceiptLookup::NotFinalized
+                    ) || *s > best_seq
+                    {
+                        best_seq = *s;
+                        best = res;
+                    }
                 }
+                crate::goals::ReceiptLookup::NotFinalized => saw_not_finalized = true,
+                crate::goals::ReceiptLookup::Missing => {}
             }
         }
-        best
+        if matches!(best, crate::goals::ReceiptLookup::Missing) && saw_not_finalized {
+            crate::goals::ReceiptLookup::NotFinalized
+        } else {
+            best
+        }
     };
 
     match found {
@@ -3523,9 +4066,14 @@ async fn witness_receipt_get(
             Json(json!({ "error": "receipt_stale" })),
         )
             .into_response(),
+        crate::goals::ReceiptLookup::NotFinalized => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_finalized" })),
+        )
+            .into_response(),
         crate::goals::ReceiptLookup::Missing => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "no_explicit_receipt" })),
+            Json(json!({ "error": "no_explicit_contract" })),
         )
             .into_response(),
     }

@@ -270,7 +270,7 @@ function snapshot(task) {
   if (task.off === true) return { off: true };
   const { goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
     phase, classification, planStatus, course, finished, progress, turn, pendingWriter,
-    untrackedWriter } = task;
+    untrackedWriter, pinnedTaskId, runId, explicitBound } = task;
   const continuations = Number.isSafeInteger(task.continuations) ? Math.max(0, Math.min(task.continuations, 8)) : 0;
   const limitation = typeof task.limitation === "string" && task.limitation.trim()
     ? clipBytes(task.limitation, 512) : null;
@@ -293,6 +293,9 @@ function snapshot(task) {
   return { ...history, goal, partial, requirements, plan, workerPlan, revision, seq, sourceRevision,
     phase, classification, planStatus, course, finished, progress, turn, pendingWriter,
     ...(untrackedWriter === true ? { untrackedWriter: true } : {}),
+    ...(typeof pinnedTaskId === "string" && pinnedTaskId ? { pinnedTaskId } : {}),
+    ...(typeof runId === "string" && runId ? { runId } : {}),
+    ...(explicitBound === true ? { explicitBound: true } : {}),
     pendingWriters, historicalCount, continuations, limitation, requirementSpecs, outcome };
 }
 
@@ -316,6 +319,9 @@ function valid(task) {
           spec.members.every(member => typeof member === "string" && bounded(member, 1600))))))) &&
     (task.pendingWriter == null || typeof task.pendingWriter === "boolean") &&
     (task.untrackedWriter == null || typeof task.untrackedWriter === "boolean") &&
+    (task.pinnedTaskId == null || bounded(task.pinnedTaskId, 128)) &&
+    (task.runId == null || bounded(task.runId, 128)) &&
+    (task.explicitBound == null || typeof task.explicitBound === "boolean") &&
     (task.pendingWriters == null || (Array.isArray(task.pendingWriters) &&
       task.pendingWriters.length <= 64 && task.pendingWriters.every(id => typeof id === "string" && id.length <= 128))) &&
     [task.phase, task.classification, task.planStatus, task.course, task.outcome?.status]

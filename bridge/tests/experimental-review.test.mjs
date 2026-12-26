@@ -61,7 +61,7 @@ async function experimentalFixture(t, respond, flags = {}) {
   apply(ctx, {
     baseURL: "http://127.0.0.1:9999", controlToken: "fixture",
     verificationReminders: false,
-    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
+    metadata: { bridge_version: "0.4.1", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = (text, number = 1, subject = worker, turn = 1) => {

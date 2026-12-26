@@ -496,9 +496,13 @@ def run_tests(root):
               and receipt_data.get("acceptance_mode") == "enforce_explicit",
               repr((receipt_exists, receipt_mode, receipt_data)))
         check("receipt path and acceptance env stripped from worker",
-              not any("RECEIPT" in name or "ACCEPTANCE_MODE" in name for name in env)
+              "DSH_WITNESS_RECEIPT_FILE" not in env
+              and "DSH_WITNESS_ACCEPTANCE_MODE" not in env
+              and "DSH_WITNESS_CONTRACT_FILE" not in env
+              and env.get("DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE") == "enforce_explicit"
               and str(receipt_path) not in repr(env)
-              and not (base / "unused-env-receipt.json").exists())
+              and not (base / "unused-env-receipt.json").exists(),
+              repr({k: v for k, v in env.items() if "WITNESS" in k or "RECEIPT" in k}))
         bad_mode = run_launcher(home, ["--profile", "headless", "--acceptance-mode", "invalid", "probe"])
         check("launcher rejects invalid --acceptance-mode",
               bad_mode.returncode != 0 and "acceptance-mode" in bad_mode.stderr)
@@ -513,7 +517,7 @@ def run_tests(root):
             DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
         )
         check("launcher refuses symlinked receipt parent directory",
-              sym_res.returncode == 0 and "symlink" in sym_res.stderr and not (real_parent / "out.json").exists(),
+              sym_res.returncode != 0 and "symlink" in sym_res.stderr and not (real_parent / "out.json").exists(),
               sym_res.stderr[-400:])
 
         result = run_launcher(home, ["tui", "--inherit-home", "probe"])
@@ -600,6 +604,608 @@ def run_tests(root):
               launcher_ns["read_revision_file"](rev_file) is None)
         rev_file.unlink()
         real_rev.unlink()
+
+        # Pass 2: --contract-file validation, rejection before spawning dsh, and
+        # self-contained launcher -> proxy -> real witness-bridge.mjs -> receipt E2E.
+        ws = base / "e2e-workspace"
+        ws.mkdir(mode=0o700)
+        (ws / "ok.test.js").write_text("require('node:test')('ok', () => {});\n")
+        contract_path = base / "contract.json"
+        contract_path.write_text(json.dumps({
+            "contract_id": "ci-contract",
+            "task_mode": "fix",
+            "obligations": [{
+                "id": "node-tests",
+                "origin": "user",
+                "blocking": True,
+                "phase": "any",
+                "kind": {
+                    "type": "check_pass",
+                    "verifier_kind": "test",
+                    "required_scope": "full",
+                    "require_non_zero_tests": True,
+                },
+            }],
+        }))
+        e2e_receipt = base / "e2e-receipt.json"
+        # Mismatched mode rejected before spawning dsh.
+        for bad_m in ("off", "shadow"):
+            bad_res = run_launcher(
+                home,
+                ["--profile", "headless", "--acceptance-mode", bad_m, "--contract-file", str(contract_path), "--receipt-file", str(e2e_receipt), "probe"],
+                DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+            )
+            bad_rcpt = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+            check(f"contract-file rejects --acceptance-mode {bad_m}",
+                  bad_res.returncode != 0 and bad_rcpt.get("status") == "invalid_contract",
+                  bad_res.stderr + repr(bad_rcpt))
+
+        # Symlink, oversized, and invalid JSON contract files rejected before spawning dsh.
+        sym_contract = base / "contract.link"
+        sym_contract.symlink_to(contract_path)
+        sym_c_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(sym_contract), "--receipt-file", str(e2e_receipt), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("contract-file rejects symlink target",
+              sym_c_res.returncode != 0 and "symlink" in sym_c_res.stderr,
+              sym_c_res.stderr[-300:])
+
+        big_contract = base / "big-contract.json"
+        big_contract.write_text("{" + " " * (65 * 1024) + "}")
+        big_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(big_contract), "--receipt-file", str(e2e_receipt), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("contract-file rejects oversized file",
+              big_res.returncode != 0 and "exceeds" in big_res.stderr,
+              big_res.stderr[-300:])
+
+        bad_json = base / "bad.json"
+        bad_json.write_text("{not-json")
+        bad_j_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(bad_json), "--receipt-file", str(e2e_receipt), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("contract-file rejects invalid JSON",
+              bad_j_res.returncode != 0 and "JSON" in bad_j_res.stderr,
+              bad_j_res.stderr[-300:])
+
+        # Invalid contract schema rejected by proxy before spawning dsh (writes error receipt).
+        bad_schema = base / "bad-schema.json"
+        bad_schema.write_text(json.dumps({"contract_id": "bad", "task_mode": "fix", "obligations": []}))
+        marker_file = base / "dsh-spawned"
+        dsh_bin = home / ".local/bin/dsh"
+        orig_dsh = dsh_bin.read_text()
+        mock_mjs = base / "mock-dsh.mjs"
+        mock_mjs.write_text(f"""import {{ spawn }} from "node:child_process";
+import {{ readFileSync, writeFileSync }} from "node:fs";
+
+const args = process.argv.slice(2);
+const task = args[args.length - 1];
+if (task === "spawn-marker") {{
+  writeFileSync({json.dumps(str(marker_file))}, "spawned");
+  process.exit(0);
+}}
+const envOut = Object.entries(process.env).map(([k, v]) => `${{k}}=${{v}}`).join("\\n") + "\\n";
+writeFileSync(process.env.RECORD_FILE, envOut);
+const patchIdx = args.indexOf("--patch");
+const patches = JSON.parse(readFileSync(args[patchIdx + 1], "utf8"));
+const bridgeRow = patches.flatMap((p) => p.insert || []).find((i) => i.id === "witness-bridge");
+const bridge = await import(bridgeRow.name);
+const hooks = new Map();
+const tools = new Map();
+const services = {{
+  sandboxPolicy: {{ resolve: () => ({{ mode: "workspace-write", workspaceRoot: process.cwd() }}) }},
+  sandbox: {{ confine: (argv) => argv }},
+  subprocess: {{
+    spawn(opts) {{
+      const child = spawn(opts.argv[0], opts.argv.slice(1), {{ cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] }});
+      const done = new Promise((resolve, reject) => {{
+        child.once("error", reject);
+        child.once("exit", (code, signal) => resolve({{ exitCode: code, signal }}));
+      }});
+      done.catch(() => {{}});
+      return {{
+        stdout: child.stdout,
+        stderr: child.stderr,
+        done,
+        terminate() {{ try {{ child.kill("SIGTERM"); }} catch {{}} }},
+        waitForExit() {{ return done; }},
+      }};
+    }},
+  }},
+}};
+const ctx = {{
+  get(name) {{ return services[name]; }},
+  tools: {{
+    guard() {{}},
+    register(def) {{ tools.set(def.name, def); return () => tools.delete(def.name); }},
+  }},
+  commands: {{ register() {{}} }},
+  on(event, fn) {{ hooks.set(event, fn); }},
+}};
+const origFetch = globalThis.fetch;
+let dropEvents = false;
+let dropEventsRemaining = 0;
+let dropAccept = false;
+const pendingFetches = [];
+globalThis.fetch = (url, init) => {{
+  const path = typeof url === "string" ? new URL(url).pathname : "";
+  if ((dropEvents || dropEventsRemaining > 0) && path === "/witness/events") {{
+    if (dropEventsRemaining > 0) dropEventsRemaining -= 1;
+    return Promise.resolve(new Response("unavailable", {{ status: 503 }}));
+  }}
+  if (dropAccept && path === "/witness/accept") {{
+    return Promise.resolve(new Response("unavailable", {{ status: 503 }}));
+  }}
+  const p = origFetch(url, init);
+  pendingFetches.push(p);
+  return p;
+}};
+bridge.apply(ctx, bridgeRow.config);
+const agent = {{ id: "ci-agent", session: {{ id: "ci-agent" }}, steered: [], steer(m) {{ this.steered.push(m); }} }};
+if (task === "unfinalized-e2e") {{
+  await hooks.get("agent/pre-step")({{ agent, messages: [{{ source: {{ kind: "user" }}, content: "Do not accept" }}], step: 1, turn: 1 }}, () => ({{ kind: "enter", messages: [] }}));
+  process.exit(0);
+}}
+await hooks.get("agent/pre-step")({{ agent, messages: [{{ source: {{ kind: "user" }}, content: task === "continue" ? "continue" : "Run tests" }}], step: 1, turn: 1 }}, () => ({{ kind: "enter", messages: [] }}));
+const runCheck = tools.get("run_check");
+const checkArgs = {{ program: "node", args: ["--test"], workdir: process.cwd() }};
+const exec = {{ callId: "ci-call-1", name: "run_check", arguments: checkArgs, agent, session: agent.session, workingDirectory: process.cwd() }};
+await hooks.get("tools/pre-execute")(exec, () => Promise.resolve({{ kind: "allow" }}));
+const res = await hooks.get("tools/execute")(exec, () => runCheck.execute(checkArgs, exec));
+const toolResult = {{ status: "completed", value: res }};
+await hooks.get("tools/result")(exec, toolResult);
+await hooks.get("tools/post-execute")(exec, toolResult, () => Promise.resolve({{}}));
+await hooks.get("agent/turn-stopping")({{ agent }});
+if (task === "turn503-abort-e2e") {{
+  dropEvents = true;
+  const step2 = await hooks.get("agent/pre-step")({{ agent, messages: [{{ source: {{ kind: "user" }}, content: "Second turn after accept" }}], step: 1, turn: 2 }}, () => ({{ kind: "enter", messages: [] }}));
+  if (step2?.kind !== "reject" || step2?.reason !== "turn_start_unavailable") {{
+    process.stderr.write(`expected turn_start_unavailable reject, got ${{JSON.stringify(step2)}}\\n`);
+    process.exit(9);
+  }}
+  process.exit(0);
+}}
+if (task === "turn503-recover-e2e") {{
+  dropEventsRemaining = 2;
+  const failArgs = {{ program: "node", args: ["--test", "--test-name-pattern=no-such-test"], workdir: process.cwd() }};
+  const exec2 = {{ callId: "ci-call-2", name: "run_check", arguments: failArgs, agent, session: agent.session, workingDirectory: process.cwd() }};
+  await hooks.get("tools/pre-execute")(exec2, () => Promise.resolve({{ kind: "allow" }}));
+  const res2 = await hooks.get("tools/execute")(exec2, () => runCheck.execute(failArgs, exec2));
+  const toolResult2 = {{ status: "completed", value: res2 }};
+  await hooks.get("tools/result")(exec2, toolResult2);
+  await hooks.get("tools/post-execute")(exec2, toolResult2, () => Promise.resolve({{}}));
+  const step2 = await hooks.get("agent/pre-step")({{ agent, messages: [{{ source: {{ kind: "user" }}, content: "Recovered turn" }}], step: 1, turn: 2 }}, () => ({{ kind: "enter", messages: [] }}));
+  if (step2?.kind !== "enter") {{
+    process.stderr.write(`expected recovered turn enter, got ${{JSON.stringify(step2)}}\\n`);
+    process.exit(9);
+  }}
+  await hooks.get("agent/turn-stopping")({{ agent }});
+  await Promise.allSettled(pendingFetches);
+  process.exit(0);
+}}
+if (task === "rerun503-e2e") {{
+  dropEvents = true;
+  dropAccept = true;
+  const failArgs = {{ program: "node", args: ["--test", "--test-name-pattern=no-such-test"], workdir: process.cwd() }};
+  const exec2 = {{ callId: "ci-call-2", name: "run_check", arguments: failArgs, agent, session: agent.session, workingDirectory: process.cwd() }};
+  await hooks.get("tools/pre-execute")(exec2, () => Promise.resolve({{ kind: "allow" }}));
+  const res2 = await hooks.get("tools/execute")(exec2, () => runCheck.execute(failArgs, exec2));
+  const toolResult2 = {{ status: "completed", value: res2 }};
+  await hooks.get("tools/result")(exec2, toolResult2);
+  await hooks.get("tools/post-execute")(exec2, toolResult2, () => Promise.resolve({{}}));
+  await hooks.get("agent/turn-stopping")({{ agent }});
+  await Promise.allSettled(pendingFetches);
+  await new Promise((r) => setImmediate(r));
+  process.exit(0);
+}}
+if (task === "resume-abort-e2e") {{
+  await hooks.get("agent/disposed")({{ agent }});
+  const resumed = {{ id: "ci-agent", session: {{ id: "ci-agent" }}, steered: [], steer(m) {{ this.steered.push(m); }} }};
+  const step2 = await hooks.get("agent/pre-step")({{ agent: resumed, messages: [{{ source: {{ kind: "user" }}, content: "continue" }}], step: 1, turn: 2 }}, () => ({{ kind: "enter", messages: [] }}));
+  if (step2?.kind !== "enter") {{
+    process.stderr.write(`expected resumed enter, got ${{JSON.stringify(step2)}}\\n`);
+    process.exit(9);
+  }}
+  process.exit(0);
+}}
+if (task === "resume-inject-new-turn-e2e") {{
+  await hooks.get("agent/disposed")({{ agent }});
+  const resumed = {{ id: "ci-agent", session: {{ id: "ci-agent" }}, steered: [], steer(m) {{ this.steered.push(m); }} }};
+  const step2 = await hooks.get("agent/pre-step")({{ agent: resumed, messages: [], step: 1, turn: 2 }}, () => ({{ kind: "enter", messages: [{{ source: {{ kind: "user" }}, content: "continue" }}] }}));
+  if (step2?.kind !== "enter") {{
+    process.stderr.write(`expected inject new-turn resume enter, got ${{JSON.stringify(step2)}}\\n`);
+    process.exit(9);
+  }}
+  process.exit(0);
+}}
+if (task === "resume-inject-503-e2e") {{
+  await hooks.get("agent/disposed")({{ agent }});
+  dropEvents = true;
+  const resumed = {{ id: "ci-agent", session: {{ id: "ci-agent" }}, steered: [], steer(m) {{ this.steered.push(m); }} }};
+  const step2 = await hooks.get("agent/pre-step")({{ agent: resumed, messages: [], step: 1, turn: 1 }}, () => ({{ kind: "enter", messages: [{{ source: {{ kind: "user" }}, content: "continue" }}] }}));
+  if (step2?.kind !== "reject" || step2?.reason !== "turn_start_unavailable") {{
+    process.stderr.write(`expected inject resume reject, got ${{JSON.stringify(step2)}}\\n`);
+    process.exit(9);
+  }}
+  process.exit(0);
+}}
+if (task === "stale-e2e") {{
+  writeFileSync("ok.test.js", "require('node:test')('mutated', () => {{}});\\n");
+  process.exit(0);
+}}
+process.exit(task === "exit-42-e2e" ? 42 : 0);
+""")
+        dsh_bin.write_text(f"""#!/bin/sh
+exec node {json.dumps(str(mock_mjs))} "$@"
+""")
+        dsh_bin.chmod(0o755)
+        bad_schema_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(bad_schema), "--receipt-file", str(e2e_receipt), "spawn-marker"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        bad_schema_rcpt = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("proxy-rejected contract aborts before spawning dsh",
+              bad_schema_res.returncode != 0
+              and not marker_file.exists()
+              and bad_schema_rcpt.get("status") == "contract_registration_failed",
+              bad_schema_res.stderr + repr(bad_schema_rcpt))
+
+        # Full launcher -> proxy -> real witness-bridge.mjs -> run-bind -> run_check -> accept -> receipt E2E.
+        e2e_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "exit-42-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+                "DSH_WITNESS_CONTRACT_FILE": str(base / "unused-env-contract.json"),
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        e2e_env = read_env(record)
+        e2e_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("CI contract-file E2E accepts, scopes run_id, and preserves exit code",
+              e2e_res.returncode == 42
+              and e2e_receipt.is_file()
+              and stat.S_IMODE(e2e_receipt.stat().st_mode) == 0o600
+              and e2e_data.get("status") == "accepted"
+              and e2e_data.get("contract_id") == "ci-contract"
+              and e2e_data.get("enforced") is True
+              and e2e_data.get("run_id") == e2e_env.get("DSH_WITNESS_RUN_ID")
+              and e2e_env.get("DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE") == "enforce_explicit"
+              and "DSH_WITNESS_CONTRACT_FILE" not in e2e_env
+              and "DSH_WITNESS_ORCHESTRATOR_TOKEN" not in e2e_env,
+              e2e_res.stderr[-600:] + repr(e2e_data))
+
+        # Bound but unfinalized run -> status: not_finalized (no stale previous receipt retained).
+        unf_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "unfinalized-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        unf_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("unfinalized run overwrites receipt with not_finalized",
+              unf_res.returncode == 0
+              and unf_data.get("status") == "not_finalized"
+              and unf_data.get("run_id") != e2e_data.get("run_id"),
+              unf_res.stderr[-600:] + repr(unf_data))
+
+        # Workspace mutated after acceptance -> status: receipt_stale.
+        stale_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "stale-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        stale_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("post-accept drift yields receipt_stale",
+              stale_res.returncode == 0 and stale_data.get("status") == "receipt_stale",
+              stale_res.stderr[-600:] + repr(stale_data))
+
+        # --contract-file with --check rejected.
+        chk_c = run_launcher(
+            home,
+            ["--contract-file", str(contract_path), "--check"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("contract-file rejects --check",
+              chk_c.returncode != 0 and "--check" in chk_c.stderr,
+              chk_c.stderr[-300:])
+
+        # Symlinked contract parent directory rejected.
+        real_cdir = base / "real-contracts"
+        real_cdir.mkdir(mode=0o700)
+        (real_cdir / "c.json").write_text(contract_path.read_text())
+        sym_cdir = base / "sym-contracts"
+        sym_cdir.symlink_to(real_cdir)
+        sym_cd_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(sym_cdir / "c.json"), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("contract-file rejects symlinked parent directory",
+              sym_cd_res.returncode != 0 and "symlink" in sym_cd_res.stderr,
+              sym_cd_res.stderr[-300:])
+
+        # Group-writable receipt directory inside workspace refused.
+        unsafe_dir = ws / "public-receipts"
+        unsafe_dir.mkdir()
+        unsafe_dir.chmod(0o775)
+        unsafe_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(unsafe_dir / "out.json"), "exit-42-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        check("unsafe group-writable receipt dir inside workspace refused",
+              unsafe_res.returncode != 0 and "unsafe" in unsafe_res.stderr and not (unsafe_dir / "out.json").exists(),
+              unsafe_res.stderr[-400:])
+
+        # --contract-file and --receipt-file pointing to same path (or hardlink) rejected without clobbering contract.
+        orig_contract_bytes = contract_path.read_bytes()
+        same_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(contract_path), "--receipt-file", str(contract_path), "spawn-marker"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("same contract and receipt path rejected without clobbering",
+              same_res.returncode != 0
+              and "same file" in same_res.stderr
+              and not marker_file.exists()
+              and contract_path.read_bytes() == orig_contract_bytes,
+              same_res.stderr[-300:])
+
+        hard_receipt = base / "contract-hardlink.json"
+        os.link(contract_path, hard_receipt)
+        hard_res = run_launcher(
+            home,
+            ["--profile", "headless", "--contract-file", str(contract_path), "--receipt-file", str(hard_receipt), "spawn-marker"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("hardlinked contract and receipt path rejected without clobbering",
+              hard_res.returncode != 0
+              and "alias" in hard_res.stderr
+              and not marker_file.exists()
+              and contract_path.read_bytes() == orig_contract_bytes,
+              hard_res.stderr[-300:])
+        hard_receipt.unlink()
+
+        # Checkpointed prior run + "continue" with a new --contract-file still calls /witness/run-bind and accepts.
+        cont_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "continue"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        cont_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("continue after prior checkpoint still binds new run_id",
+              cont_res.returncode == 0
+              and cont_data.get("status") == "accepted"
+              and cont_data.get("run_id") != stale_data.get("run_id"),
+              cont_res.stderr[-600:] + repr(cont_data))
+
+        # HTTP 503 connectivity-loss regressions against real witness-proxy + bridge + launcher:
+        # 1) turn_started lost and turn aborted after turn 1 accepted -> infrastructure_error (never accepted).
+        t503_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "turn503-abort-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        t503_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("turn_started 503 abort rejects turn and emits infrastructure_error",
+              t503_res.returncode == 0
+              and t503_data.get("status") == "infrastructure_error"
+              and t503_data.get("error") == "turn_start_unavailable",
+              t503_res.stderr[-600:] + repr(t503_data))
+
+        # 2) event lost, then connection recovers and turn_started delivers history_lost -> incomplete preserved.
+        rec_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "turn503-recover-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        rec_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("recovered turn_started with history_lost preserves incomplete verdict",
+              rec_res.returncode == 0
+              and rec_data.get("status") == "incomplete",
+              rec_res.stderr[-600:] + repr(rec_data))
+
+        # 3) failed rerun while /witness/events and /witness/accept return 503 -> infrastructure_error (never accepted).
+        rr_res = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "rerun503-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        rr_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("failed rerun with events+accept 503 emits infrastructure_error",
+              rr_res.returncode == 0
+              and rr_data.get("status") == "infrastructure_error"
+              and rr_data.get("error") in ("event_delivery_failed", "accept_unavailable"),
+              rr_res.stderr[-600:] + repr(rr_data))
+
+        # Resumed session via continue after agent/disposed and exit before turn-stopping -> not_finalized (never stale accepted).
+        res_abort = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "resume-abort-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        res_abort_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("resumed continue exiting before turn-stopping yields not_finalized",
+              res_abort.returncode == 0 and res_abort_data.get("status") == "not_finalized",
+              res_abort.stderr[-600:] + repr(res_abort_data))
+
+        # Resumed session via inject() continue with a changed turn number exiting before turn-stopping -> not_finalized.
+        res_inj_nt = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "resume-inject-new-turn-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        res_inj_nt_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("resumed inject() continue on changed turn exiting early yields not_finalized",
+              res_inj_nt.returncode == 0 and res_inj_nt_data.get("status") == "not_finalized",
+              res_inj_nt.stderr[-600:] + repr(res_inj_nt_data))
+
+        # Resumed session via inject() continue while /witness/events returns 503 -> infrastructure_error.
+        res_inj = subprocess.run(
+            [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER),
+             "--profile", "headless", "--contract-file", str(contract_path),
+             "--receipt-file", str(e2e_receipt), "resume-inject-503-e2e"],
+            cwd=ws,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RECORD_FILE": os.environ["RECORD_FILE"],
+                "DSH_WITNESS_ORCHESTRATOR_TOKEN": "a" * 64,
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        res_inj_data = json.loads(e2e_receipt.read_text()) if e2e_receipt.is_file() else {}
+        check("resumed inject() continue on events 503 rejects and emits infrastructure_error",
+              res_inj.returncode == 0
+              and res_inj_data.get("status") == "infrastructure_error"
+              and res_inj_data.get("error") == "turn_start_unavailable",
+              res_inj.stderr[-600:] + repr(res_inj_data))
+
+        # read_bridge_fault fails closed on corrupt, mismatched run_id, missing (when required), and symlinked status files.
+        ok_status = base / "ok-status.json"
+        ok_status.write_text(json.dumps({"status": "ok", "run_id": "run-a"}))
+        ok_status.chmod(0o600)
+        check("read_bridge_fault accepts ok marker with matching run_id",
+              launcher_ns["read_bridge_fault"](ok_status, "run-a", require_status_file=True) is None)
+        check("read_bridge_fault rejects ok marker with mismatched run_id",
+              launcher_ns["read_bridge_fault"](ok_status, "run-b", require_status_file=True) == "invalid_bridge_status")
+        ok_no_rid = base / "ok-no-rid.json"
+        ok_no_rid.write_text(json.dumps({"status": "ok"}))
+        ok_no_rid.chmod(0o600)
+        check("read_bridge_fault rejects ok marker missing run_id when required",
+              launcher_ns["read_bridge_fault"](ok_no_rid, "run-a", require_status_file=True) == "invalid_bridge_status")
+        check("read_bridge_fault fails closed on missing required status file",
+              launcher_ns["read_bridge_fault"](base / "absent-status.json", "run-a", require_status_file=True) == "missing_bridge_status")
+        check("read_bridge_fault allows missing optional status file",
+              launcher_ns["read_bridge_fault"](base / "absent-status.json", "run-a", require_status_file=False) is None)
+        corrupt_status = base / "corrupt-status.json"
+        corrupt_status.write_text("{bad")
+        corrupt_status.chmod(0o600)
+        check("read_bridge_fault fails closed on corrupt JSON",
+              launcher_ns["read_bridge_fault"](corrupt_status, "run-a") == "invalid_bridge_status")
+        mismatch_status = base / "mismatch-status.json"
+        mismatch_status.write_text(json.dumps({"status": "infrastructure_error", "error": "x", "run_id": "run-b"}))
+        mismatch_status.chmod(0o600)
+        check("read_bridge_fault fails closed on mismatched run_id",
+              launcher_ns["read_bridge_fault"](mismatch_status, "run-a") == "invalid_bridge_status")
+        sym_status = base / "sym-status.json"
+        sym_status.symlink_to(mismatch_status)
+        check("read_bridge_fault fails closed on symlinked status file",
+              launcher_ns["read_bridge_fault"](sym_status, "run-b") == "invalid_bridge_status")
+
+        # Mid-run receipt write failure (directory swapped to non-writable during run) returns non-zero exit code.
+        ro_dir = base / "ro-receipts"
+        ro_dir.mkdir(mode=0o700)
+        ro_receipt = ro_dir / "out.json"
+        ro_receipt.write_text('{"status":"accepted"}\n')
+        ro_receipt.chmod(0o600)
+        dsh_ro_mjs = base / "mock-ro-dsh.mjs"
+        dsh_ro_mjs.write_text(f"""import {{ chmodSync }} from "node:fs";
+chmodSync({json.dumps(str(ro_dir))}, 0o500);
+process.exit(0);
+""")
+        dsh_bin.write_text(f"""#!/bin/sh
+exec node {json.dumps(str(dsh_ro_mjs))} "$@"
+""")
+        dsh_bin.chmod(0o755)
+        ro_res = run_launcher(
+            home,
+            ["--profile", "headless", "--receipt-file", str(ro_receipt), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        # Note: if running as root, chmod 0500 may still be writable; skip assertion only in that case.
+        if os.geteuid() != 0:
+            check("mid-run receipt write failure returns non-zero exit code",
+                  ro_res.returncode == 1 and "receipt write failed" in ro_res.stderr,
+                  ro_res.stderr[-400:])
+        ro_dir.chmod(0o700)
+
+        dsh_bin.write_text(orig_dsh)
+        dsh_bin.chmod(0o755)
 
     server.shutdown()
     print("failures:", failures if failures else "none")

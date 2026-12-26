@@ -5,6 +5,84 @@ launcher are recorded here. Versions follow semantic versioning.
 `scripts/opencode-review` has an independent interface version and is not
 coupled to this number.
 
+## [0.4.1] - 2026-12-26
+
+### Added
+
+- Launcher `--contract-file <path>` (`DSH_WITNESS_CONTRACT_FILE`, stripped from
+  the `dsh` child environment) with pre-start validation (non-symlink regular
+  file, `<= 64 KiB`, valid JSON object; rejects `off`/`shadow` and defaults
+  omitted mode to `enforce_explicit`), per-run `run_id` (`secrets.token_hex(16)`),
+  and pre-launch registration via `POST /witness/run-contract` before spawning
+  `dsh`.
+- Server-side pending run contracts (`POST /witness/run-contract`,
+  orchestrator-only, baseline `WorkspaceManifest` captured before `dsh` starts)
+  and one-shot worker binding (`POST /witness/run-bind`, idempotent for the
+  first `(session_id, agent_id)` scope and rejecting scope theft with `409`),
+  plus `--run-id` / `DSH_WITNESS_RUN_ID` and `has_run_contract` on
+  `GET /witness/config`.
+- Run-scoped `GET /witness/receipt?run_id=<id>` with `run_id` stamped on
+  `AcceptanceReceipt` and distinct failure responses:
+  `404 {"error":"no_explicit_contract"}`, `404 {"error":"not_finalized"}`, and
+  `409 {"error":"receipt_stale"}`.
+- Self-contained CI integration coverage in `scripts/witness-launcher-test.py`
+  exercising `--contract-file` -> `witness-proxy` -> real `witness-bridge.mjs`
+  -> `/witness/run-bind` -> `run_check` -> `/witness/accept` -> `0600` receipt
+  without requiring an external `dsh` binary, and simplified
+  `scripts/witness-enforce-probe.py` to use `--contract-file` directly.
+
+### Changed
+
+- Pinned `task_id` across steering, clarifications, and new turns whenever a
+  server-registered explicit run contract is active (`pinnedTaskId` preserved in
+  bridge checkpoints and never re-derived from `goal + turn`), disabled
+  bridge-local reminder steers from short-circuiting `turn-stopping` before
+  `POST /witness/accept`, and passed `DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE` /
+  `DSH_WITNESS_RUN_ID` so `/witness/config` failures, mode mismatches, or
+  `/witness/run-bind` errors fail closed without degrading to `shadow`.
+- Hardened `write_receipt_atomic` in `scripts/dsh-witness-launcher.py` with
+  directory-fd anchoring (`O_DIRECTORY | O_NOFOLLOW`), `0600` temp creation,
+  `fsync` on both file and parent directory, unsafe workspace-target checks, and
+  explicit error receipt statuses (`invalid_contract`,
+  `contract_registration_failed`, `no_explicit_contract`, `not_finalized`,
+  `receipt_stale`, `infrastructure_error`).
+- Enforced `0600` non-symlink regular-file checks on standalone
+  `DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE` on Unix in `src/config.rs`.
+- Pinned Node.js 22 and Python 3.12 before `cargo test` in
+  `.github/workflows/ci.yml`, validated strict SemVer before `rm -rf` and
+  honored `CARGO_TARGET_DIR` in `scripts/package-release.sh`, guarded early-exit
+  `log.seek(0)` when `log is None` in `scripts/dsh-witness-launcher.py`, and
+  bound the launcher test mock server directly to port `0`.
+- Bumped `witness-proxy`, `witness-core`, and `BRIDGE_VERSION` to `0.4.1`.
+
+### Fixed
+
+- Separated preview accept calls (`consume_continuation: false`) from terminal
+  receipt commits, invalidated `latest_receipt` on subsequent ledger/contract/reset
+  or finalization attempts, allocated `receipt_seq` only on atomic final receipt
+  commit, and verified freshness against live on-disk workspace digests on
+  `GET /witness/receipt`.
+- Preserved monotonic server `start_seq` on checks so concurrent or
+  mixed-sequence `Pass` results never mask `Fail`, decoupled `zero_tests` from
+  `Freshness::Unknown`, and propagated unverified `Assumption`s through
+  `LogFact.source_goal_id` chains (blocking and non-blocking dependents).
+- Pinned canonical check invocations at `check_started`, cross-checked and
+  re-classified `check_finished` server-side (rejecting client-supplied
+  `spec_id` with `409`), tightened `CheckMatcher` canonical selector and filter
+  validation (allowing `python -m pytest` and benign display flags), and
+  rejected `Baseline`/`PreEdit` explicit `SemanticReview` obligations (`400`).
+- Enforced `host_policy.blocked_paths` before stat/open/read/diff in
+  `WorkspaceObserver` and semantic payloads, excluded `.git` directories at any
+  depth while keeping `target` excluded only at workspace root (`src/target/`
+  remains tracked), preserved `untrackedWriter` state across checkpoints, and
+  prevented `unknown check_id` errors on `read_check_log` from triggering
+  `history_lost`.
+- Restricted `verified_evidence.checks` to surviving `CheckPass`/`CheckExpectFail`
+  evidence, separated `untrusted_report_text` from judge evidence digests, failed
+  closed to `Inconclusive` when `diff_truncated == true`, tracked monotonic
+  `task_instance_id` in CAS, and enriched `required_checks[]` hints with
+  `require_non_zero_tests` and selector details.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
@@ -364,5 +442,6 @@ coupled to this number.
 - Python tooling requires Python 3.15 (`compression.zstd`); the Rust proxy
   and Node bridge do not.
 
+[0.4.1]: https://github.com/SSSHHHTTTUUUR/dsh-witness/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/SSSHHHTTTUUUR/dsh-witness/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/SSSHHHTTTUUUR/dsh-witness/compare/v0.2.2...v0.3.0

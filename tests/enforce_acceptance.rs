@@ -204,6 +204,7 @@ async fn spawn_proxy(
         port_file: None,
         control_token_file: Some(token_path),
         acceptance_mode: None,
+        run_id: None,
     };
     let mut settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
     settings.orchestrator_token = Some("orch-token".into());
@@ -1321,7 +1322,7 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
     let stale_body: Value = stale_res.json().await.unwrap();
     assert_eq!(stale_body["error"], "receipt_stale");
 
-    // Subsequent ledger event invalidates latest_receipt -> 404 no_explicit_receipt.
+    // Subsequent ledger event invalidates latest_receipt -> 404 not_finalized.
     assert_eq!(
         post("events", "worker-token")
             .json(&json!({ "task_id": "t-rcpt", "event_id": "mut2", "type": "mutation_observed", "source": "edit", "paths": ["f.rs"] }))
@@ -1334,7 +1335,7 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
     let after_ev = get_receipt("t-rcpt").send().await.unwrap();
     assert_eq!(after_ev.status(), 404);
     let after_ev_body: Value = after_ev.json().await.unwrap();
-    assert_eq!(after_ev_body["error"], "no_explicit_receipt");
+    assert_eq!(after_ev_body["error"], "not_finalized");
 
     // 2. Concurrent checks (start A -> start B -> finish B fail -> finish A pass) stay rejected.
     assert_eq!(
@@ -1838,6 +1839,8 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
         .await
         .unwrap();
     assert_eq!(rcpt_after_409.status(), 404);
+    let rcpt_after_409_body: Value = rcpt_after_409.json().await.unwrap();
+    assert_eq!(rcpt_after_409_body["error"], "not_finalized");
 
     // 7. blocked_paths file inside workspace is never read or sent to judge.
     let judge_blk = MockJudge::new(MockMode::PassAll);
@@ -1869,6 +1872,7 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
         port_file: None,
         control_token_file: Some(token_blk),
         acceptance_mode: None,
+        run_id: None,
     };
     let mut settings_blk =
         Settings::from_file(file_blk, &cli_blk, "go-key".into(), String::new()).unwrap();
@@ -1920,7 +1924,7 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
     assert_eq!(blk_resp["reason"], "incomplete_diff_or_snapshot");
     assert_eq!(judge_blk.call_count(), 0);
 
-    // 8. accepted -> edit -> cancel/reset invalidates receipt (404 no_explicit_receipt).
+    // 8. accepted -> edit -> cancel/reset invalidates receipt (404 no_explicit_contract).
     let (addr_r, _logs_r, ws_r, dir_r) = spawn_proxy(
         "pass1-reset",
         AcceptanceMode::EnforceExplicit,
@@ -2009,10 +2013,712 @@ async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_sema
         .await
         .unwrap();
     assert_eq!(rcpt_r.status(), 404);
+    let rcpt_r_body: Value = rcpt_r.json().await.unwrap();
+    assert_eq!(rcpt_r_body["error"], "no_explicit_contract");
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir_s);
     let _ = fs::remove_dir_all(&dir_c);
     let _ = fs::remove_dir_all(&dir_blk);
     let _ = fs::remove_dir_all(&dir_r);
+}
+
+#[tokio::test]
+async fn run_contract_bind_once_scope_isolation_and_receipt_states() {
+    let judge = MockJudge::new(MockMode::PassAll);
+    let upstream = spawn_mock_judge(judge.clone()).await;
+    let dir = temp_dir("run-contract");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    let token_path = dir.join("control");
+    fs::write(&token_path, "worker-token\n").unwrap();
+    let file = FileConfig {
+        mode: witness_proxy::Mode::Shadow,
+        acceptance_mode: AcceptanceMode::EnforceExplicit,
+        workflow_mode: WorkflowMode::Off,
+        upstream_proxy: format!("http://{upstream}"),
+        worker_origin: format!("http://{upstream}"),
+        decisions_route: Some(DecisionsRoute::OpencodeGo),
+        ..FileConfig::default()
+    };
+    let cli = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: Some(token_path),
+        acceptance_mode: None,
+        run_id: Some("run-alpha-01".into()),
+    };
+    let mut settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
+    settings.orchestrator_token = Some("orch-token".into());
+    settings.workspace_root = ws.clone();
+    let app = ProxyApp::new(settings).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.router()).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = Client::builder().no_proxy().build().unwrap();
+
+    // Unknown run_id -> 404 no_explicit_contract.
+    let miss = client
+        .get(format!("{base}/witness/receipt?run_id=does-not-exist"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), 404);
+    assert_eq!(
+        miss.json::<Value>().await.unwrap()["error"],
+        "no_explicit_contract"
+    );
+
+    let contract_body = json!({
+        "run_id": "run-alpha-01",
+        "expected_revision": 0,
+        "idempotency_key": "launch-run-alpha-01",
+        "contract_id": "alpha-contract",
+        "task_mode": "fix",
+        "obligations": [{
+            "id": "tests",
+            "origin": "user",
+            "blocking": true,
+            "phase": "post_edit",
+            "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+        }]
+    });
+
+    // Worker token refused on /witness/run-contract.
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/run-contract"))
+            .header("x-witness-control-token", "worker-token")
+            .json(&contract_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Non-zero expected_revision rejected.
+    let mut bad_rev = contract_body.clone();
+    bad_rev["expected_revision"] = json!(1);
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/run-contract"))
+            .header("x-witness-control-token", "orch-token")
+            .json(&bad_rev)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
+    // Register pending run contract before any worker session exists.
+    let reg: Value = client
+        .post(format!("{base}/witness/run-contract"))
+        .header("x-witness-control-token", "orch-token")
+        .json(&contract_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg["run_id"], "run-alpha-01");
+    assert_eq!(reg["bound"], false);
+    let task_alpha = reg["task_id"].as_str().unwrap().to_string();
+
+    // Idempotent duplicate registration succeeds; conflicting payload returns 409.
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/run-contract"))
+            .header("x-witness-control-token", "orch-token")
+            .json(&contract_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut conflict_body = contract_body.clone();
+    conflict_body["contract_id"] = json!("other-contract");
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/run-contract"))
+            .header("x-witness-control-token", "orch-token")
+            .json(&conflict_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
+    // /witness/config reports run_id and has_run_contract=true.
+    let cfg: Value = client
+        .get(format!("{base}/witness/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg["run_id"], "run-alpha-01");
+    assert_eq!(cfg["has_run_contract"], true);
+
+    // Registered but not yet bound -> 404 not_finalized.
+    let pre_bind = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_bind.status(), 404);
+    assert_eq!(
+        pre_bind.json::<Value>().await.unwrap()["error"],
+        "not_finalized"
+    );
+
+    // Pre-bind POST /witness/events targeting pending task_alpha must be rejected (409).
+    let pre_bind_ev = client
+        .post(format!("{base}/witness/events"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "task_id": task_alpha, "event_id": "poison", "type": "task_started", "workspace_root": ws }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_bind_ev.status(), 409);
+
+    // Bind once to (s1, a1); retry is idempotent; (s2, a2) theft rejected with 409.
+    let bind1: Value = client
+        .post(format!("{base}/witness/run-bind"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "run_id": "run-alpha-01" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bind1["task_id"], task_alpha);
+    assert_eq!(bind1["bound"], true);
+    assert_eq!(bind1["contract_revision"], 1);
+
+    let bind1_retry = client
+        .post(format!("{base}/witness/run-bind"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "run_id": "run-alpha-01" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bind1_retry.status(), 200);
+
+    let steal = client
+        .post(format!("{base}/witness/run-bind"))
+        .header("x-witness-session", "s2")
+        .header("x-witness-agent", "a2")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "run_id": "run-alpha-01" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(steal.status(), 409);
+
+    // Bound but not finalized -> 404 not_finalized.
+    let pre_acc = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_acc.status(), 404);
+    assert_eq!(
+        pre_acc.json::<Value>().await.unwrap()["error"],
+        "not_finalized"
+    );
+
+    // Second concurrent run bound to (s2, a2) keeps receipts isolated.
+    let beta_reg: Value = client
+        .post(format!("{base}/witness/run-contract"))
+        .header("x-witness-control-token", "orch-token")
+        .json(&json!({
+            "run_id": "run-beta-02",
+            "expected_revision": 0,
+            "contract_id": "beta-contract",
+            "task_mode": "fix",
+            "obligations": [{
+                "id": "tests",
+                "origin": "user",
+                "blocking": true,
+                "phase": "any",
+                "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let task_beta = beta_reg["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/run-bind"))
+            .header("x-witness-session", "s2")
+            .header("x-witness-agent", "a2")
+            .header("x-witness-control-token", "worker-token")
+            .json(&json!({ "run_id": "run-beta-02" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Alpha edits + passes tests; beta stays unfinalized.
+    fs::write(ws.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    for ev in [
+        json!({ "task_id": task_alpha, "event_id": "mut-a", "type": "mutation_observed", "source": "edit", "paths": ["lib.rs"] }),
+        start_check_event(&task_alpha, "cs-a", "chk-a"),
+        pass_check_event(&task_alpha, "chk-a", "test", "full"),
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base}/witness/events"))
+                .header("x-witness-session", "s1")
+                .header("x-witness-agent", "a1")
+                .header("x-witness-control-token", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let acc_a: Value = client
+        .post(format!("{base}/witness/accept"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "task_id": task_alpha }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc_a["status"], "accepted");
+
+    let rcpt_a: Value = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rcpt_a["run_id"], "run-alpha-01");
+    assert_eq!(rcpt_a["task_id"], task_alpha);
+    assert_eq!(rcpt_a["status"], "accepted");
+
+    // Wrong scope headers cannot read run-alpha-01 receipt.
+    let cross_scope = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-session", "s2")
+        .header("x-witness-agent", "a2")
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_scope.status(), 404);
+    assert_eq!(
+        cross_scope.json::<Value>().await.unwrap()["error"],
+        "no_explicit_contract"
+    );
+
+    // Beta is still not_finalized even though alpha accepted.
+    let rcpt_b = client
+        .get(format!(
+            "{base}/witness/receipt?run_id=run-beta-02&task_id={task_beta}"
+        ))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rcpt_b.status(), 404);
+    assert_eq!(
+        rcpt_b.json::<Value>().await.unwrap()["error"],
+        "not_finalized"
+    );
+
+    // Amending alpha preserves run_id and clears receipt -> not_finalized.
+    let amend = client
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "orch-token")
+        .json(&json!({
+            "expected_revision": 1,
+            "task_id": task_alpha,
+            "contract_id": "alpha-contract",
+            "task_mode": "fix",
+            "obligations": [
+                {
+                    "id": "tests",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+                },
+                {
+                    "id": "fmt",
+                    "origin": "user",
+                    "blocking": false,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "format", "required_scope": "format", "require_non_zero_tests": false }
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(amend.status(), 200);
+    let after_amend = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_amend.status(), 404);
+    assert_eq!(
+        after_amend.json::<Value>().await.unwrap()["error"],
+        "not_finalized"
+    );
+
+    // Re-accept alpha and verify on-disk drift -> 409 receipt_stale.
+    let acc_a2: Value = client
+        .post(format!("{base}/witness/accept"))
+        .header("x-witness-session", "s1")
+        .header("x-witness-agent", "a1")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "task_id": task_alpha }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc_a2["status"], "accepted");
+    assert_eq!(acc_a2["contract_revision"], 2);
+    fs::write(ws.join("lib.rs"), "pub fn v() -> i32 { 999 }\n").unwrap();
+    let stale_a = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_a.status(), 409);
+    assert_eq!(
+        stale_a.json::<Value>().await.unwrap()["error"],
+        "receipt_stale"
+    );
+
+    // Orchestrator reset clears bound run_contracts entry -> 404 no_explicit_contract.
+    assert_eq!(
+        client
+            .post(format!("{base}/witness/control"))
+            .header("x-witness-session", "s1")
+            .header("x-witness-agent", "a1")
+            .header("x-witness-control-token", "orch-token")
+            .json(&json!({ "command": "reset" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after_rst = client
+        .get(format!("{base}/witness/receipt?run_id=run-alpha-01"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_rst.status(), 404);
+    assert_eq!(
+        after_rst.json::<Value>().await.unwrap()["error"],
+        "no_explicit_contract"
+    );
+
+    // Shadow mode refuses /witness/run-contract with 400.
+    let dir_sh = temp_dir("run-contract-shadow");
+    let tok_sh = dir_sh.join("control");
+    fs::write(&tok_sh, "worker-token\n").unwrap();
+    let file_sh = FileConfig {
+        mode: witness_proxy::Mode::Shadow,
+        acceptance_mode: AcceptanceMode::Shadow,
+        workflow_mode: WorkflowMode::Off,
+        upstream_proxy: format!("http://{upstream}"),
+        worker_origin: format!("http://{upstream}"),
+        decisions_route: Some(DecisionsRoute::OpencodeGo),
+        ..FileConfig::default()
+    };
+    let cli_sh = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: Some(tok_sh),
+        acceptance_mode: None,
+        run_id: None,
+    };
+    let mut settings_sh =
+        Settings::from_file(file_sh, &cli_sh, "go-key".into(), String::new()).unwrap();
+    settings_sh.orchestrator_token = Some("orch-token".into());
+    settings_sh.workspace_root = dir_sh.clone();
+    let app_sh = ProxyApp::new(settings_sh).unwrap();
+    let lis_sh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_sh = lis_sh.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(lis_sh, app_sh.router()).await.unwrap();
+    });
+    let sh_res = client
+        .post(format!("http://{addr_sh}/witness/run-contract"))
+        .header("x-witness-control-token", "orch-token")
+        .json(&contract_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sh_res.status(), 400);
+
+    // Explicit contracts reject matcher.spec_id (server pins invocations and forbids client spec_id).
+    let mut bad_spec = contract_body.clone();
+    bad_spec["run_id"] = json!("run-spec-id");
+    bad_spec["obligations"][0]["kind"]["matcher"] = json!({ "spec_id": "forged-spec" });
+    let bad_spec_res = client
+        .post(format!("{base}/witness/run-contract"))
+        .header("x-witness-control-token", "orch-token")
+        .json(&bad_spec)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_spec_res.status(), 400);
+    let bad_spec_direct = client
+        .post(format!("{base}/witness/contracts"))
+        .header("x-witness-session", "s-spec")
+        .header("x-witness-agent", "a-spec")
+        .header("x-witness-control-token", "orch-token")
+        .json(&json!({
+            "expected_revision": 0,
+            "task_id": "t-spec-id",
+            "task_mode": "fix",
+            "obligations": [{
+                "id": "tests",
+                "origin": "user",
+                "blocking": true,
+                "phase": "any",
+                "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "matcher": { "spec_id": "unmatched" } }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_spec_direct.status(), 400);
+
+    // Standalone proxy without worker control_token rejects POST /witness/run-bind with 403.
+    let dir_nc = temp_dir("run-bind-no-token");
+    let file_nc = FileConfig {
+        mode: witness_proxy::Mode::Shadow,
+        acceptance_mode: AcceptanceMode::EnforceExplicit,
+        workflow_mode: WorkflowMode::Off,
+        upstream_proxy: format!("http://{upstream}"),
+        worker_origin: format!("http://{upstream}"),
+        decisions_route: Some(DecisionsRoute::OpencodeGo),
+        ..FileConfig::default()
+    };
+    let cli_nc = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: None,
+        acceptance_mode: None,
+        run_id: None,
+    };
+    let mut settings_nc =
+        Settings::from_file(file_nc, &cli_nc, "go-key".into(), String::new()).unwrap();
+    settings_nc.orchestrator_token = Some("orch-token".into());
+    settings_nc.workspace_root = dir_nc.clone();
+    let app_nc = ProxyApp::new(settings_nc).unwrap();
+    let lis_nc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_nc = lis_nc.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(lis_nc, app_nc.router()).await.unwrap();
+    });
+    let no_tok_bind = client
+        .post(format!("http://{addr_nc}/witness/run-bind"))
+        .header("x-witness-session", "s-nc")
+        .header("x-witness-agent", "a-nc")
+        .json(&json!({ "run_id": "run-nc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok_bind.status(), 403);
+
+    // turn_started invalidates a previously accepted receipt without changing workspace_generation.
+    let dir_t = temp_dir("turn-started-invalidates");
+    let ws_t = dir_t.join("ws");
+    fs::create_dir_all(&ws_t).unwrap();
+    fs::write(ws_t.join("ok.rs"), "pub fn ok() {}\n").unwrap();
+    let tok_t = dir_t.join("control");
+    fs::write(&tok_t, "worker-token\n").unwrap();
+    let file_t = FileConfig {
+        mode: witness_proxy::Mode::Shadow,
+        acceptance_mode: AcceptanceMode::EnforceExplicit,
+        workflow_mode: WorkflowMode::Off,
+        upstream_proxy: format!("http://{upstream}"),
+        worker_origin: format!("http://{upstream}"),
+        decisions_route: Some(DecisionsRoute::OpencodeGo),
+        ..FileConfig::default()
+    };
+    let cli_t = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: Some(tok_t),
+        acceptance_mode: None,
+        run_id: Some("run-turn-1".into()),
+    };
+    let mut settings_t =
+        Settings::from_file(file_t, &cli_t, "go-key".into(), String::new()).unwrap();
+    settings_t.orchestrator_token = Some("orch-token".into());
+    settings_t.workspace_root = ws_t.clone();
+    let app_t = ProxyApp::new(settings_t).unwrap();
+    let lis_t = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_t = lis_t.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(lis_t, app_t.router()).await.unwrap();
+    });
+    let base_t = format!("http://{addr_t}");
+    let reg_t: Value = client
+        .post(format!("{base_t}/witness/run-contract"))
+        .header("x-witness-control-token", "orch-token")
+        .json(&json!({
+            "run_id": "run-turn-1",
+            "expected_revision": 0,
+            "contract_id": "turn-contract",
+            "task_mode": "fix",
+            "obligations": [{
+                "id": "tests",
+                "origin": "user",
+                "blocking": true,
+                "phase": "any",
+                "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid_t = reg_t["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        client
+            .post(format!("{base_t}/witness/run-bind"))
+            .header("x-witness-session", "s-t")
+            .header("x-witness-agent", "a-t")
+            .header("x-witness-control-token", "worker-token")
+            .json(&json!({ "run_id": "run-turn-1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for ev in [
+        start_check_event(&tid_t, "cs-t", "chk-t"),
+        pass_check_event(&tid_t, "chk-t", "test", "full"),
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base_t}/witness/events"))
+                .header("x-witness-session", "s-t")
+                .header("x-witness-agent", "a-t")
+                .header("x-witness-control-token", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let acc_t: Value = client
+        .post(format!("{base_t}/witness/accept"))
+        .header("x-witness-session", "s-t")
+        .header("x-witness-agent", "a-t")
+        .header("x-witness-control-token", "worker-token")
+        .json(&json!({ "task_id": tid_t }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc_t["status"], "accepted");
+    assert_eq!(
+        client
+            .get(format!("{base_t}/witness/receipt?run_id=run-turn-1"))
+            .header("x-witness-control-token", "orch-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // Start next turn -> receipt invalidated (404 not_finalized).
+    assert_eq!(
+        client
+            .post(format!("{base_t}/witness/events"))
+            .header("x-witness-session", "s-t")
+            .header("x-witness-agent", "a-t")
+            .header("x-witness-control-token", "worker-token")
+            .json(&json!({ "task_id": tid_t, "event_id": "turn-2", "type": "turn_started", "turn": 2 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after_turn = client
+        .get(format!("{base_t}/witness/receipt?run_id=run-turn-1"))
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_turn.status(), 404);
+    assert_eq!(
+        after_turn.json::<Value>().await.unwrap()["error"],
+        "not_finalized"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_sh);
+    let _ = fs::remove_dir_all(&dir_nc);
+    let _ = fs::remove_dir_all(&dir_t);
 }

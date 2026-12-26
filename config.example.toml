@@ -26,6 +26,9 @@ mode = "shadow"
 #                      an orchestrator-registered explicit contract; other tasks
 #                      fall back cleanly to shadow/legacy behavior
 # Can also be overridden via --acceptance-mode or DSH_WITNESS_ACCEPTANCE_MODE.
+# Launchers can pass --contract-file <path> (or DSH_WITNESS_CONTRACT_FILE) to
+# register a pending run contract before dsh starts (requires/defaults to
+# enforce_explicit) and --receipt-file <path> to save a run-scoped 0600 receipt.
 acceptance_mode = "shadow"
 
 # OpenCode Go catalog id for DSH and worker-side reviews.

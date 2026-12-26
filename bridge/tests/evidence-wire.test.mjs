@@ -77,7 +77,7 @@ async function wireFixture(t, respond = ({ kind }) => kind === "triage"
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.1", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = async (text, number = 1, turn = 1) => {
@@ -936,7 +936,7 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.1", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {

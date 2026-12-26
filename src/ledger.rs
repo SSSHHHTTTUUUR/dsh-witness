@@ -36,6 +36,10 @@ pub(crate) struct Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Kind {
     TaskStarted,
+    TurnStarted {
+        #[serde(default)]
+        turn: Option<u64>,
+    },
     CheckStarted {
         check_id: String,
         #[serde(default)]
@@ -125,6 +129,16 @@ pub(crate) fn workspace_root_matches(expected: &Path, candidate: &Path) -> bool 
     )
 }
 
+pub(crate) fn reserve_manifest_memory(
+    manifest: &WorkspaceManifest,
+) -> Result<SemaphorePermit<'static>, (u16, String)> {
+    let permits = u32::try_from(manifest.retained_bytes().saturating_add(128 * 1024))
+        .map_err(|_| (507, "snapshot capacity exhausted".into()))?;
+    MEMORY
+        .try_acquire_many(permits)
+        .map_err(|_| (507, "snapshot capacity exhausted".into()))
+}
+
 #[derive(Debug)]
 pub(crate) struct Ledger {
     _memory: SemaphorePermit<'static>,
@@ -153,6 +167,12 @@ impl Ledger {
     ) -> Result<Self, (u16, String)> {
         let mut baseline = WorkspaceManifest::capture(root, 0, &blocked_paths);
         baseline.complete &= trusted;
+        Self::from_baseline(baseline, blocked_paths)
+    }
+    pub fn from_baseline(
+        baseline: WorkspaceManifest,
+        blocked_paths: Vec<String>,
+    ) -> Result<Self, (u16, String)> {
         let permits = u32::try_from(baseline.retained_bytes().saturating_add(128 * 1024))
             .map_err(|_| (507, "snapshot capacity exhausted".into()))?;
         let memory = MEMORY
@@ -354,6 +374,7 @@ impl Ledger {
         let conflict = || (409, "invalid lifecycle transition".into());
         let meta = match e.kind {
             Kind::TaskStarted => json!("start"),
+            Kind::TurnStarted { turn } => json!(["turn", turn]),
             Kind::MutationObserved { paths, source } => {
                 self.mutate();
                 json!([source, paths])

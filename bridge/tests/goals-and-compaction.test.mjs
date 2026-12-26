@@ -87,7 +87,7 @@ test("witness_goals is unconditionally registered, read-only, supports delta/ful
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.1", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   // Registered unconditionally (no `when` condition gating first model request).
   const registered = ctx.toolsMap.get("witness_goals");
@@ -249,7 +249,7 @@ test("witness_goals prevents cross-task cache poisoning, preserves agent scope i
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.1", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {

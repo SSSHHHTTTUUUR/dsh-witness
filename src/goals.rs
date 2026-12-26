@@ -99,6 +99,78 @@ pub(crate) struct ContractRequest {
     pub(crate) allow_weaken: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunContractRequest {
+    pub(crate) run_id: String,
+    #[serde(default)]
+    pub(crate) expected_revision: u64,
+    #[serde(default)]
+    pub(crate) idempotency_key: Option<String>,
+    #[serde(default)]
+    pub(crate) task_id: Option<String>,
+    #[serde(default)]
+    pub(crate) contract_id: Option<String>,
+    pub(crate) task_mode: TaskMode,
+    pub(crate) obligations: Vec<Obligation>,
+    #[serde(default)]
+    pub(crate) assumptions: Vec<Assumption>,
+    #[serde(default)]
+    pub(crate) allow_weaken: bool,
+}
+
+pub(crate) fn validate_run_contract_request(
+    req: &RunContractRequest,
+) -> Result<(String, ContractRequest, String), (u16, String)> {
+    crate::config::validate_run_id(&req.run_id).map_err(|e| (400, e))?;
+    if !valid_clean_id(&req.run_id) {
+        return Err((400, "invalid run_id".into()));
+    }
+    if req.expected_revision != 0 {
+        return Err((
+            409,
+            "run contract registration requires expected_revision 0".into(),
+        ));
+    }
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if !valid_clean_id(key) {
+            return Err((400, "invalid idempotency_key".into()));
+        }
+    }
+    let task_id = match req.task_id.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if !valid_clean_id(raw) {
+                return Err((400, "invalid task_id".into()));
+            }
+            raw.to_string()
+        }
+        _ => format!("run-{}", &digest(req.run_id.as_bytes())[..16]),
+    };
+    if let Some(cid) = req.contract_id.as_deref() {
+        if !cid.trim().is_empty() && !valid_clean_id(cid) {
+            return Err((400, "invalid contract_id".into()));
+        }
+    }
+    validate_obligations(&req.obligations)?;
+    validate_assumptions(&req.assumptions)?;
+    let obligations: Vec<Obligation> = req.obligations.iter().map(scrub_obligation).collect();
+    let assumptions: Vec<Assumption> = req.assumptions.iter().map(scrub_assumption).collect();
+    witness_core::validate_contract(&obligations, &assumptions)
+        .map_err(|msg| (400, msg.to_string()))?;
+    let payload_hash = digest(&serde_json::to_vec(req).unwrap());
+    let contract_req = ContractRequest {
+        expected_revision: 0,
+        idempotency_key: req.idempotency_key.clone(),
+        task_id: task_id.clone(),
+        contract_id: req.contract_id.clone(),
+        task_mode: req.task_mode,
+        obligations: req.obligations.clone(),
+        assumptions: req.assumptions.clone(),
+        allow_weaken: req.allow_weaken,
+    };
+    Ok((task_id, contract_req, payload_hash))
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GoalsRequest {
@@ -247,6 +319,8 @@ pub(crate) struct AcceptResponse {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct AcceptanceReceipt {
     pub(crate) schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) run_id: Option<String>,
     pub(crate) task_id: String,
     pub(crate) contract_id: String,
     pub(crate) contract_revision: u64,
@@ -379,12 +453,14 @@ struct StoredReceipt {
 pub(crate) enum ReceiptLookup {
     Found(u64, Box<AcceptanceReceipt>),
     Stale(u64),
+    NotFinalized,
     Missing,
 }
 
 #[derive(Debug, Clone)]
 struct TaskGoalState {
     task_instance_id: u64,
+    run_id: Option<String>,
     contract: Contract,
     contract_source: ContractSource,
     assumptions: Vec<Assumption>,
@@ -535,22 +611,29 @@ fn validate_obligations(obligations: &[Obligation]) -> Result<(), (u16, String)>
             }
             | ObligationKind::CheckExpectFail {
                 matcher: Some(m), ..
-            } if m.required_args.len() > 128
-                || [
-                    &m.spec_id,
-                    &m.runner,
-                    &m.subcommand,
-                    &m.target_kind,
-                    &m.package,
-                    &m.target,
-                    &m.cwd_rel,
-                ]
-                .into_iter()
-                .flatten()
-                .chain(&m.required_args)
-                .any(|s| s.len() > 512 || scrub(s) != *s) =>
-            {
-                return Err((400, "invalid check matcher".into()));
+            } => {
+                if m.spec_id.is_some() {
+                    return Err((
+                        400,
+                        "check matcher spec_id is not supported on live explicit contracts".into(),
+                    ));
+                }
+                if m.required_args.len() > 128
+                    || [
+                        &m.runner,
+                        &m.subcommand,
+                        &m.target_kind,
+                        &m.package,
+                        &m.target,
+                        &m.cwd_rel,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .chain(&m.required_args)
+                    .any(|s| s.len() > 512 || scrub(s) != *s)
+                {
+                    return Err((400, "invalid check matcher".into()));
+                }
             }
             ObligationKind::LogFact { needle, .. } if needle.len() > MAX_TEXT_BYTES => {
                 return Err((400, "log_fact needle too long".into()));
@@ -819,6 +902,38 @@ impl GoalStore {
         session_id: &str,
         req: ContractRequest,
     ) -> Result<GoalsResponse, (u16, String)> {
+        self.upsert_explicit_contract_inner(session_id, req, None, None)
+    }
+
+    pub(crate) fn bind_run_contract(
+        &mut self,
+        session_id: &str,
+        run_id: &str,
+        req: ContractRequest,
+        baseline: crate::workspace_observer::WorkspaceManifest,
+    ) -> Result<GoalsResponse, (u16, String)> {
+        if let Some(existing) = self.tasks.get(&req.task_id) {
+            if existing.contract_source == ContractSource::Explicit {
+                if existing.run_id.as_deref() == Some(run_id) {
+                    let mut cloned = existing.clone();
+                    return Ok(build_goals_response(&mut cloned, true, None, None));
+                }
+                return Err((409, "task_id already bound to a different contract".into()));
+            }
+        }
+        if self.ledgers.contains_key(&req.task_id) {
+            return Err((409, "task_id ledger already exists before run bind".into()));
+        }
+        self.upsert_explicit_contract_inner(session_id, req, Some(run_id), Some(baseline))
+    }
+
+    fn upsert_explicit_contract_inner(
+        &mut self,
+        session_id: &str,
+        req: ContractRequest,
+        bind_run_id: Option<&str>,
+        baseline: Option<crate::workspace_observer::WorkspaceManifest>,
+    ) -> Result<GoalsResponse, (u16, String)> {
         let task_id = req.task_id.as_str();
         if !valid_clean_id(task_id) {
             return Err((400, "invalid task_id".into()));
@@ -872,6 +987,7 @@ impl GoalStore {
             .map_err(|msg| (400, msg.to_string()))?;
         let (
             task_instance_id,
+            existing_run_id,
             revision,
             prev_evidence,
             prev_workspace,
@@ -949,6 +1065,7 @@ impl GoalStore {
                 });
             (
                 existing.task_instance_id,
+                existing.run_id.clone(),
                 existing.contract.revision.saturating_add(1),
                 ev,
                 ws,
@@ -963,7 +1080,7 @@ impl GoalStore {
                 .map(Ledger::projected)
                 .unwrap_or_else(|| (EvidenceStore::default(), default_workspace()));
             let instance_id = self.alloc_task_instance_id();
-            (instance_id, 1, ev, ws, BTreeMap::new(), 0, 0)
+            (instance_id, None, 1, ev, ws, BTreeMap::new(), 0, 0)
         };
 
         let contract_id = req
@@ -986,6 +1103,7 @@ impl GoalStore {
 
         let mut state = TaskGoalState {
             task_instance_id,
+            run_id: bind_run_id.map(str::to_string).or(existing_run_id),
             contract,
             contract_source: ContractSource::Explicit,
             assumptions,
@@ -1011,10 +1129,31 @@ impl GoalStore {
             latest_receipt: None,
             review_commit_epoch: 0,
         };
+        if let Some(manifest) = baseline {
+            if self.ledgers.contains_key(task_id) {
+                return Err((409, "task_id ledger already exists before run bind".into()));
+            }
+            // Reserve and build the baseline ledger BEFORE evicting any existing unpinned task.
+            let ledger = Ledger::from_baseline(manifest, self.blocked_paths.clone())?;
+            if self.order.len() >= MAX_TASKS_PER_SCOPE {
+                let evict = self
+                    .order
+                    .iter()
+                    .find(|k| !self.pinned(k))
+                    .cloned()
+                    .ok_or((429, "explicit contract capacity exhausted".into()))?;
+                self.remove(&evict);
+            }
+            let (ev, ws) = ledger.projected();
+            state.last_evidence = ev;
+            state.last_workspace = ws;
+            self.ledgers.insert(task_id.to_string(), ledger);
+        } else {
+            self.ensure(task_id, true)?;
+        }
         // Reviews are scoped to a single contract revision.
         recompute(&mut state, Vec::new());
         let resp = build_goals_response(&mut state, true, None, None);
-        self.ensure(task_id, true)?;
         if let Some(key) = retry {
             self.retries.insert(key, (payload, resp.clone()));
         }
@@ -1119,6 +1258,7 @@ impl GoalStore {
                 .entry(task_id.clone())
                 .or_insert_with(|| TaskGoalState {
                     task_instance_id: new_instance_id,
+                    run_id: None,
                     contract: contract.clone(),
                     contract_source: ContractSource::ShadowHeuristic,
                     assumptions: Vec::new(),
@@ -1255,7 +1395,7 @@ impl GoalStore {
 
     fn check_stored_receipt(&self, state: &TaskGoalState) -> ReceiptLookup {
         let Some(stored) = state.latest_receipt.as_ref() else {
-            return ReceiptLookup::Missing;
+            return ReceiptLookup::NotFinalized;
         };
         let receipt = &stored.receipt;
         let Some(ledger) = self.ledgers.get(&receipt.task_id) else {
@@ -1286,12 +1426,31 @@ impl GoalStore {
             }
             return self.check_stored_receipt(state);
         }
-        let Some(state) = self
+        if let Some(state) = self
             .tasks
             .values()
             .filter(|s| s.contract_source == ContractSource::Explicit && s.latest_receipt.is_some())
             .max_by_key(|s| s.latest_receipt.as_ref().map_or(0, |r| r.seq))
-        else {
+        {
+            return self.check_stored_receipt(state);
+        }
+        if self
+            .tasks
+            .values()
+            .any(|s| s.contract_source == ContractSource::Explicit)
+        {
+            ReceiptLookup::NotFinalized
+        } else {
+            ReceiptLookup::Missing
+        }
+    }
+
+    pub(crate) fn get_receipt_for_run(&self, run_id: &str, task_id: Option<&str>) -> ReceiptLookup {
+        let Some(state) = self.tasks.values().find(|s| {
+            s.contract_source == ContractSource::Explicit
+                && s.run_id.as_deref() == Some(run_id)
+                && task_id.is_none_or(|tid| s.contract.task_id == tid)
+        }) else {
             return ReceiptLookup::Missing;
         };
         self.check_stored_receipt(state)
@@ -1870,6 +2029,7 @@ fn finalize_enforced_state(
     let stored_receipt = if consume_continuation {
         let receipt = AcceptanceReceipt {
             schema_version: 1,
+            run_id: state.run_id.clone(),
             task_id: state.contract.task_id.clone(),
             contract_id: state.contract.contract_id.clone(),
             contract_revision: state.contract.revision,

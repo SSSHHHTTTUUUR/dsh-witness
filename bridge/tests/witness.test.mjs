@@ -2597,8 +2597,8 @@ test("diagnostic ids and metadata trace trigger, notice delivery, overwrite, can
   await new Promise((resolve) => setImmediate(resolve));
   const planCall = diagnoses.find((call) => call.kind === "plan_review");
   assert.ok(planCall?.diagnostic_id);
-  assert.equal(BRIDGE_VERSION, "0.4.0");
-  assert.equal(planCall.metadata.bridge_version, "0.4.0");
+  assert.equal(BRIDGE_VERSION, "0.4.1");
+  assert.equal(planCall.metadata.bridge_version, "0.4.1");
   assert.equal(planCall.metadata.bridge_revision, BRIDGE_REVISION);
   assert.match(BRIDGE_REVISION, /^[0-9a-f]+(?:-dirty)?$|^unknown$/);
   assert.equal(planCall.metadata.model, "deepseek-v4.1-flash");

@@ -53,13 +53,16 @@ by default).
   added-line-only `WorkspaceDiffScope` scanning.
 - **Split orchestrator/worker auth & explicit acceptance (`acceptance_mode`):**
   `DSH_WITNESS_ORCHESTRATOR_TOKEN` (stripped from the `dsh` child environment)
-  authenticates `POST /witness/contracts` (`expected_revision`,
-  `idempotency_key`, anti-weakening `409`) and `GET /witness/receipt`. By
-  default, `acceptance_mode = "shadow"` records shadow telemetry only; opting
-  into `acceptance_mode = "enforce_explicit"` activates server-authoritative
-  `POST /witness/accept` for tasks with a registered explicit contract
-  (deterministic-first short-circuit, targeted batched `SemanticReview` with
-  digest cache and CAS commit, `required_checks[]`, `<= 1` auto-continuation).
+  authenticates `POST /witness/contracts`, `POST /witness/run-contract`
+  (pre-start pending contract with baseline snapshot), and
+  `GET /witness/receipt?run_id=<id>`. By default, `acceptance_mode = "shadow"`
+  records shadow telemetry only; opting into
+  `acceptance_mode = "enforce_explicit"` (or passing `--contract-file <path>`)
+  activates server-authoritative `POST /witness/accept` for tasks with a
+  registered explicit contract (pinned `task_id` across steering, fail-closed
+  config/bind handling, deterministic-first short-circuit, targeted batched
+  `SemanticReview` with digest cache and CAS commit, `required_checks[]`,
+  `<= 1` auto-continuation).
 - **Out-of-context goals and compaction recovery (`witness_goals`):**
   per-`(session_id, agent_id, task_id)` contract state served locally with
   zero LLM calls (`full: true` or delta mode). On compaction, the bridge
@@ -144,14 +147,14 @@ Separate from proxy policy `mode`, `acceptance_mode` controls `witness-core` eva
 
 Split orchestrator/worker credentials keep contract mutation and receipt reads out of the worker's reach:
 
-- `DSH_WITNESS_ORCHESTRATOR_TOKEN` (stripped from the `dsh` child environment by the launcher) authorizes `POST /witness/contracts` (with `expected_revision`, `idempotency_key`, and anti-weakening `409`), orchestrator resets, and `GET /witness/receipt` (worker token → `403`).
-- `GET /witness/receipt` returns the latest terminal `AcceptanceReceipt` (`schema_version: 1`, `timestamp_ms` stamped in `witness-proxy`). Headless runs can pass:
+- `DSH_WITNESS_ORCHESTRATOR_TOKEN` (stripped from the `dsh` child environment by the launcher; standalone `DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE` must be a `0600` regular file on Unix) authorizes `POST /witness/run-contract`, `POST /witness/contracts` (with `expected_revision`, `idempotency_key`, and anti-weakening `409`), orchestrator resets, and `GET /witness/receipt` (worker token → `403`).
+- `GET /witness/receipt?run_id=<id>` returns the terminal `AcceptanceReceipt` (`schema_version: 1`, `run_id`, `timestamp_ms` stamped in `witness-proxy`) matching that run, or distinguishes `404 {"error":"no_explicit_contract"}`, `404 {"error":"not_finalized"}`, and `409 {"error":"receipt_stale"}`. Headless runs can launch enforced acceptance in one command:
 
 ```sh
-dsh-witness --acceptance-mode enforce_explicit --receipt-file /path/to/receipt.json "task"
+dsh-witness --acceptance-mode enforce_explicit --contract-file /path/to/contract.json --receipt-file /path/to/receipt.json "task"
 ```
 
-The launcher strips `--receipt-file` / `DSH_WITNESS_RECEIPT_FILE` and `DSH_WITNESS_ACCEPTANCE_MODE` from the worker environment, writes the JSON receipt atomically with mode `0600` (refusing symlink targets and symlinked parent directories) before stopping `witness-proxy`, emits `{"schema_version": 1, "status": "no_explicit_contract", "detail": "no_explicit_receipt", ...}` on `404`, and preserves `dsh`'s native exit code.
+The launcher validates `--contract-file` (regular non-symlink file, `<= 64 KiB`, valid JSON object; rejects `off`/`shadow` and defaults omitted mode to `enforce_explicit`), generates a per-run `run_id`, registers the pending contract via `POST /witness/run-contract` before spawning `dsh`, strips `--contract-file` / `DSH_WITNESS_CONTRACT_FILE`, `--receipt-file` / `DSH_WITNESS_RECEIPT_FILE`, and `DSH_WITNESS_ACCEPTANCE_MODE` from the worker environment, and passes non-secret `DSH_WITNESS_RUN_ID` / `DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE` to the bridge. On exit, it queries `GET /witness/receipt?run_id=<id>`, writes the JSON receipt atomically (`0600`, dir-fd anchored with `O_DIRECTORY | O_NOFOLLOW` and `fsync` on file and parent directory) with explicit `status` values (`no_explicit_contract`, `not_finalized`, `receipt_stale`, `infrastructure_error`, `invalid_contract`, `contract_registration_failed`), and preserves `dsh`'s native exit code.
 
 Use `/witness status`, `/witness reset`, `/witness off`, and `/witness on`
 inside a session. Telemetry is written to
@@ -163,8 +166,10 @@ checkpoints live under `~/.local/state/dsh-witness/diagnostics`.
 
 - `DSH_WITNESS_UPSTREAM_PROXY` — override `upstream_proxy` at launch.
 - `DSH_WITNESS_ACCEPTANCE_MODE` — override `acceptance_mode` (`off | shadow | enforce_explicit`).
+- `DSH_WITNESS_CONTRACT_FILE` — launcher-only path to an explicit JSON contract (`<= 64 KiB`, non-symlink regular file; stripped from worker env). Requires or defaults `acceptance_mode` to `enforce_explicit`.
 - `DSH_WITNESS_RECEIPT_FILE` — launcher-only path for atomic `0600` terminal `receipt.json` (stripped from worker env).
-- `DSH_WITNESS_ORCHESTRATOR_TOKEN` — launcher-retained orchestrator capability for `POST /witness/contracts` and `GET /witness/receipt` (stripped from worker env; forwarded to `witness-proxy` via a transient `0600` file).
+- `DSH_WITNESS_ORCHESTRATOR_TOKEN` — launcher-retained orchestrator capability for `POST /witness/run-contract`, `POST /witness/contracts`, and `GET /witness/receipt` (stripped from worker env; forwarded to `witness-proxy` via a transient `0600` file; standalone `DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE` enforces `0600` on Unix).
+- `DSH_WITNESS_RUN_ID`, `DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE` — non-secret per-run metadata propagated by the launcher to the bridge for run-contract binding and fail-closed mode verification.
 - `DSH_WITNESS_SCRATCH_DIR` — private `0700` base dir for run scratch and
   check logs (default `/var/tmp/dsh-witness-<uid>`).
 - `DSH_WITNESS_CHECK_LOG_DIR`, `DSH_WITNESS_DIAGNOSTIC_DIR` — explicit log and

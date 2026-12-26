@@ -510,6 +510,7 @@ pub struct Cli {
     pub port_file: Option<PathBuf>,
     pub control_token_file: Option<PathBuf>,
     pub acceptance_mode: Option<AcceptanceMode>,
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -532,6 +533,7 @@ where
         port_file: None,
         control_token_file: None,
         acceptance_mode: None,
+        run_id: None,
     };
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
@@ -562,6 +564,10 @@ where
                         .map_err(|err| format!("invalid --acceptance-mode: {err}"))?,
                 );
             }
+            "--run-id" => {
+                validate_run_id(&value).map_err(|err| format!("invalid --run-id: {err}"))?;
+                cli.run_id = Some(value);
+            }
             "--mode" => {
                 return Err("mode is read from witness.toml, not the command line".to_string())
             }
@@ -575,7 +581,7 @@ pub const USAGE: &str = "\
 witness-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
           [--config ~/.config/dsh/witness.toml] [--port-file PATH]
           [--control-token-file PATH]
-          [--acceptance-mode off|shadow|enforce_explicit]
+          [--acceptance-mode off|shadow|enforce_explicit] [--run-id ID]
 
 Mode is shadow, advisory, or enforce in the config file. acceptance_mode is
 off, shadow (default), or enforce_explicit (overridable via --acceptance-mode
@@ -585,6 +591,79 @@ OPENCODE_GO_API_KEY (always, for worker traffic) and OPENROUTER_API_KEY
 ids). When a control token file is supplied, POST /witness/control requires the
 matching x-witness-control-token header.
 ";
+
+pub fn validate_run_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("run_id must be 1..=128 ASCII [A-Za-z0-9._-] bytes".into());
+    }
+    Ok(())
+}
+
+fn read_orchestrator_token_file(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot stat orchestrator token file {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!(
+            "orchestrator token file {} must be a regular file (symlinks refused)",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o077) != 0 {
+            anyhow::bail!(
+                "orchestrator token file {} must not be accessible by group or others (expected 0600)",
+                path.display()
+            );
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux O_NOFOLLOW | O_NONBLOCK.
+        opts.custom_flags(0o400000 | 0o4000);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("cannot read orchestrator token file {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("cannot fstat orchestrator token file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !fmeta.is_file()
+            || fmeta.ino() != meta.ino()
+            || fmeta.dev() != meta.dev()
+            || (fmeta.mode() & 0o077) != 0
+        {
+            anyhow::bail!(
+                "orchestrator token file {} changed or has unsafe permissions",
+                path.display()
+            );
+        }
+    }
+    if fmeta.len() > 4096 {
+        anyhow::bail!("orchestrator token file {} is too large", path.display());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("cannot read orchestrator token file {}", path.display()))?;
+    let token = text.trim().to_string();
+    if token.is_empty() {
+        anyhow::bail!("orchestrator token file {} is empty", path.display());
+    }
+    Ok(token)
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -619,6 +698,7 @@ pub struct Settings {
     pub router_key: String,
     pub control_token: Option<String>,
     pub orchestrator_token: Option<String>,
+    pub run_id: Option<String>,
     pub workspace_root: PathBuf,
     pub port_file: Option<PathBuf>,
     pub workflow_mode: WorkflowMode,
@@ -836,6 +916,28 @@ impl Settings {
         } else {
             file.acceptance_mode
         };
+        let run_id = if let Some(id) = cli.run_id.as_deref() {
+            validate_run_id(id).map_err(|err| anyhow!("invalid --run-id: {err}"))?;
+            Some(id.to_string())
+        } else if let Some(raw) = env::var_os("DSH_WITNESS_RUN_ID") {
+            let text = raw
+                .to_str()
+                .ok_or_else(|| anyhow!("DSH_WITNESS_RUN_ID must be valid UTF-8"))?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_run_id(trimmed)
+                    .map_err(|err| anyhow!("invalid DSH_WITNESS_RUN_ID: {err}"))?;
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+        let orchestrator_token = match env::var_os("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE") {
+            Some(path) => Some(read_orchestrator_token_file(Path::new(&path))?),
+            None => None,
+        };
         Ok(Self {
             worker_model,
             reasoning_effort: file.reasoning_effort,
@@ -869,10 +971,8 @@ impl Settings {
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
             router_key,
-            orchestrator_token: env::var_os("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE")
-                .map(fs::read_to_string)
-                .transpose()?
-                .map(|s| s.trim().to_owned()),
+            orchestrator_token,
+            run_id,
             workspace_root: env::var_os("DSH_TUI_WORKSPACE_TARGET")
                 .map(PathBuf::from)
                 .unwrap_or(env::current_dir()?),
@@ -946,6 +1046,7 @@ impl Settings {
             router_key: "test-router-key".to_string(),
             control_token: None,
             orchestrator_token: None,
+            run_id: None,
             workspace_root: env::current_dir().unwrap(),
             port_file: None,
             workflow_mode: WorkflowMode::Off,
@@ -1086,6 +1187,7 @@ mod tests {
                 port_file: None,
                 control_token_file: None,
                 acceptance_mode: None,
+                run_id: None,
             },
             "worker".into(),
             "router".into(),
@@ -1144,6 +1246,7 @@ enable_witness_tool = true
             port_file: None,
             control_token_file: Some(path.clone()),
             acceptance_mode: None,
+            run_id: None,
         };
         let settings = Settings::from_file(
             FileConfig::default(),
@@ -1220,6 +1323,7 @@ enable_witness_tool = true
                 port_file: None,
                 control_token_file: None,
                 acceptance_mode: None,
+                run_id: None,
             },
             "worker".into(),
             "router".into(),
@@ -1242,6 +1346,7 @@ enable_witness_tool = true
                 port_file: None,
                 control_token_file: None,
                 acceptance_mode: None,
+                run_id: None,
             },
             "worker".into(),
             "router".into(),
@@ -1276,6 +1381,7 @@ enable_witness_tool = true
                 port_file: None,
                 control_token_file: None,
                 acceptance_mode: None,
+                run_id: None,
             },
             "worker".into(),
             "router".into(),
@@ -1370,6 +1476,7 @@ enable_witness_tool = true
             port_file: None,
             control_token_file: None,
             acceptance_mode: None,
+            run_id: None,
         }
     }
 
@@ -1521,5 +1628,47 @@ enable_witness_tool = true
             "http://127.0.0.1:9/inference/go/systemone/v1/systemone"
         );
         assert!(go_decisions_url("not a url").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestrator_token_file_requires_0600_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!(
+            "witness-orch-token-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("orch.token");
+        fs::write(&token, "secret-orch-value\n").unwrap();
+
+        for bad_mode in [0o640, 0o604, 0o644, 0o620] {
+            let mut perms = fs::metadata(&token).unwrap().permissions();
+            perms.set_mode(bad_mode);
+            fs::set_permissions(&token, perms).unwrap();
+            let err = read_orchestrator_token_file(&token).unwrap_err();
+            assert!(err.to_string().contains("0600"), "{bad_mode:o}: {err}");
+        }
+
+        let mut ok_perms = fs::metadata(&token).unwrap().permissions();
+        ok_perms.set_mode(0o600);
+        fs::set_permissions(&token, ok_perms).unwrap();
+        assert_eq!(
+            read_orchestrator_token_file(&token).unwrap(),
+            "secret-orch-value"
+        );
+
+        let link = dir.join("orch.link");
+        std::os::unix::fs::symlink(&token, &link).unwrap();
+        assert!(read_orchestrator_token_file(&link).is_err());
+
+        fs::write(&token, "   \n").unwrap();
+        assert!(read_orchestrator_token_file(&token).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = Path.home()
@@ -18,9 +20,10 @@ RUNTIME = HOME / ".local/lib/dsh-witness"
 CONFIG = HOME / ".config/dsh"
 DSH = HOME / ".local/bin/dsh"
 TUI_HOME = HOME / ".local/state/dsh-witness/tui-home"
-USAGE = ("Usage: dsh-witness tui [--github] [--acceptance-mode off|shadow|enforce_explicit] [--receipt-file PATH] [arguments] | "
-         "dsh-witness [--profile headless] [--github] [--inherit-home] [--acceptance-mode off|shadow|enforce_explicit] [--receipt-file PATH] [--check | task]")
+USAGE = ("Usage: dsh-witness tui [--github] [--acceptance-mode off|shadow|enforce_explicit] [--contract-file PATH] [--receipt-file PATH] [arguments] | "
+         "dsh-witness [--profile headless] [--github] [--inherit-home] [--acceptance-mode off|shadow|enforce_explicit] [--contract-file PATH] [--receipt-file PATH] [--check | task]")
 ACCEPTANCE_MODES = ("off", "shadow", "enforce_explicit")
+MAX_CONTRACT_BYTES = 64 * 1024
 PROXY_NAMES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 KEYS = {
     "OPENCODE_GO_API_KEY": "opencode-go-api-key",
@@ -231,7 +234,7 @@ def tui_presets(compaction, pruner):
         }
 
 
-def overlay(base_url, token, profile, config):
+def overlay(base_url, token, profile, config, run_id=None, expected_acceptance_mode=None, has_run_contract=False, bridge_status_file=None):
     model = config["worker_model"]
     effort = config["reasoning_effort"]
     compaction = {
@@ -247,7 +250,7 @@ def overlay(base_url, token, profile, config):
         "thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024,
     }
     metadata = {
-        "bridge_version": "0.4.0",
+        "bridge_version": "0.4.1",
         "bridge_revision": repo_revision(),
         "model": model,
         "reasoning_effort": effort,
@@ -255,6 +258,20 @@ def overlay(base_url, token, profile, config):
         "pruner": pruner,
         "profile": profile,
     }
+    bridge_config = {
+        "baseURL": base_url,
+        "controlToken": token,
+        "metadata": metadata,
+        "host_policy": config["host_policy"],
+    }
+    if run_id is not None:
+        bridge_config["runId"] = run_id
+    if expected_acceptance_mode is not None:
+        bridge_config["expectedAcceptanceMode"] = expected_acceptance_mode
+    if has_run_contract:
+        bridge_config["hasRunContract"] = True
+    if bridge_status_file is not None:
+        bridge_config["statusFile"] = bridge_status_file
     patches = [
         {"id": "llm-pi-ai", "config": {"providers": {
             "opencode-go": {
@@ -282,8 +299,7 @@ def overlay(base_url, token, profile, config):
         }},
         {"insert": [{
             "id": "witness-bridge", "name": (RUNTIME / "witness-bridge.mjs").as_uri(),
-            "config": {"baseURL": base_url, "controlToken": token, "metadata": metadata,
-                       "host_policy": config["host_policy"]},
+            "config": bridge_config,
         }]},
     ]
 
@@ -353,6 +369,7 @@ def scratch_root():
 def extract_launcher_flags(args):
     """Strip launcher-only flags before '--' so dsh never sees them."""
     receipt_file = None
+    contract_file = None
     acceptance_mode = None
     rest = []
     i = 0
@@ -371,6 +388,16 @@ def extract_launcher_flags(args):
             receipt_file = arg.split("=", 1)[1]
             i += 1
             continue
+        if arg == "--contract-file":
+            if i + 1 >= len(args):
+                raise ValueError("missing value for --contract-file")
+            contract_file = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--contract-file="):
+            contract_file = arg.split("=", 1)[1]
+            i += 1
+            continue
         if arg == "--acceptance-mode":
             if i + 1 >= len(args):
                 raise ValueError("missing value for --acceptance-mode")
@@ -387,44 +414,402 @@ def extract_launcher_flags(args):
         raise ValueError(f"invalid --acceptance-mode: {acceptance_mode!r}")
     if receipt_file is not None and not receipt_file.strip():
         raise ValueError("--receipt-file must not be empty")
-    return receipt_file, acceptance_mode, rest
+    if contract_file is not None and not contract_file.strip():
+        raise ValueError("--contract-file must not be empty")
+    return receipt_file, contract_file, acceptance_mode, rest
 
 
-def write_receipt_atomic(target_path, payload):
-    target = Path(os.path.abspath(os.path.expanduser(target_path)))
-    if target.is_symlink():
-        raise ValueError(f"refusing symlink receipt target: {target}")
-    if target.exists() and not target.is_file():
-        raise ValueError(f"receipt target is not a regular file: {target}")
-    if target.parent.resolve() != target.parent:
-        raise ValueError(f"refusing symlinked receipt parent directory: {target.parent}")
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if target.parent.resolve() != target.parent or target.is_symlink():
-        raise ValueError(f"refusing symlink receipt path: {target}")
-    data = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".receipt-", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+def _is_within_workspace(path, workspace_root):
+    if workspace_root is None:
+        return False
     try:
-        os.fchmod(fd, 0o600)
+        ws = Path(os.path.realpath(os.path.expanduser(str(workspace_root))))
+        cand = Path(os.path.realpath(os.path.expanduser(str(path))))
+        return cand == ws or ws in cand.parents
+    except OSError:
+        return True
+
+
+def open_dir_anchored(dir_path, create=False, workspace_root=None, refuse_symlinks=True, label="directory"):
+    """Open an absolute directory step-by-step with O_DIRECTORY | O_NOFOLLOW."""
+    target = Path(os.path.abspath(os.path.expanduser(str(dir_path))))
+    if not target.is_absolute():
+        raise ValueError(f"{label} must be absolute: {target}")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open("/", dir_flags)
+    try:
+        parts = [p for p in target.parts if p not in ("/", "")]
+        for part in parts:
+            if part in (".", ".."):
+                raise ValueError(f"invalid path component in {label}: {target}")
+            flags = dir_flags | (nofollow if refuse_symlinks else 0)
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise ValueError(f"missing {label}: {target}") from None
+                os.mkdir(part, 0o700, dir_fd=fd)
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except OSError as err:
+                if err.errno == errno.ELOOP:
+                    raise ValueError(f"refusing symlink {label} component: {target}") from None
+                if err.errno == errno.ENOTDIR:
+                    try:
+                        if stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode):
+                            raise ValueError(f"refusing symlink {label} component: {target}") from None
+                    except OSError:
+                        pass
+                    raise ValueError(f"{label} component is not a directory: {target}") from None
+                raise
+            os.close(fd)
+            fd = next_fd
+        if _is_within_workspace(target, workspace_root):
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or (info.st_mode & 0o022):
+                raise ValueError(f"unsafe {label} inside workspace root: {target}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def load_contract_file(path_str):
+    target = Path(os.path.abspath(os.path.expanduser(path_str)))
+    if not target.name or target.name in (".", "..", "/"):
+        raise ValueError(f"invalid --contract-file path: {target}")
+    parent_fd = open_dir_anchored(target.parent, create=False, refuse_symlinks=True, label="contract parent directory")
+    file_fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            file_fd = os.open(target.name, flags, dir_fd=parent_fd)
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise ValueError(f"refusing symlink --contract-file: {target}") from None
+            raise ValueError(f"cannot open --contract-file {target}: {err}") from None
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"--contract-file must be a regular file: {target}")
+        if info.st_size > MAX_CONTRACT_BYTES:
+            raise ValueError(f"--contract-file exceeds {MAX_CONTRACT_BYTES} bytes: {target}")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, min(8192, MAX_CONTRACT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_CONTRACT_BYTES:
+                raise ValueError(f"--contract-file exceeds {MAX_CONTRACT_BYTES} bytes: {target}")
+        try:
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise ValueError(f"--contract-file must be valid UTF-8 JSON: {err}") from None
+        if not isinstance(data, dict):
+            raise ValueError("--contract-file must contain a JSON object")
+        return data
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        os.close(parent_fd)
+
+
+def check_same_contract_and_receipt(contract_path, receipt_path):
+    if contract_path is None or receipt_path is None:
+        return
+    c_abs = os.path.abspath(os.path.expanduser(contract_path))
+    r_abs = os.path.abspath(os.path.expanduser(receipt_path))
+    if c_abs == r_abs or os.path.realpath(c_abs) == os.path.realpath(r_abs):
+        raise ValueError("--receipt-file must not point to the same file as --contract-file")
+    try:
+        if os.path.samefile(c_abs, r_abs):
+            raise ValueError("--receipt-file must not alias --contract-file")
+    except FileNotFoundError:
+        pass
+
+
+def validate_receipt_target(target_path, workspace_root=None, contract_path=None):
+    check_same_contract_and_receipt(contract_path, target_path)
+    target = Path(os.path.abspath(os.path.expanduser(target_path)))
+    if not target.name or target.name in (".", "..", "/"):
+        raise ValueError(f"invalid receipt target: {target}")
+    parent_fd = open_dir_anchored(
+        target.parent,
+        create=True,
+        workspace_root=workspace_root,
+        refuse_symlinks=True,
+        label="receipt parent directory",
+    )
+    probe_name = f".receipt-probe-{secrets.token_hex(8)}"
+    probe_created = False
+    try:
+        try:
+            existing = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(existing.st_mode):
+                raise ValueError(f"refusing symlink receipt target: {target}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError(f"receipt target is not a regular file: {target}")
+            if _is_within_workspace(target, workspace_root) and (
+                existing.st_uid != os.getuid() or (existing.st_mode & 0o022)
+            ):
+                raise ValueError(f"unsafe receipt target inside workspace root: {target}")
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(probe_name, flags, 0o600, dir_fd=parent_fd)
+        probe_created = True
+        os.close(fd)
+        os.unlink(probe_name, dir_fd=parent_fd)
+        probe_created = False
+    finally:
+        if probe_created:
+            try:
+                os.unlink(probe_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def write_receipt_atomic(target_path, payload, workspace_root=None):
+    target = Path(os.path.abspath(os.path.expanduser(target_path)))
+    if not target.name or target.name in (".", "..", "/"):
+        raise ValueError(f"invalid receipt target: {target}")
+    parent_fd = open_dir_anchored(
+        target.parent,
+        create=True,
+        workspace_root=workspace_root,
+        refuse_symlinks=True,
+        label="receipt parent directory",
+    )
+    tmp_name = f".receipt-{secrets.token_hex(8)}"
+    tmp_created = False
+    try:
+        try:
+            existing = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(existing.st_mode):
+                raise ValueError(f"refusing symlink receipt target: {target}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError(f"receipt target is not a regular file: {target}")
+            if _is_within_workspace(target, workspace_root) and (
+                existing.st_uid != os.getuid() or (existing.st_mode & 0o022)
+            ):
+                raise ValueError(f"unsafe receipt target inside workspace root: {target}")
+        except FileNotFoundError:
+            pass
+        data = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+        tmp_created = True
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if target.parent.resolve() != target.parent or target.is_symlink():
-            raise ValueError(f"refusing symlink receipt path: {target}")
-        os.replace(tmp_path, target)
-    except Exception:
         try:
-            tmp_path.unlink()
-        except OSError:
+            check_existing = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(check_existing.st_mode) or not stat.S_ISREG(check_existing.st_mode):
+                raise ValueError(f"refusing unsafe receipt target: {target}")
+        except FileNotFoundError:
             pass
-        raise
+        os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_created = False
+        os.fsync(parent_fd)
+    finally:
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
 
 
-def fetch_and_write_receipt(base_url, authority_value, receipt_path, acceptance_mode):
+def _write_error_receipt(receipt_path, status, error, acceptance_mode, run_id=None, workspace_root=None):
+    if receipt_path is None:
+        return
+    payload = {
+        "schema_version": 1,
+        "status": status,
+        "enforced": False,
+        "acceptance_mode": acceptance_mode or "unknown",
+        "error": error,
+        "timestamp_ms": int(time.time() * 1000),
+    }
+    if run_id is not None:
+        payload["run_id"] = run_id
+    try:
+        write_receipt_atomic(receipt_path, payload, workspace_root=workspace_root)
+    except (OSError, ValueError) as write_err:
+        print(f"dsh-witness: receipt write failed: {write_err}", file=sys.stderr)
+
+
+def register_run_contract(base_url, authority_value, run_id, contract_data):
+    if "run_id" in contract_data and contract_data["run_id"] != run_id:
+        raise ValueError("--contract-file run_id conflicts with launcher-generated run_id")
+    if "expected_revision" in contract_data and contract_data["expected_revision"] != 0:
+        raise ValueError("--contract-file expected_revision must be 0")
+    payload = dict(contract_data)
+    payload["run_id"] = run_id
+    payload["expected_revision"] = 0
+    payload.setdefault("idempotency_key", f"launch-{run_id}")
+    body = json.dumps(payload).encode("utf-8")
+    if len(body) > MAX_CONTRACT_BYTES:
+        raise ValueError(f"run contract payload exceeds {MAX_CONTRACT_BYTES} bytes")
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(
-        f"{base_url}/witness/receipt",
+        f"{base_url}/witness/run-contract",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-witness-control-token": authority_value,
+        },
+        method="POST",
+    )
+    try:
+        with local.open(request, timeout=5.0) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as err:
+        raw = err.read(1024).decode("utf-8", errors="replace").strip()
+        detail = raw
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                detail = parsed["error"]
+        except json.JSONDecodeError:
+            pass
+        raise RuntimeError(f"run-contract registration failed (HTTP {err.code}: {detail})") from None
+    except (OSError, ValueError, json.JSONDecodeError) as err:
+        raise RuntimeError(f"run-contract registration failed: {err}") from None
+    if (
+        not isinstance(result, dict)
+        or result.get("run_id") != run_id
+        or not isinstance(result.get("task_id"), str)
+        or not result["task_id"]
+        or not isinstance(result.get("contract_revision"), int)
+        or isinstance(result.get("contract_revision"), bool)
+        or result["contract_revision"] < 1
+    ):
+        raise RuntimeError("run-contract registration returned an invalid response")
+    return result
+
+
+MAX_BRIDGE_STATUS_BYTES = 4096
+
+
+def write_bridge_status_init(status_path, run_id=None):
+    """Pre-create a 0600 ok marker so deleting it on fault-write failure fails closed."""
+    target = Path(os.path.abspath(os.path.expanduser(status_path)))
+    parent_fd = open_dir_anchored(
+        target.parent,
+        create=False,
+        refuse_symlinks=True,
+        label="bridge status parent directory",
+    )
+    try:
+        payload = {"status": "ok"}
+        if run_id is not None:
+            payload["run_id"] = run_id
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def read_bridge_fault(status_path, expected_run_id=None, require_status_file=False):
+    """Read a synchronous fail-closed fault latch written by witness-bridge.mjs."""
+    if status_path is None:
+        return "missing_bridge_status" if require_status_file else None
+    target = Path(os.path.abspath(os.path.expanduser(status_path)))
+    if not target.name or target.name in (".", "..", "/"):
+        return "invalid_bridge_status"
+    try:
+        parent_fd = open_dir_anchored(
+            target.parent,
+            create=False,
+            refuse_symlinks=True,
+            label="bridge status parent directory",
+        )
+    except (OSError, ValueError):
+        return "invalid_bridge_status"
+    file_fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            file_fd = os.open(target.name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return "missing_bridge_status" if require_status_file else None
+        except OSError:
+            return "invalid_bridge_status"
+        info = os.fstat(file_fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or (info.st_mode & 0o022)
+            or info.st_size > MAX_BRIDGE_STATUS_BYTES
+        ):
+            return "invalid_bridge_status"
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, MAX_BRIDGE_STATUS_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_BRIDGE_STATUS_BYTES:
+                return "invalid_bridge_status"
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(data, dict):
+            return "invalid_bridge_status"
+        if expected_run_id is not None and "run_id" in data and data["run_id"] != expected_run_id:
+            return "invalid_bridge_status"
+        status = data.get("status")
+        if status == "ok":
+            if require_status_file and expected_run_id is not None and data.get("run_id") != expected_run_id:
+                return "invalid_bridge_status"
+            return None
+        if status != "infrastructure_error":
+            return "invalid_bridge_status"
+        error = data.get("error")
+        if not isinstance(error, str) or not error.strip():
+            return "invalid_bridge_status"
+        return error.strip()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return "invalid_bridge_status"
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        os.close(parent_fd)
+
+
+def fetch_and_write_receipt(
+    base_url,
+    authority_value,
+    receipt_path,
+    acceptance_mode,
+    run_id=None,
+    registered_task_id=None,
+    workspace_root=None,
+    bridge_status_file=None,
+    require_status_file=False,
+):
+    local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"{base_url}/witness/receipt"
+    if run_id:
+        url = f"{url}?run_id={urllib.parse.quote(run_id, safe='')}"
+    request = urllib.request.Request(
+        url,
         headers={"x-witness-control-token": authority_value},
     )
     now_ms = int(time.time() * 1000)
@@ -433,37 +818,91 @@ def fetch_and_write_receipt(base_url, authority_value, receipt_path, acceptance_
             payload = json.load(response)
             if not isinstance(payload, dict) or "schema_version" not in payload:
                 raise ValueError("invalid receipt payload")
+            if run_id and (registered_task_id is not None or "run_id" in payload):
+                if payload.get("run_id") != run_id:
+                    raise ValueError("receipt run_id mismatch")
+            if registered_task_id is not None and payload.get("task_id") != registered_task_id:
+                raise ValueError("receipt task_id mismatch")
+            rev = payload.get("contract_revision")
+            if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1:
+                raise ValueError("invalid receipt contract_revision")
     except urllib.error.HTTPError as err:
+        err_code = None
+        try:
+            err_body = json.loads(err.read(1024).decode("utf-8", errors="replace"))
+            if isinstance(err_body, dict) and isinstance(err_body.get("error"), str):
+                err_code = err_body["error"]
+        except (OSError, json.JSONDecodeError):
+            pass
         if err.code == 404:
+            status = "not_finalized" if err_code == "not_finalized" else "no_explicit_contract"
             payload = {
                 "schema_version": 1,
-                "status": "no_explicit_contract",
-                "detail": "no_explicit_receipt",
+                "status": status,
+                "detail": err_code or status,
                 "enforced": False,
                 "acceptance_mode": acceptance_mode,
                 "timestamp_ms": now_ms,
             }
+            if run_id:
+                payload["run_id"] = run_id
+        elif err.code == 409:
+            payload = {
+                "schema_version": 1,
+                "status": "receipt_stale",
+                "error": err_code or "receipt_stale",
+                "enforced": False,
+                "acceptance_mode": acceptance_mode,
+                "timestamp_ms": now_ms,
+            }
+            if run_id:
+                payload["run_id"] = run_id
         else:
             print(f"dsh-witness: failed to fetch receipt (HTTP {err.code})", file=sys.stderr)
             payload = {
                 "schema_version": 1,
-                "status": "receipt_unavailable",
+                "status": "infrastructure_error",
                 "enforced": False,
                 "acceptance_mode": acceptance_mode,
                 "error": f"http_{err.code}",
                 "timestamp_ms": now_ms,
             }
-    except (OSError, ValueError, json.JSONDecodeError):
-        print("dsh-witness: failed to fetch receipt", file=sys.stderr)
+            if run_id:
+                payload["run_id"] = run_id
+    except (OSError, ValueError, json.JSONDecodeError) as err:
+        print(f"dsh-witness: failed to fetch receipt: {err}", file=sys.stderr)
         payload = {
             "schema_version": 1,
-            "status": "receipt_unavailable",
+            "status": "infrastructure_error",
             "enforced": False,
             "acceptance_mode": acceptance_mode,
-            "error": "unavailable",
+            "error": str(err) or "unavailable",
             "timestamp_ms": now_ms,
         }
-    write_receipt_atomic(receipt_path, payload)
+        if run_id:
+            payload["run_id"] = run_id
+    fault = read_bridge_fault(
+        bridge_status_file,
+        expected_run_id=run_id,
+        require_status_file=require_status_file,
+    )
+    if fault is not None:
+        if payload.get("status") in ("incomplete", "rejected", "blocked"):
+            payload = dict(payload)
+            payload.setdefault("bridge_error", fault)
+        else:
+            existing_error = payload.get("error") if payload.get("status") == "infrastructure_error" else None
+            payload = {
+                "schema_version": 1,
+                "status": "infrastructure_error",
+                "enforced": False,
+                "acceptance_mode": acceptance_mode,
+                "error": existing_error or fault,
+                "timestamp_ms": now_ms,
+            }
+            if run_id:
+                payload["run_id"] = run_id
+    write_receipt_atomic(receipt_path, payload, workspace_root=workspace_root)
 
 
 def main(args):
@@ -471,13 +910,49 @@ def main(args):
     authority_token = os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN", "").strip()
     os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE", None)
     receipt_env = os.environ.pop("DSH_WITNESS_RECEIPT_FILE", "").strip()
+    contract_env = os.environ.pop("DSH_WITNESS_CONTRACT_FILE", "").strip()
     acceptance_env_raw = os.environ.pop("DSH_WITNESS_ACCEPTANCE_MODE", None)
+    os.environ.pop("DSH_WITNESS_RUN_ID", None)
+    os.environ.pop("DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE", None)
+    os.environ.pop("DSH_WITNESS_HAS_RUN_CONTRACT", None)
     acceptance_env = acceptance_env_raw.strip() if acceptance_env_raw is not None else None
     if acceptance_env is not None and acceptance_env not in ACCEPTANCE_MODES:
         raise ValueError(f"invalid DSH_WITNESS_ACCEPTANCE_MODE: {acceptance_env!r}")
-    receipt_arg, acceptance_arg, args = extract_launcher_flags(args)
+    receipt_arg, contract_arg, acceptance_arg, args = extract_launcher_flags(args)
     receipt_file = receipt_arg if receipt_arg is not None else (receipt_env or None)
+    contract_file = contract_arg if contract_arg is not None else (contract_env or None)
     acceptance_mode = acceptance_arg if acceptance_arg is not None else acceptance_env
+    run_id = secrets.token_hex(16)
+    contract_data = None
+    workspace_target = os.environ.get("DSH_TUI_WORKSPACE_TARGET") or os.getcwd()
+    check_same_contract_and_receipt(contract_file, receipt_file)
+    if contract_file is not None:
+        if args == ["--check"]:
+            raise ValueError("--contract-file cannot be combined with --check")
+        if acceptance_mode in ("off", "shadow"):
+            _write_error_receipt(
+                receipt_file,
+                "invalid_contract",
+                "acceptance_mode_mismatch",
+                acceptance_mode,
+                run_id=run_id,
+                workspace_root=workspace_target,
+            )
+            raise ValueError(f"--contract-file requires --acceptance-mode enforce_explicit (got {acceptance_mode})")
+        if acceptance_mode is None:
+            acceptance_mode = "enforce_explicit"
+        try:
+            contract_data = load_contract_file(contract_file)
+        except (OSError, ValueError) as err:
+            _write_error_receipt(
+                receipt_file,
+                "invalid_contract",
+                str(err),
+                acceptance_mode,
+                run_id=run_id,
+                workspace_root=workspace_target,
+            )
+            raise
     profile = "headless"
     if args[:2] in (["--profile", "tui"], ["--profile", "dsh-tui"]):
         profile, args = "dsh-tui", args[2:]
@@ -521,6 +996,8 @@ def main(args):
     ):
         if not path.is_file() or (path.stat().st_mode & 0o022):
             raise ValueError(f"dsh-witness: the {label} at {path} is missing or writable beyond its owner")
+    if args != ["--check"] and receipt_file is not None:
+        validate_receipt_target(receipt_file, workspace_root=workspace_target, contract_path=contract_file)
     isolated = prepare_profiles() if not inherit_home and args != ["--check"] else None
 
     proxy_env = {name: value for name, value in os.environ.items()
@@ -552,6 +1029,7 @@ def main(args):
         proxy_env["DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE"] = str(authority)
         port = temp / "port"
         patch = temp / "patch.yml"
+        bridge_status = temp / "bridge-status.json"
         loader = loader_path()
         command = ([loader] if loader else []) + [
             str(RUNTIME / "witness-proxy"),
@@ -560,6 +1038,8 @@ def main(args):
         ]
         if acceptance_mode is not None:
             command.extend(["--acceptance-mode", acceptance_mode])
+        if args != ["--check"]:
+            command.extend(["--run-id", run_id])
         if upstream := os.environ.get("DSH_WITNESS_UPSTREAM_PROXY"):
             command.extend(["--upstream-proxy", upstream])
         proxy_env.pop("DSH_WITNESS_RUN_TMP", None)
@@ -596,6 +1076,34 @@ def main(args):
                         f"(proxy={proxy_rev}, bridge={bridge_rev})"
                     )
                     return 0
+                effective_mode = config.get("acceptance_mode", "shadow")
+                registered_task_id = None
+                if contract_data is not None:
+                    if effective_mode != "enforce_explicit":
+                        _write_error_receipt(
+                            receipt_file,
+                            "contract_registration_failed",
+                            "acceptance_mode_mismatch",
+                            effective_mode,
+                            run_id=run_id,
+                            workspace_root=workspace_target,
+                        )
+                        raise RuntimeError(
+                            f"witness-proxy started with acceptance_mode={effective_mode}, expected enforce_explicit"
+                        )
+                    try:
+                        reg = register_run_contract(base_url, authority_value, run_id, contract_data)
+                    except (RuntimeError, ValueError) as err:
+                        _write_error_receipt(
+                            receipt_file,
+                            "contract_registration_failed",
+                            str(err),
+                            effective_mode,
+                            run_id=run_id,
+                            workspace_root=workspace_target,
+                        )
+                        raise
+                    registered_task_id = reg["task_id"]
                 if github:
                     # DSH's workspace-write sandbox mounts a private /tmp.
                     TUI_HOME.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -644,10 +1152,25 @@ def main(args):
                 )
                 if (HOME / ".rustup").is_dir():
                     dsh_env["RUSTUP_HOME"] = str(HOME / ".rustup")
+                dsh_env["DSH_WITNESS_RUN_ID"] = run_id
+                expected_mode = "enforce_explicit" if (contract_data is not None or effective_mode == "enforce_explicit") else None
+                if expected_mode is not None:
+                    dsh_env["DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE"] = expected_mode
+                if contract_data is not None:
+                    dsh_env["DSH_WITNESS_HAS_RUN_CONTRACT"] = "1"
                 if os.environ.get("DSH_WITNESS_DEBUG"):
                     added = sorted(name for name in dsh_env if name not in proxy_env)
                     print("dsh-witness: worker env adds", ", ".join(added), file=sys.stderr)
-                patches = overlay(base_url, token, profile, config)
+                patches = overlay(
+                    base_url,
+                    token,
+                    profile,
+                    config,
+                    run_id=run_id,
+                    expected_acceptance_mode=expected_mode,
+                    has_run_contract=contract_data is not None,
+                    bridge_status_file=str(bridge_status),
+                )
                 if profile == "headless":
                     args = ["--add-dir", str(scratch), *args]
                 else:
@@ -656,23 +1179,36 @@ def main(args):
                         "workspaceRoot": dsh_env["DSH_TUI_WORKSPACE_TARGET"],
                         "additionalWritableRoots": [str(scratch)],
                     }})
+                require_status_file = receipt_file is not None and (
+                    effective_mode == "enforce_explicit" or contract_data is not None
+                )
+                if require_status_file:
+                    write_bridge_status_init(bridge_status, run_id=run_id)
                 patch.write_text(json.dumps(patches))
                 worker = subprocess.Popen(
                     [DSH, "--profile", profile, "--patch", patch, *args], env=dsh_env
                 )
                 try:
                     code = worker.wait()
+                    exit_code = code if code >= 0 else 128 - code
                     if receipt_file is not None:
                         try:
                             fetch_and_write_receipt(
                                 base_url,
                                 authority_value,
                                 receipt_file,
-                                config.get("acceptance_mode", "shadow"),
+                                effective_mode,
+                                run_id=run_id if registered_task_id is not None else None,
+                                registered_task_id=registered_task_id,
+                                workspace_root=workspace_target,
+                                bridge_status_file=bridge_status,
+                                require_status_file=require_status_file,
                             )
                         except (OSError, ValueError) as error:
                             print(f"dsh-witness: receipt write failed: {error}", file=sys.stderr)
-                    return code if code >= 0 else 128 - code
+                            if exit_code == 0:
+                                exit_code = 1
+                    return exit_code
                 finally:
                     stop(worker)
             finally:

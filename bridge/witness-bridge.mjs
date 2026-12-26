@@ -39,7 +39,7 @@ import { createCheckRuntime } from "./witness-check.mjs";
 import { checkInvocationMetadata, classifyCheckInvocation, createTestOutcomeTracker, shadowTestOutcome } from "./witness-verifier.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { posix as posixPath } from "node:path";
 
@@ -60,7 +60,7 @@ export function classifyAnchorEvidence(selected) {
   return { confirmed, deadEnds };
 }
 export const inject = ["tools", "commands"];
-export const BRIDGE_VERSION = "0.4.0";
+export const BRIDGE_VERSION = "0.4.1";
 function readRevisionFile(url) {
   try {
     const info = lstatSync(url);
@@ -198,8 +198,60 @@ export function apply(ctx, config) {
       grants: new Map(),
       approvalDisposer: null,
       approvalFlags: null,
+      pinnedByScope: new Map(),
+      deliveryByTask: new Map(),
+      expectedAcceptanceMode: null,
+      runId: null,
+      expectRunContract: false,
+      configFailed: false,
+      failClosedReason: null,
+      statusFile: null,
+      faultLatched: false,
     };
     registrationStores.set(ctx, registration);
+  }
+  registration.pinnedByScope = registration.pinnedByScope || new Map();
+  registration.deliveryByTask = registration.deliveryByTask || new Map();
+  registration.configFailed = false;
+  registration.failClosedReason = null;
+  registration.statusFile = typeof config?.statusFile === "string" && config.statusFile.startsWith("/")
+    ? config.statusFile : null;
+  registration.faultLatched = false;
+  const rawExpectedMode = config?.expectedAcceptanceMode ?? process.env.DSH_WITNESS_EXPECTED_ACCEPTANCE_MODE;
+  if (rawExpectedMode != null && String(rawExpectedMode).trim() !== "") {
+    const mode = String(rawExpectedMode).trim();
+    if (["off", "shadow", "enforce_explicit"].includes(mode)) {
+      registration.expectedAcceptanceMode = mode;
+    } else {
+      registration.expectedAcceptanceMode = "enforce_explicit";
+      registration.configFailed = true;
+      registration.failClosedReason = "invalid_expected_acceptance_mode";
+    }
+  } else {
+    registration.expectedAcceptanceMode = null;
+  }
+  const rawRunId = config?.runId ?? process.env.DSH_WITNESS_RUN_ID;
+  if (rawRunId != null && String(rawRunId).trim() !== "") {
+    const rid = String(rawRunId).trim();
+    if (/^[A-Za-z0-9._-]{1,128}$/.test(rid)) {
+      registration.runId = rid;
+    } else {
+      registration.runId = null;
+      if (registration.expectedAcceptanceMode === "enforce_explicit") {
+        registration.configFailed = true;
+        registration.failClosedReason = "invalid_run_id";
+      }
+    }
+  } else {
+    registration.runId = null;
+  }
+  registration.expectRunContract = config?.hasRunContract === true || process.env.DSH_WITNESS_HAS_RUN_CONTRACT === "1";
+  if (registration.expectRunContract && !registration.runId) {
+    registration.configFailed = true;
+    registration.failClosedReason = registration.failClosedReason || "missing_run_id";
+  }
+  if (registration.configFailed) {
+    recordBridgeFault(registration, registration.failClosedReason);
   }
   registration.base = base;
   // /witness/approval-assess is control-token-protected exactly like the other
@@ -480,12 +532,49 @@ export function apply(ctx, config) {
         (remote) => {
           if (generation === registration.generation) {
             registration.config = { ...registration.config, ...remote };
+            if (registration.expectedAcceptanceMode === "enforce_explicit") {
+              if (remote.acceptance_mode !== "enforce_explicit") {
+                registration.configFailed = true;
+                registration.failClosedReason = "acceptance_mode_mismatch";
+                recordBridgeFault(registration, registration.failClosedReason);
+                bridgeWarning(ctx, `GET /witness/config returned acceptance_mode=${remote.acceptance_mode || "missing"}, expected enforce_explicit; failing closed.`);
+              } else if (registration.expectRunContract && remote.run_id !== registration.runId) {
+                registration.configFailed = true;
+                registration.failClosedReason = "run_id_mismatch";
+                recordBridgeFault(registration, registration.failClosedReason);
+                bridgeWarning(ctx, `GET /witness/config run_id mismatch; failing closed.`);
+              } else if (registration.expectRunContract && remote.has_run_contract === false) {
+                registration.configFailed = true;
+                registration.failClosedReason = "run_contract_missing";
+                recordBridgeFault(registration, registration.failClosedReason);
+                bridgeWarning(ctx, `GET /witness/config reported has_run_contract=false; failing closed.`);
+              } else if (registration.runId && remote.run_id && remote.run_id !== registration.runId) {
+                registration.configFailed = true;
+                registration.failClosedReason = "run_id_mismatch";
+                recordBridgeFault(registration, registration.failClosedReason);
+                bridgeWarning(ctx, `GET /witness/config run_id mismatch; failing closed.`);
+              } else if (!registration.failClosedReason) {
+                registration.configFailed = false;
+                if (remote.run_id && !registration.runId) registration.runId = remote.run_id;
+                if (remote.has_run_contract === true) registration.expectRunContract = true;
+              }
+            } else {
+              if (remote.run_id && !registration.runId) registration.runId = remote.run_id;
+              if (remote.has_run_contract === true) registration.expectRunContract = true;
+            }
             syncApprovalAssist(ctx, registration, remote);
           }
         },
         (error) => {
           if (generation === registration.generation) {
-            bridgeWarning(ctx, `GET /witness/config failed: ${error.message}. Check witness-proxy; keeping the current tool configuration.`);
+            if (registration.expectedAcceptanceMode === "enforce_explicit" || registration.expectRunContract) {
+              registration.configFailed = true;
+              registration.failClosedReason = "config_unavailable";
+              recordBridgeFault(registration, registration.failClosedReason);
+              bridgeWarning(ctx, `GET /witness/config failed under expected enforce_explicit: ${error.message}; failing closed.`);
+            } else {
+              bridgeWarning(ctx, `GET /witness/config failed: ${error.message}. Check witness-proxy; keeping the current tool configuration.`);
+            }
           }
         },
       );
@@ -496,7 +585,8 @@ export function apply(ctx, config) {
 
   ctx.on("agent/turn-stopping", ({ agent }) => {
     if (!agent) return;
-    if (remindersOn && typeof agent.steer === "function") {
+    const explicitEnforced = diagnostics.isExplicitEnforced?.(agent) === true;
+    if (remindersOn && !explicitEnforced && !diagnostics.enforced() && typeof agent.steer === "function") {
       const reminder = takeReminder(verification, agent);
       if (reminder) {
         try {
@@ -511,9 +601,9 @@ export function apply(ctx, config) {
       diagnostics.shadowGoals?.(agent);
       return diagnostics.flush(agent);
     });
-    // Experimental review must finish its bounded verdict before the driver
+    // Experimental review and explicit enforcement must finish before the driver
     // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
-    if (diagnostics.experimental() || diagnostics.enforced()) return done;
+    if (diagnostics.experimental() || diagnostics.enforced() || explicitEnforced || diagnostics.isFailClosed?.()) return done;
     // Headless tears the proxy down on exit. An interactive session can
     // display the pending outcome via /witness status while it settles.
     if (process.env.DSH_TUI_BACKEND !== "dsh") return done;
@@ -531,9 +621,9 @@ export function apply(ctx, config) {
     if (!userText || !payload?.agent) {
       const injected = diagnostics.inject(payload?.agent, decision, payload?.turn);
       if (injected && typeof injected.then === "function") {
-        return injected.then((step) => compaction.deliver(payload?.agent, step));
+        return injected.then((step) => step?.kind === "reject" ? step : compaction.deliver(payload?.agent, step));
       }
-      return compaction.deliver(payload?.agent, injected);
+      return injected?.kind === "reject" ? injected : compaction.deliver(payload?.agent, injected);
     }
     if (remindersOn) {
       const key = `${payload.turn ?? ""}:${userText}`;
@@ -544,8 +634,16 @@ export function apply(ctx, config) {
     }
     // Normally DSH awaits tool discovery first. Also handle hosts that
     // propose the first step concurrently with the initial config fetch.
-    return Promise.all([decision, waitForConfig(registration, payload.signal)]).then(([step, ready]) => {
-      if (ready && step?.kind === "enter") diagnostics.begin(payload.agent, userText, payload.step, payload.turn);
+    return Promise.all([decision, waitForConfig(registration, payload.signal)]).then(async ([step, ready]) => {
+      if (ready && step?.kind === "enter") {
+        const bindWait = diagnostics.begin(payload.agent, userText, payload.step, payload.turn);
+        if (bindWait && typeof bindWait.then === "function") {
+          const outcome = await bindWait;
+          if (outcome?.blocked === true) {
+            return { kind: "reject", reason: outcome.reason || "witness_turn_registration_failed" };
+          }
+        }
+      }
       return compaction.deliver(payload.agent, step);
     });
   });
@@ -2740,6 +2838,54 @@ function bridgeWarning(ctx, message) {
   else console.warn(line);
 }
 
+// Synchronous fail-closed latch read by the launcher after worker exit so a
+// lost /witness/events or /witness/accept call can never surface a stale accepted receipt.
+function recordBridgeFault(registration, reason) {
+  if (!registration?.statusFile || registration.faultLatched) return;
+  const enforced = registration.expectedAcceptanceMode === "enforce_explicit" ||
+    registration.expectRunContract === true ||
+    registration.config?.acceptance_mode === "enforce_explicit" ||
+    (registration.pinnedByScope && registration.pinnedByScope.size > 0);
+  if (!enforced) return;
+  const cleanReason = String(reason || "event_delivery_failed").replace(/[^\w.-]/g, "_").slice(0, 64) || "event_delivery_failed";
+  const payloadBuf = Buffer.from(
+    JSON.stringify({
+      status: "infrastructure_error",
+      error: cleanReason,
+      ...(registration.runId ? { run_id: registration.runId } : {}),
+    }) + "\n",
+    "utf8",
+  );
+  let fd;
+  try {
+    fd = openSync(
+      registration.statusFile,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW || 0),
+      0o600,
+    );
+    let offset = 0;
+    while (offset < payloadBuf.length) {
+      const written = writeSync(fd, payloadBuf, offset, payloadBuf.length - offset);
+      if (written <= 0) throw new Error("short write");
+      offset += written;
+    }
+    fsyncSync(fd);
+    registration.faultLatched = true;
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+      fd = undefined;
+    }
+    // Remove any pre-initialized "ok" marker so the launcher fails closed on missing status.
+    try { unlinkSync(registration.statusFile); } catch {}
+    console.warn(`[witness-bridge] failed to persist fault status (${err?.code || "error"}): ${cleanReason}`);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
 async function loadToolConfig(base, metadata = null) {
   const headers = metadata ? { "x-witness-bridge-meta": JSON.stringify(metadata) } : undefined;
   const response = await fetch(`${base}/witness/config`, {
@@ -2771,6 +2917,16 @@ async function loadToolConfig(base, metadata = null) {
       throw new Error("invalid acceptance_mode");
     }
     flags.acceptance_mode = config.acceptance_mode;
+  }
+  if (Object.hasOwn(config, "run_id") && config.run_id !== null) {
+    if (typeof config.run_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(config.run_id)) {
+      throw new Error("invalid run_id");
+    }
+    flags.run_id = config.run_id;
+  }
+  if (Object.hasOwn(config, "has_run_contract")) {
+    if (typeof config.has_run_contract !== "boolean") throw new Error("invalid has_run_contract");
+    flags.has_run_contract = config.has_run_contract;
   }
   for (const key of ["enable_consult_tool", "enable_doc_tools", "automatic_diagnostics", "experimental_review"]) {
     if (!Object.hasOwn(config, key)) continue;
@@ -5321,9 +5477,22 @@ function taskDiagnostics(registration) {
   const diagnosticsActive = (flags) => experimentalMode(flags)
     ? true
     : flags?.automatic_diagnostics === true && flags?.workflow_mode === "advisory";
-  const enabled = (flags) => diagnosticsActive(flags) || enforceExplicitMode(flags);
+  const isExpectedEnforce = () => registration.expectedAcceptanceMode === "enforce_explicit" || registration.expectRunContract === true;
+  const isFailClosed = () => isExpectedEnforce() && registration.configFailed === true;
+  const enabled = (flags) => diagnosticsActive(flags) || enforceExplicitMode(flags) || isExpectedEnforce();
   const key = (agent) => agent?.session || agent;
   const unavailable = { status: "unavailable", summary: "Jev diagnostic unavailable" };
+  const scopeKeyOf = (headers) => `${headers?.["x-witness-session"] || ""}\0${headers?.["x-witness-agent"] || ""}`;
+  const failClosedResult = (reason) => ({
+    _server_enforced: true,
+    enforced: true,
+    status: "blocked",
+    reason: reason || "enforce_config_unavailable",
+    remaining: [],
+    required_checks: [],
+    continuations_used: 0,
+    continuation_allowed: false,
+  });
 
   const SNAPSHOT_EVENTS = new Set(["task_started", "check_started", "check_finished"]);
   const SNAPSHOT_EVENT_TIMEOUT_MS = 5000;
@@ -5334,22 +5503,45 @@ function taskDiagnostics(registration) {
   ]);
 
   function taskIdentity(task) {
+    if (typeof task.pinnedTaskId === "string" && task.pinnedTaskId) {
+      task.taskId = task.pinnedTaskId;
+      return task.pinnedTaskId;
+    }
     return task.taskId ||= createHash("sha256")
       .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
       .digest("hex").slice(0, 16);
+  }
+
+  function ensureDeliveryState(task) {
+    if (task.deliveryState) return task.deliveryState;
+    const id = task.pinnedTaskId || task.taskId || null;
+    const existing = id ? registration.deliveryByTask?.get(id) : null;
+    const state = existing || {
+      queue: Promise.resolve(task.delivery),
+      failed: task.deliveryFailed === true,
+      historyLostSent: task.historyLostSent === true,
+    };
+    task.deliveryState = state;
+    if (id && task.pinnedTaskId) registration.deliveryByTask?.set(id, state);
+    return state;
   }
 
   function emit(task, type, fields = {}) {
     if (!task || task.cancelled || !registration.controlToken) return;
     const event = { type, task_id: taskIdentity(task), event_id: randomUUID(), ...fields };
     const timeoutMs = SNAPSHOT_EVENTS.has(type) ? SNAPSHOT_EVENT_TIMEOUT_MS : LIGHT_EVENT_TIMEOUT_MS;
-    // Preserve host dispatch order, including callbacks that DSH does not await.
-    return task.delivery = Promise.resolve(task.delivery).then(async () => {
-      if (task.historyLostSent) return;
-      if (task.deliveryFailed) event.history_lost = true;
+    const state = ensureDeliveryState(task);
+    // Preserve host dispatch order across turns on the same pinned task,
+    // including callbacks that DSH does not await.
+    const next = Promise.resolve(state.queue).then(async () => {
+      if (state.historyLostSent) return;
+      if (state.failed) event.history_lost = true;
       const res = await postJsonResult(registration.base, "/witness/events", event, timeoutMs, task.headers);
       if (res.ok) {
-        if (event.history_lost) task.historyLostSent = true;
+        if (event.history_lost) {
+          state.historyLostSent = true;
+          task.historyLostSent = true;
+        }
       } else if (
         type === "log_read" &&
         res.status === 409 &&
@@ -5357,12 +5549,20 @@ function taskDiagnostics(registration) {
       ) {
         // Observation error for an unrecorded check_id must not trigger history_lost.
       } else {
+        state.failed = true;
         task.deliveryFailed = true;
+        if (isExpectedEnforce() || enforceExplicitMode(registration.config) || task.explicitBound === true) {
+          recordBridgeFault(registration, type === "turn_started" ? "turn_start_unavailable" : "event_delivery_failed");
+        }
         if (res.status === 507 && String(res.error || "").includes("ledger capacity exhausted")) {
+          state.historyLostSent = true;
           task.historyLostSent = true;
         }
       }
     });
+    state.queue = next;
+    task.delivery = next;
+    return next;
   }
 
   function boundedEvaluatePayload(task, source) {
@@ -5754,12 +5954,21 @@ function taskDiagnostics(registration) {
     if (saved.funnel && saved.currentCount) {
       saved.funnel.resumed_untracked = (saved.funnel.resumed_untracked || 0) + saved.currentCount;
     }
+    const runMismatch = Boolean(
+      saved.pinnedTaskId &&
+      (saved.runId || registration.runId) &&
+      saved.runId !== registration.runId,
+    );
     const task = {
-      ...saved, headers, restored: true, ready: Promise.resolve(),
+      ...saved, headers, restored: true, runMismatch, ready: Promise.resolve(),
+      ...(runMismatch
+        ? { pinnedTaskId: undefined, runId: undefined, explicitBound: false, taskId: undefined }
+        : (typeof saved.pinnedTaskId === "string" && saved.pinnedTaskId
+          ? { pinnedTaskId: saved.pinnedTaskId, taskId: saved.pinnedTaskId } : {})),
       requirementSpecs: Array.isArray(saved.requirementSpecs) && saved.requirementSpecs.length
         ? normalizeRequirements(saved.requirementSpecs) : normalizeRequirements(saved.requirements || []),
       evidenceArchive: [],
-      continuations: Number.isSafeInteger(saved.continuations) ? Math.min(saved.continuations, 1) : 0,
+      continuations: runMismatch ? 0 : (Number.isSafeInteger(saved.continuations) ? Math.min(saved.continuations, 1) : 0),
       verdictCache: new Map(),
       limitation: typeof saved.limitation === "string" && saved.limitation ? saved.limitation : null,
       reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
@@ -5769,6 +5978,12 @@ function taskDiagnostics(registration) {
       untrackedWriter: saved.untrackedWriter === true,
       historicalOutcome: saved.outcome, outcome: null,
     };
+    if (!runMismatch && task.pinnedTaskId) {
+      registration.pinnedByScope?.set(scopeKeyOf(headers), {
+        taskId: task.pinnedTaskId,
+        runId: task.runId || null,
+      });
+    }
     tasks.set(key(agent), task);
     return task;
   }
@@ -5832,13 +6047,23 @@ function taskDiagnostics(registration) {
     }
     enforceBodyByteCap(body, wireSelected.length);
     if (kind === "acceptance" && !skipServerAccept) {
+      if (isFailClosed() || task.bindFailed) {
+        const failRes = failClosedResult(task.bindError || registration.failClosedReason);
+        task.lastDiagnosticId = id;
+        return { ...failRes, diagnostic_id: id };
+      }
       const consumeContinuation = trigger === "turn_stopping";
-      if (enforceExplicitMode(registration.config)) {
+      if (enforceExplicitMode(registration.config) || task.explicitBound) {
         if (consumeContinuation) await emit(task, "report_submitted", { report_text: body.context });
         const accepted = await requestServerAccept(task, body.context, consumeContinuation);
         if (accepted._server_enforced) {
           task.lastDiagnosticId = id;
           return { ...accepted, diagnostic_id: id };
+        }
+        if (task.explicitBound) {
+          const failRes = failClosedResult("explicit_contract_missing");
+          task.lastDiagnosticId = id;
+          return { ...failRes, diagnostic_id: id };
         }
         if (!consumeContinuation && accepted.enforced === false) {
           await emit(task, "report_submitted", { report_text: body.context });
@@ -5962,8 +6187,10 @@ function taskDiagnostics(registration) {
   }
 
   async function requestServerAccept(task, reportText, consumeContinuation = true) {
-    await task.delivery;
-    const historyLost = task.deliveryFailed === true && !task.historyLostSent;
+    const state = ensureDeliveryState(task);
+    await state.queue;
+    const historyLost = (state.failed === true || task.deliveryFailed === true) &&
+      !(state.historyLostSent === true || task.historyLostSent === true);
     const payload = {
       task_id: taskIdentity(task),
       report_text: diagnosticText(reportText || "", 16000),
@@ -5983,6 +6210,11 @@ function taskDiagnostics(registration) {
     }
     const res = await postJsonResult(registration.base, "/witness/accept", payload, MODEL_TIMEOUT_MS, task.headers);
     if (!res.ok) {
+      if (isExpectedEnforce() || enforceExplicitMode(registration.config) || task.explicitBound === true) {
+        if (res.status !== 409 || historyLost) {
+          recordBridgeFault(registration, historyLost ? "event_history_lost" : "accept_unavailable");
+        }
+      }
       return {
         _server_enforced: true, enforced: true,
         status: res.status === 409 ? "conflict" : "unavailable",
@@ -6010,6 +6242,9 @@ function taskDiagnostics(registration) {
     }
     if (res.data?.enforced === false) {
       if (historyLost) {
+        if (isExpectedEnforce() || enforceExplicitMode(registration.config) || task.explicitBound === true) {
+          recordBridgeFault(registration, "event_history_lost");
+        }
         return {
           _server_enforced: true, enforced: true,
           status: "unavailable",
@@ -6018,6 +6253,9 @@ function taskDiagnostics(registration) {
         };
       }
       return { _server_enforced: false, enforced: false };
+    }
+    if (isExpectedEnforce() || enforceExplicitMode(registration.config) || task.explicitBound === true) {
+      recordBridgeFault(registration, "invalid_accept_response");
     }
     return {
       _server_enforced: true, enforced: true,
@@ -6083,15 +6321,51 @@ function taskDiagnostics(registration) {
     await reviewPlan(task, task.workerPlan || triage.plan);
   }
 
+  function isExplicitTurnTask(task) {
+    return enforceExplicitMode(registration.config) ||
+      task?.explicitBound === true ||
+      Boolean(task?.pinnedTaskId) ||
+      isExpectedEnforce();
+  }
+
+  function confirmTurnStart(task, turn, onConfirmed) {
+    // New, resumed, or steering turns on an explicit task must confirm
+    // turn_started before executing so any prior accepted receipt is
+    // invalidated on the server before the turn runs.
+    const turnPayload = Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {};
+    const turnEvent = emit(task, "turn_started", turnPayload);
+    const confirmTurn = Promise.resolve(turnEvent).then(() => {
+      if (task.cancelled) return { blocked: false };
+      const state = ensureDeliveryState(task);
+      if (isExplicitTurnTask(task) && (!registration.controlToken || (state.failed && !state.historyLostSent))) {
+        task.bindFailed = true;
+        task.bindError = "turn_start_unavailable";
+        recordBridgeFault(registration, "turn_start_unavailable");
+        checkpoint(task);
+        return { blocked: true, reason: "turn_start_unavailable" };
+      }
+      return { blocked: false };
+    });
+    task.ready = confirmTurn.then((res) => (res.blocked || task.cancelled) ? undefined : onConfirmed?.());
+    return confirmTurn;
+  }
+
   function resume(task, turn) {
     task.turn = turn;
     task.restored = false;
     task.resumed = true;
     task.finished = false;
-    if (task.phase === "triage" || task.phase === "unavailable") task.ready = prepare(task);
-    else if (task.phase === "plan_review" || task.planStatus === "unavailable") {
-      task.ready = reviewPlan(task, task.plan);
-    } else if (task.requirements.length) task.phase = "monitor";
+    const runFollowUp = () => {
+      if (task.phase === "triage" || task.phase === "unavailable") return prepare(task);
+      if (task.phase === "plan_review" || task.planStatus === "unavailable") return reviewPlan(task, task.plan);
+      if (task.requirements.length) task.phase = "monitor";
+    };
+    if (isExplicitTurnTask(task)) {
+      checkpoint(task);
+      return confirmTurnStart(task, turn, runFollowUp);
+    }
+    const followUp = runFollowUp();
+    if (followUp) task.ready = followUp;
     checkpoint(task);
   }
 
@@ -6106,10 +6380,9 @@ function taskDiagnostics(registration) {
     if (off.has(key(agent)) || unreadable.has(key(agent))) return;
     // DSH opens a new turn for an explicit continuation after resume.
     // Only an unambiguous owner continuation can inherit the previous goal.
-    if (previous?.restored) {
+    if (previous?.restored && !previous.runMismatch && !(registration.expectRunContract && !previous.pinnedTaskId)) {
       if (step === 1 && isContinuation(text)) {
-        resume(previous, turn);
-        return;
+        return resume(previous, turn);
       }
       // A bare step or tool continuation does not give permission to resume
       // or to certify empty evidence.
@@ -6129,6 +6402,45 @@ function taskDiagnostics(registration) {
     const redactedGoal = redactDiagnostic(text);
     const goal = clipUtf8(redactedGoal.text, 8000);
     if (!goal) return;
+    const scopeKey = scopeKeyOf(headers);
+    const candidatePinned = previous?.pinnedTaskId
+      ? { taskId: previous.pinnedTaskId, runId: previous.runId || null }
+      : (registration.pinnedByScope?.get(scopeKey) || null);
+    const pinned = candidatePinned && (
+      (!candidatePinned.runId && !registration.runId) || candidatePinned.runId === registration.runId
+    ) ? candidatePinned : null;
+    if (isFailClosed()) {
+      const failTask = {
+        headers, goal, turn, partial: false,
+        requirements: [], requirementSpecs: [], plan: "", workerPlan: previous?.workerPlan,
+        evidence: [], evidenceArchive: [], changeSummaries: [], changeSeq: 0, logReads: [], logReadSeq: 0, revision: 0, seq: 0,
+        unknownWriter: previous?.unknownWriter,
+        untrackedWriter: previous?.untrackedWriter,
+        jobs: new Map([...(previous?.jobs || [])].filter(([, job]) => job.mayWrite)
+          .map(([id, job]) => [id, { ...job, inherited: true }])),
+        trace: [], sourceRevision: 0, detect: createProgressDetector(), phase: "monitor",
+        diagnosticSeq: 0, lastDiagnosticId: null, noticeMeta: null,
+        continuations: 0, verdictCache: new Map(), limitation: null,
+        reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
+        bindFailed: true, bindError: registration.failClosedReason || "config_unavailable",
+        explicitBound: true,
+        ...(pinned ? { pinnedTaskId: pinned.taskId, taskId: pinned.taskId, runId: pinned.runId } : {}),
+        ready: Promise.resolve(),
+      };
+      tasks.set(key(agent), failTask);
+      checkpoint(failTask);
+      return;
+    }
+    const inheritedDelivery = pinned
+      ? ((previous?.pinnedTaskId === pinned.taskId && previous.deliveryState) ||
+          registration.deliveryByTask?.get(pinned.taskId) ||
+          {
+            queue: Promise.resolve(previous?.pinnedTaskId === pinned.taskId ? previous.delivery : undefined),
+            failed: previous?.pinnedTaskId === pinned.taskId && previous.deliveryFailed === true,
+            historyLostSent: previous?.pinnedTaskId === pinned.taskId && previous.historyLostSent === true,
+          })
+      : { queue: Promise.resolve(), failed: false, historyLostSent: false };
+    if (pinned) registration.deliveryByTask?.set(pinned.taskId, inheritedDelivery);
     const task = {
       headers, goal, turn, partial: Buffer.byteLength(redactedGoal.text) > 8000 || redactedGoal.redacted ||
         (step > 1 && !!previous?.partial),
@@ -6142,20 +6454,100 @@ function taskDiagnostics(registration) {
         .map(([id, job]) => [id, { ...job, inherited: true }])),
       trace: [], sourceRevision: 0, detect: createProgressDetector(), phase: "triage",
       diagnosticSeq: 0, lastDiagnosticId: null, noticeMeta: null,
-      continuations: 0, verdictCache: new Map(), limitation: null,
+      continuations: pinned ? (previous?.continuations || 0) : 0, verdictCache: new Map(), limitation: null,
       reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
+      deliveryState: inheritedDelivery,
+      delivery: inheritedDelivery.queue,
+      deliveryFailed: inheritedDelivery.failed,
+      historyLostSent: inheritedDelivery.historyLostSent,
+      ...(pinned ? {
+        pinnedTaskId: pinned.taskId,
+        taskId: pinned.taskId,
+        runId: pinned.runId,
+        explicitBound: true,
+        taskStartedEmitted: previous?.taskStartedEmitted === true,
+      } : {}),
     };
     tasks.set(key(agent), task);
     checkpoint(task);
-    emit(task, "task_started", { workspace_root: workspaceOf() });
-    for (const job of task.jobs.values()) {
-      job.writerId = randomUUID();
-      emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+    const shouldBindRun = !pinned && Boolean(registration.runId) &&
+      (registration.expectRunContract || enforceExplicitMode(registration.config));
+    if (shouldBindRun) {
+      const runId = registration.runId;
+      const bindPromise = (async () => {
+        const res = await postJsonResult(
+          registration.base,
+          "/witness/run-bind",
+          { run_id: runId },
+          SNAPSHOT_EVENT_TIMEOUT_MS,
+          task.headers,
+        );
+        if (task.cancelled) return;
+        if (res.ok && typeof res.data?.task_id === "string" && res.data.task_id) {
+          const bound = {
+            taskId: res.data.task_id,
+            runId,
+            contractId: res.data.contract_id || null,
+            contractRevision: res.data.contract_revision ?? 1,
+          };
+          task.pinnedTaskId = bound.taskId;
+          task.taskId = bound.taskId;
+          task.runId = runId;
+          task.explicitBound = true;
+          task.taskStartedEmitted = true;
+          registration.deliveryByTask?.set(bound.taskId, ensureDeliveryState(task));
+          registration.pinnedByScope?.set(scopeKey, bound);
+          checkpoint(task);
+          emit(task, "task_started", { workspace_root: workspaceOf() });
+          for (const job of task.jobs.values()) {
+            job.writerId = randomUUID();
+            emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+          }
+          if (task.untrackedWriter === true) {
+            emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: "background" });
+          }
+          return;
+        }
+        if (!registration.expectRunContract && res.status === 404) {
+          emit(task, "task_started", { workspace_root: workspaceOf() });
+          for (const job of task.jobs.values()) {
+            job.writerId = randomUUID();
+            emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+          }
+          if (task.untrackedWriter === true) {
+            emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: "background" });
+          }
+          return;
+        }
+        task.bindFailed = true;
+        task.bindError = res.ok
+          ? "invalid_run_bind_response"
+          : (res.status === 409 ? "run_id_already_bound" : `run_bind_http_${res.status || "error"}`);
+        task.explicitBound = true;
+        task.phase = "monitor";
+        recordBridgeFault(registration, task.bindError);
+        checkpoint(task);
+        return { blocked: true, reason: task.bindError };
+      })();
+      task.ready = bindPromise.then((res) => (res?.blocked || task.bindFailed || task.cancelled) ? undefined : prepare(task));
+      return bindPromise;
     }
-    if (task.untrackedWriter === true) {
-      emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: "background" });
+    if (!pinned || !task.taskStartedEmitted) {
+      if (pinned) task.taskStartedEmitted = true;
+      emit(task, "task_started", { workspace_root: workspaceOf() });
+      for (const job of task.jobs.values()) {
+        job.writerId = randomUUID();
+        emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+      }
+      if (task.untrackedWriter === true) {
+        emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: "background" });
+      }
+      if (!pinned) {
+        task.ready = prepare(task);
+        return;
+      }
     }
-    task.ready = prepare(task);
+    return confirmTurnStart(task, turn, () => prepare(task));
   }
 
   function checkProgress(task, signal) {
@@ -6738,7 +7130,16 @@ function taskDiagnostics(registration) {
     if (!task || task.finished || task.restored) return;
     await task.ready;
     if (task.cancelled) return;
-    const enforceExplicit = enforceExplicitMode(registration.config);
+    if (isFailClosed() || task.bindFailed || (isExpectedEnforce() && !registration.config)) {
+      task.finished = true;
+      handleEnforcedAccept(
+        task,
+        agent,
+        failClosedResult(task.bindError || registration.failClosedReason || "config_unavailable"),
+      );
+      return;
+    }
+    const enforceExplicit = enforceExplicitMode(registration.config) || task.explicitBound === true;
     let serverBypassed = false;
     if (enforceExplicit) {
       const revision = task.revision;
@@ -6749,6 +7150,11 @@ function taskDiagnostics(registration) {
       if (accepted._server_enforced) {
         task.finished = true;
         handleEnforcedAccept(task, agent, accepted);
+        return;
+      }
+      if (task.explicitBound === true) {
+        task.finished = true;
+        handleEnforcedAccept(task, agent, failClosedResult("explicit_contract_missing"));
         return;
       }
       serverBypassed = true;
@@ -6974,6 +7380,15 @@ function taskDiagnostics(registration) {
     flush: agent => Promise.allSettled(tasks.get(key(agent))?.pendingTraces || []),
     experimental: () => experimentalMode(registration.config),
     enforced: () => enforceExplicitMode(registration.config),
+    isFailClosed: () => isFailClosed(),
+    isExplicitEnforced: (agent) => {
+      const task = tasks.get(key(agent));
+      return isFailClosed() ||
+        registration.expectRunContract === true ||
+        task?.explicitBound === true ||
+        Boolean(task?.pinnedTaskId) ||
+        task?.bindFailed === true;
+    },
     dispatch(exec) {
       const task = tasks.get(key(exec.agent));
       if (!task) return;
@@ -7188,39 +7603,51 @@ function taskDiagnostics(registration) {
         const userText = (step?.messages || [])
           .filter((message) => message?.source?.kind === "user")
           .map(messageText).join("\n");
-        if (step?.kind === "enter" && task.restored && task.turn === turn &&
+        const finishInject = () => {
+          if (step?.kind === "enter" && task.lastNoticeDelivered) {
+            trace(task, "next_step", {
+              diagnosticId: task.lastNoticeDelivered.diagnosticId,
+              kind: task.lastNoticeDelivered.kind,
+              reason: "after_notice",
+              detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
+            });
+            task.lastNoticeDelivered = null;
+          }
+          if (step?.kind !== "enter" || task.cancelled) return step;
+          const extra = [];
+          if (task.notice && !task.finished) {
+            const note = userNotice(task.notice);
+            const meta = task.noticeMeta || {};
+            const delivered = {
+              diagnosticId: meta.diagnosticId || task.lastDiagnosticId,
+              kind: meta.kind || "notice",
+            };
+            trace(task, "notice_delivered", {
+              diagnosticId: delivered.diagnosticId, kind: delivered.kind,
+              reason: "pre_step", detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
+            });
+            task.lastNoticeDelivered = delivered;
+            task.notice = null;
+            task.noticeMeta = null;
+            extra.push(note);
+          }
+          if (extra.length === 0) return step;
+          return { ...step, messages: [...step.messages, ...extra] };
+        };
+        const explicitResume = isExplicitTurnTask(task) &&
+          !task.runMismatch &&
+          !(registration.expectRunContract && !task.pinnedTaskId);
+        if (step?.kind === "enter" && task.restored &&
+            (task.turn === turn || explicitResume) &&
             !task.cancelled && isContinuation(userText)) {
-          resume(task, turn);
+          const outcome = resume(task, turn);
+          if (outcome && typeof outcome.then === "function") {
+            return outcome.then((res) => res?.blocked === true
+              ? { kind: "reject", reason: res.reason || "witness_turn_registration_failed" }
+              : finishInject());
+          }
         }
-        if (step?.kind === "enter" && task.lastNoticeDelivered) {
-          trace(task, "next_step", {
-            diagnosticId: task.lastNoticeDelivered.diagnosticId,
-            kind: task.lastNoticeDelivered.kind,
-            reason: "after_notice",
-            detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
-          });
-          task.lastNoticeDelivered = null;
-        }
-        if (step?.kind !== "enter" || task.cancelled) return step;
-        const extra = [];
-        if (task.notice && !task.finished) {
-          const note = userNotice(task.notice);
-          const meta = task.noticeMeta || {};
-          const delivered = {
-            diagnosticId: meta.diagnosticId || task.lastDiagnosticId,
-            kind: meta.kind || "notice",
-          };
-          trace(task, "notice_delivered", {
-            diagnosticId: delivered.diagnosticId, kind: delivered.kind,
-            reason: "pre_step", detail: `step=${step.step ?? "?"} turn=${turn ?? "?"}`,
-          });
-          task.lastNoticeDelivered = delivered;
-          task.notice = null;
-          task.noticeMeta = null;
-          extra.push(note);
-        }
-        if (extra.length === 0) return step;
-        return { ...step, messages: [...step.messages, ...extra] };
+        return finishInject();
       });
     },
     status(agent) {
