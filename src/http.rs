@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,9 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
 use crate::check;
-use crate::config::{ApprovalAssist, Mode, ModelPin, Settings, TuiField, TuiNotice};
+use crate::config::{
+    AcceptanceMode, ApprovalAssist, Mode, ModelPin, Settings, TuiField, TuiNotice,
+};
 use crate::egress::Egress;
 use crate::enforce::local_enforce_with_policy;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
@@ -116,6 +118,7 @@ impl FromRequestParts<Sessions> for ProxyApp {
             session.to_owned(),
             agent.unwrap_or("").to_owned(),
             base.diagnostic_meta.clone(),
+            base.receipt_seq.clone(),
         );
         scoped.insert(key, app.clone());
         Ok(app)
@@ -153,8 +156,10 @@ struct Inner {
     /// before the first worker turn reaches the proxy.
     worker_session: Mutex<Option<String>>,
     fallback_session: String,
-    /// Out-of-context contract and shadow acceptance state (Stage 2B).
+    /// Out-of-context contract and shadow acceptance state.
     goals: tokio::sync::Mutex<crate::goals::GoalStore>,
+    /// Process-wide monotonic sequence for ordering terminal receipts across scopes.
+    receipt_seq: Arc<AtomicU64>,
     /// `x-witness-session` / `x-witness-agent` for this scope. Empty on the legacy app.
     session_id: String,
     agent_id: String,
@@ -200,9 +205,11 @@ impl ProxyApp {
             String::new(),
             String::new(),
             Arc::new(Mutex::new(None)),
+            Arc::new(AtomicU64::new(0)),
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn session(
         settings: Arc<Settings>,
         egress: Egress,
@@ -211,6 +218,7 @@ impl ProxyApp {
         session_id: String,
         agent_id: String,
         diagnostic_meta: Arc<Mutex<Option<Value>>>,
+        receipt_seq: Arc<AtomicU64>,
     ) -> Self {
         let mut state = RollingState::default();
         state.set_read_only_streak_turns(settings.read_only_streak_turns);
@@ -237,6 +245,7 @@ impl ProxyApp {
                 goals: tokio::sync::Mutex::new(crate::goals::GoalStore::new(
                     settings.workspace_root.clone(),
                 )),
+                receipt_seq,
                 session_id,
                 agent_id,
             }),
@@ -273,6 +282,11 @@ impl ProxyApp {
                 "/witness/evaluate",
                 post(witness_evaluate).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
             )
+            .route(
+                "/witness/accept",
+                post(witness_accept).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route("/witness/receipt", get(witness_receipt_get))
             .route("/witness/diagnostic-event", post(witness_diagnostic_event))
             .route(
                 "/witness/contracts",
@@ -434,6 +448,7 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
                 diagnostic_id: None,
                 shadow_acceptance: None,
                 shadow_acceptance_error: None,
+                acceptance: None,
             });
             let text_reason = format!("{}: {}", hit.kind, detail);
             let notice = Notice {
@@ -661,6 +676,7 @@ fn spawn_judge(
             diagnostic_id: None,
             shadow_acceptance: None,
             shadow_acceptance_error: None,
+            acceptance: None,
         });
         if let Some(tx) = badge_tx {
             let notice = applied.and_then(|action| notice_for(&inner.settings, &verdict, action));
@@ -1136,6 +1152,7 @@ impl Inner {
             diagnostic_id: record.diagnostic_id,
             shadow_acceptance: record.shadow_acceptance,
             shadow_acceptance_error: record.shadow_acceptance_error,
+            acceptance: record.acceptance,
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -1172,6 +1189,7 @@ struct VerdictLog<'a> {
     diagnostic_id: Option<&'a str>,
     shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
     shadow_acceptance_error: Option<&'a str>,
+    acceptance: Option<&'a crate::goals::AcceptanceLog>,
 }
 
 #[derive(Serialize)]
@@ -1237,12 +1255,15 @@ struct LogLine<'a> {
     /// End-to-end id linking trigger, request, verdict and delivery trace.
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_id: Option<&'a str>,
-    /// Shadow acceptance comparison computed by `witness-core` (Stage 2B).
+    /// Shadow acceptance comparison computed by `witness-core`.
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
     /// Scrubbed adapter/evaluation error when shadow acceptance failed safely.
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_acceptance_error: Option<&'a str>,
+    /// Compact structured acceptance verdict from `POST /witness/accept`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceptance: Option<&'a crate::goals::AcceptanceLog>,
 }
 
 /// Exact revision when available: explicit runtime environment override, then
@@ -1333,7 +1354,7 @@ async fn witness_diagnose(
     let kind = input.kind().to_owned();
     let diagnostic_id = input.diagnostic_id().to_owned();
     let count = input.observations();
-    let shadow_ctx = if kind == "acceptance" {
+    let shadow_ctx = if kind == "acceptance" && settings.acceptance_mode != AcceptanceMode::Off {
         Some(crate::goals::ShadowContext::capture(
             &mut *inner.goals.lock().await,
             &inner.session_id,
@@ -1445,6 +1466,7 @@ async fn witness_config(app: ProxyApp, headers: HeaderMap) -> impl IntoResponse 
     store_meta_header(&app.inner, &headers);
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
+        "acceptance_mode": app.inner.settings.acceptance_mode.to_string(),
         "workflow_mode": app.inner.settings.effective_workflow_mode(),
         "automatic_diagnostics": diagnostics_enabled(&app.inner.settings),
         "experimental_review": app.inner.settings.experimental_review,
@@ -3002,6 +3024,9 @@ async fn witness_events(
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
     }
+    if app.inner.settings.acceptance_mode == AcceptanceMode::Off {
+        return Json(json!({ "status": "disabled", "acceptance_mode": "off" })).into_response();
+    }
     let Ok(event) = serde_json::from_slice::<crate::ledger::Event>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -3044,6 +3069,9 @@ async fn witness_evaluate(
     }
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
+    }
+    if app.inner.settings.acceptance_mode == AcceptanceMode::Off {
+        return Json(json!({ "status": "disabled", "acceptance_mode": "off" })).into_response();
     }
     if req.task_id.trim().is_empty()
         || req.task_id.trim() != req.task_id
@@ -3204,6 +3232,9 @@ async fn witness_goals_get(
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
     }
+    if app.inner.settings.acceptance_mode == AcceptanceMode::Off {
+        return Json(json!({ "status": "disabled", "acceptance_mode": "off" })).into_response();
+    }
     let resp = app.inner.goals.lock().await.query_goals(&req);
     Json(resp).into_response()
 }
@@ -3216,6 +3247,9 @@ async fn witness_goals_post(
 ) -> axum::response::Response {
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
+    }
+    if app.inner.settings.acceptance_mode == AcceptanceMode::Off {
+        return Json(json!({ "status": "disabled", "acceptance_mode": "off" })).into_response();
     }
     let req: crate::goals::GoalsRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         crate::goals::GoalsRequest::default()
@@ -3231,6 +3265,242 @@ async fn witness_goals_post(
     Json(resp).into_response()
 }
 
+/// Unified server-side acceptance endpoint.
+/// Enforces `witness-core` + targeted batched `SemanticReview` ONLY when
+/// `acceptance_mode = "enforce_explicit"` AND an explicit contract exists.
+async fn witness_accept(
+    app: ProxyApp,
+    headers: HeaderMap,
+    body: Result<Json<crate::goals::AcceptRequest>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let Some(expected) = &app.inner.settings.control_token else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let is_orch = orchestrator(&app, &headers);
+    if !is_orch && !control_authorized(&headers, expected) {
+        return (
+            StatusCode::FORBIDDEN,
+            "missing or invalid x-witness-control-token",
+        )
+            .into_response();
+    }
+    if app.inner.session_id.is_empty() || app.inner.agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "accept requires a scoped session and agent",
+        )
+            .into_response();
+    }
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
+            return (StatusCode::BAD_REQUEST, "invalid accept request fields").into_response();
+        }
+        Err(err) => return err.into_response(),
+    };
+    let task_id = req.task_id.clone();
+    let acceptance_mode = app.inner.settings.acceptance_mode;
+    let judge_model = app.inner.settings.model.clone();
+
+    let inner = app.inner.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut goals = inner.goals.blocking_lock();
+        let seq = inner.receipt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        goals.prepare_accept(
+            &inner.session_id,
+            &inner.agent_id,
+            acceptance_mode,
+            &judge_model,
+            req,
+            seq,
+        )
+    })
+    .await;
+
+    let prepare = match prepared {
+        Ok(Ok(p)) => p,
+        Ok(Err((code, msg))) => {
+            let scrubbed = clip_bytes(&crate::diagnostics::scrub(&msg), 256);
+            return (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                Json(json!({
+                    "enforced": acceptance_mode == AcceptanceMode::EnforceExplicit,
+                    "status": "blocked",
+                    "error": scrubbed,
+                    "continuation_allowed": false,
+                })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "enforced": acceptance_mode == AcceptanceMode::EnforceExplicit,
+                    "status": "blocked",
+                    "error": "accept_panic",
+                    "continuation_allowed": false,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let resp = match prepare {
+        crate::goals::AcceptPrepare::Bypass(resp) => resp,
+        crate::goals::AcceptPrepare::Final(resp, _receipt) => resp,
+        crate::goals::AcceptPrepare::NeedSemanticReview(job) => {
+            // Issue at most ONE batched judge call with NO locks held.
+            let judge_result = workflow::post_decision(
+                &app.inner.egress,
+                &app.inner.settings,
+                job.payload.clone(),
+            )
+            .await;
+            let inner = app.inner.clone();
+            let committed = tokio::task::spawn_blocking(move || {
+                let mut goals = inner.goals.blocking_lock();
+                let commit_seq = inner.receipt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                goals.commit_semantic_review(job, acceptance_mode, judge_result, commit_seq)
+            })
+            .await;
+            match committed {
+                Ok(Ok((resp, _receipt))) => resp,
+                Ok(Err((code, msg))) => {
+                    let scrubbed = clip_bytes(&crate::diagnostics::scrub(&msg), 256);
+                    log_hook(
+                        &app,
+                        "accept",
+                        "acceptance",
+                        "conflict",
+                        "acceptance",
+                        "conflict",
+                        "local",
+                        &scrubbed,
+                        "",
+                        "",
+                        0.0,
+                        0.0,
+                        0.0,
+                        VerdictFields::default(),
+                    );
+                    return (
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT),
+                        Json(json!({
+                            "enforced": true,
+                            "status": "conflict",
+                            "error": scrubbed,
+                            "continuation_allowed": false,
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "enforced": true,
+                            "status": "blocked",
+                            "error": "accept_commit_panic",
+                            "continuation_allowed": false,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+
+    let accept_log = crate::goals::AcceptanceLog::from_response_and_task(&task_id, &resp);
+    let action = if resp.enforced {
+        accept_log.status.as_str()
+    } else {
+        "bypass"
+    };
+    log_hook(
+        &app,
+        "accept",
+        "acceptance",
+        action,
+        "acceptance",
+        action,
+        if resp.semantic_calls > 0 {
+            "judge"
+        } else {
+            "local"
+        },
+        "",
+        "",
+        "",
+        0.0,
+        0.0,
+        0.0,
+        VerdictFields {
+            acceptance: Some(&accept_log),
+            ..VerdictFields::default()
+        },
+    );
+    Json(resp).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptQuery {
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+/// Orchestrator-only terminal receipt endpoint (worker token -> 403).
+async fn witness_receipt_get(
+    State(sessions): State<Sessions>,
+    app: ProxyApp,
+    headers: HeaderMap,
+    Query(query): Query<ReceiptQuery>,
+) -> axum::response::Response {
+    if !orchestrator(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let task_id = match query.task_id.as_deref() {
+        Some(raw) => {
+            if !crate::goals::valid_clean_id(raw) {
+                return (StatusCode::BAD_REQUEST, "invalid task_id").into_response();
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+
+    let found = if !app.inner.session_id.is_empty() {
+        app.inner.goals.lock().await.latest_receipt(task_id)
+    } else {
+        let mut apps = vec![sessions.legacy.clone()];
+        {
+            let scoped = lock(&sessions.scoped);
+            apps.extend(scoped.values().cloned());
+        }
+        let mut best: Option<(u64, crate::goals::AcceptanceReceipt)> = None;
+        for candidate in apps {
+            if let Some((seq, receipt)) = candidate.inner.goals.lock().await.latest_receipt(task_id)
+            {
+                let replace = best.as_ref().is_none_or(|(bseq, _)| seq > *bseq);
+                if replace {
+                    best = Some((seq, receipt));
+                }
+            }
+        }
+        best
+    };
+
+    match found {
+        Some((_, receipt)) => Json(receipt).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no_explicit_receipt" })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Default)]
 struct VerdictFields<'a> {
     policy: Option<&'a str>,
@@ -3239,6 +3509,7 @@ struct VerdictFields<'a> {
     diagnostic_id: Option<&'a str>,
     shadow_acceptance: Option<&'a crate::goals::ShadowAcceptanceLog>,
     shadow_acceptance_error: Option<&'a str>,
+    acceptance: Option<&'a crate::goals::AcceptanceLog>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3288,6 +3559,7 @@ fn log_hook(
         diagnostic_id: fields.diagnostic_id,
         shadow_acceptance: fields.shadow_acceptance,
         shadow_acceptance_error: fields.shadow_acceptance_error,
+        acceptance: fields.acceptance,
     });
 }
 

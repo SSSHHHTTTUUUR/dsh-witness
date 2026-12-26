@@ -61,7 +61,7 @@ async function experimentalFixture(t, respond, flags = {}) {
   apply(ctx, {
     baseURL: "http://127.0.0.1:9999", controlToken: "fixture",
     verificationReminders: false,
-    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
+    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", compaction: { thresholdRatio: 0.25 }, profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = (text, number = 1, subject = worker, turn = 1) => {
@@ -667,7 +667,7 @@ test("event timeout, prompt history_lost propagation, bounded evaluate, and untr
   const timeouts = [];
   let failNextEvent = false;
   let proxyHasOverflow = false;
-  const worker = makeAgent("stage3b");
+  const worker = makeAgent("ledger-worker");
   const ctx = makeCtx();
   const realTimeout = AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal, "timeout", (ms) => {

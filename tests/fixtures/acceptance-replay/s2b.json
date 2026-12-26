@@ -1,5 +1,5 @@
 {
-  "source": "eval-run-check-ab.K2ZgDsL8/runs/S2-fail-early-B (sanitized Stage 1 wire replay)",
+  "source": "eval-run-check-ab.K2ZgDsL8/runs/S2-fail-early-B (sanitized wire replay)",
   "contract": {
     "version": 1,
     "contract_id": "s2b-contract",

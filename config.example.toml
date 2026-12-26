@@ -16,6 +16,18 @@
 
 mode = "shadow"
 
+# Separate switch for witness-core acceptance evaluation (distinct from `mode`):
+#   off              — disable witness-core evaluation (shadow and enforce)
+#   shadow           — shadow telemetry only via /witness/events, /witness/evaluate,
+#                      and /witness/diagnose (default)
+#   enforce_explicit — enforce POST /witness/accept (deterministic-first short-circuit,
+#                      targeted batched SemanticReview with digest cache and CAS,
+#                      required_checks[], <= 1 auto-continuation) ONLY for tasks with
+#                      an orchestrator-registered explicit contract; other tasks
+#                      fall back cleanly to shadow/legacy behavior
+# Can also be overridden via --acceptance-mode or DSH_WITNESS_ACCEPTANCE_MODE.
+acceptance_mode = "shadow"
+
 # OpenCode Go catalog id for DSH and worker-side reviews.
 worker_model = "deepseek-v4.1-flash"
 # DSH reasoningEffort for headless and TUI sessions.

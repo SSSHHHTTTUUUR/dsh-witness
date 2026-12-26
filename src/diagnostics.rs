@@ -1092,8 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn stage1_wire_contract_deserializes_and_enforces_fail_closed_and_scrubbing() {
-        let raw = include_str!("../bridge/tests/fixtures/stage1-wire-contract.json");
+    fn evidence_wire_contract_deserializes_and_enforces_fail_closed_and_scrubbing() {
+        let raw = include_str!("../bridge/tests/fixtures/evidence-wire-contract.json");
         let parsed: Value = serde_json::from_str(raw).unwrap();
         let mut with_shadow = parsed.clone();
         with_shadow["evidence"][0]["check"]["invocation"] = json!({"args":["MY_TOKEN=example"]});
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn stage1_rejects_unknown_check_fields_oversized_excerpts_and_forged_ok() {
+    fn evidence_wire_rejects_unknown_check_fields_oversized_excerpts_and_forged_ok() {
         let base = || {
             json!({
                 "kind":"acceptance",

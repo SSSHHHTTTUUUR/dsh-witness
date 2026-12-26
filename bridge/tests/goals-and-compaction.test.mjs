@@ -29,8 +29,8 @@ const ROOT_CWD = process.cwd();
 test("witness_goals is unconditionally registered, read-only, supports delta/full, and leaves evidence_funnel clean", async (t) => {
   const calls = [];
   const traces = [];
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-s2b-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "witness-s2b-diag-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-goals-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-goals-diag-"));
   const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
   process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
@@ -87,7 +87,7 @@ test("witness_goals is unconditionally registered, read-only, supports delta/ful
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   // Registered unconditionally (no `when` condition gating first model request).
   const registered = ctx.toolsMap.get("witness_goals");
@@ -120,13 +120,13 @@ test("witness_goals is unconditionally registered, read-only, supports delta/ful
   await hook("tools/result", { name: "witness_goals", agent: worker, arguments: {} }, { content: [], value: second, isError: false });
 
   // Also record one passing check so legacy finish() does not steer for empty evidence.
-  const rcExec = { name: "run_check", agent: worker, arguments: { program: "node", args: ["--test"], workdir: workspace }, callId: "rc-s2b" };
+  const rcExec = { name: "run_check", agent: worker, arguments: { program: "node", args: ["--test"], workdir: workspace }, callId: "rc-goals" };
   await hook("tools/execute", rcExec, () => undefined);
   hook("tools/result", rcExec, {
     content: [{ type: "text", text: "node --test" }],
     isError: false,
     value: {
-      check_id: "rc-s2b-1", check_seq: 1, status: "passed", exit_code: 0, signal: null,
+      check_id: "rc-goals-1", check_seq: 1, status: "passed", exit_code: 0, signal: null,
       output_tail: "ok", log_status: "complete", log_complete: true,
       workspace_revision: 0, start_revision: 0, end_revision: 0,
       verifier_kind: "test", verification_scope: "full", proof_eligible: true,
@@ -138,9 +138,9 @@ test("witness_goals is unconditionally registered, read-only, supports delta/ful
 
   // Compaction fetches FULL snapshot (never delta!) and scrubs secrets inside byte cap.
   const emitEvent = ctx.hooks.get("session/event");
-  emitEvent(worker.session, { type: "compaction/start", data: { compactionId: "cmp-s2b" } });
-  emitEvent(worker.session, { type: "compaction/summary", data: { compactionId: "cmp-s2b", summary: [{ type: "text", text: "sum" }] } });
-  emitEvent(worker.session, { type: "compaction/end", data: { compactionId: "cmp-s2b" } });
+  emitEvent(worker.session, { type: "compaction/start", data: { compactionId: "cmp-goals" } });
+  emitEvent(worker.session, { type: "compaction/summary", data: { compactionId: "cmp-goals", summary: [{ type: "text", text: "sum" }] } });
+  emitEvent(worker.session, { type: "compaction/end", data: { compactionId: "cmp-goals" } });
   const preStepRes = await hook("agent/pre-step", {
     agent: worker,
     messages: [],
@@ -202,8 +202,8 @@ test("witness_goals prevents cross-task cache poisoning, preserves agent scope i
   let resolveSlow = null;
   const seenGoalsHeaders = [];
   const worker = { id: "agent-distinct-9", session: { id: "session-distinct-1" }, steered: [], steer(m) { this.steered.push(m); } };
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-s2b-race-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "witness-s2b-race-diag-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-goals-race-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-goals-race-diag-"));
   const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
   process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
@@ -249,7 +249,7 @@ test("witness_goals prevents cross-task cache poisoning, preserves agent scope i
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {

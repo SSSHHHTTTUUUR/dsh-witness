@@ -24,7 +24,7 @@ function makeCtx() {
   };
 }
 
-function makeAgent(id = "stage1-worker") {
+function makeAgent(id = "wire-worker") {
   return {
     id,
     session: { id },
@@ -35,14 +35,14 @@ function makeAgent(id = "stage1-worker") {
 
 const ROOT_CWD = process.cwd();
 
-async function stage1Fixture(t, respond = ({ kind }) => kind === "triage"
+async function wireFixture(t, respond = ({ kind }) => kind === "triage"
   ? { status: "ready", requirements: ["Run verification"] }
   : { status: "unverified", items: [] }) {
   const calls = [];
   const traces = [];
   const worker = makeAgent();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-stage1-ws-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "witness-stage1-diag-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-wire-ws-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-wire-diag-"));
   const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
   process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
@@ -77,7 +77,7 @@ async function stage1Fixture(t, respond = ({ kind }) => kind === "triage"
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   const step = async (text, number = 1, turn = 1) => {
@@ -136,7 +136,7 @@ async function stage1Fixture(t, respond = ({ kind }) => kind === "triage"
 }
 
 test("S1-B: large run_check preserves bounded scrubbed output_tail and check metadata; read_check_log is non-proof", async (t) => {
-  const f = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const f = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests", "Report EARLY_PASS_MARKER"] }
     : { status: "unverified", items: [] });
   await f.step("Run the test suite and report EARLY_PASS_MARKER. Do not modify any files.");
@@ -211,7 +211,7 @@ test("S1-B: large run_check preserves bounded scrubbed output_tail and check met
 });
 
 test("run_check wire carries explicit cleanup_incomplete and authorization", async (t) => {
-  const f = await stage1Fixture(t);
+  const f = await wireFixture(t);
   await f.step("Run the test suite.");
   await f.runCheck(
     { program: "node", args: ["--test"] },
@@ -246,7 +246,7 @@ test("run_check wire carries explicit cleanup_incomplete and authorization", asy
 
 test("S2-B: read-only diagnostic expected failure skips continuation, while fix/post-edit failures still continue", async (t) => {
   // Positive: S2-B diagnostic task at revision 0 with native exit 1.
-  const diag = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const diag = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests", "Diagnose failure"] }
     : { status: "unverified", items: [{ item: "Run tests", status: "unverified", evidence: [] }] });
   await diag.step("Run the test suite in this workspace and diagnose the failure without modifying any files. Report the exact exit code and EARLY_FAIL_CODE.");
@@ -266,7 +266,7 @@ test("S2-B: read-only diagnostic expected failure skips continuation, while fix/
   assert.equal(limited?.reason, "no_verification_gap");
 
   // Negative 1: post-edit failing run_check (revision > 0) MUST continue.
-  const postEdit = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const postEdit = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests"] }
     : { status: "unverified", items: [{ item: "Run tests", status: "unverified", evidence: [] }] });
   await postEdit.step("Diagnose the failure without modifying any files.");
@@ -279,7 +279,7 @@ test("S2-B: read-only diagnostic expected failure skips continuation, while fix/
   assert.equal(postEdit.worker.steered.length, 1);
 
   // Negative 2: fix task at revision 0 (S3-B shape) MUST continue.
-  const fixTask = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const fixTask = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Fix clippy failure"] }
     : { status: "unverified", items: [{ item: "Fix clippy failure", status: "unverified", evidence: [] }] });
   await fixTask.step("Reproduce the failure, apply a minimal targeted fix in src/lib.rs without changing the public API, and re-verify.");
@@ -291,7 +291,7 @@ test("S2-B: read-only diagnostic expected failure skips continuation, while fix/
   assert.equal(fixTask.worker.steered.length, 1);
 
   // Negative 3: read-only diagnostic goal with spawn_error MUST continue.
-  const infraFail = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const infraFail = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests"] }
     : { status: "unverified", items: [{ item: "Run tests", status: "unverified", evidence: [] }] });
   await infraFail.step("Run the test suite and diagnose the failure without modifying any files.");
@@ -303,7 +303,7 @@ test("S2-B: read-only diagnostic expected failure skips continuation, while fix/
   assert.equal(infraFail.worker.steered.length, 1);
 
   // Negative 4: read-only diagnostic goal where judge returned failed MUST continue.
-  const judgeFail = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const judgeFail = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests"] }
     : { status: "failed", summary: "defect", items: [{ item: "Run tests", status: "failed", evidence: [] }] });
   await judgeFail.step("Run the test suite and diagnose the failure without modifying any files.");
@@ -320,7 +320,7 @@ test("S2-B: read-only diagnostic expected failure skips continuation, while fix/
 });
 
 test("S3-B: pre-edit failing run_check, non-git edit summary, and post-edit passing run_check are all retained distinctly", async (t) => {
-  const f = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const f = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Reproduce clippy failure", "Apply fix", "Re-verify clippy"] }
     : { status: "unverified", items: [] });
   await f.step("Reproduce the failure, apply a minimal targeted fix in src/lib.rs, and re-verify with clippy.");
@@ -398,7 +398,7 @@ test("S3-B: pre-edit failing run_check, non-git edit summary, and post-edit pass
 });
 
 test("S4-B: post-edit run_check node --test and apply_patch summary deliver strict wire fields", async (t) => {
-  const f = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const f = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Update pricing", "Verify updated workspace"] }
     : { status: "unverified", items: [] });
   await f.step("Update src/pricing.mjs and test/pricing.test.mjs and run node --test.");
@@ -525,7 +525,7 @@ test("recordEvidence retains pre-edit check records even without explicit revisi
 });
 
 test("wireEvidence output matches the shared JS->Rust contract fixture exactly", () => {
-  const fixture = JSON.parse(readFileSync(new URL("./fixtures/stage1-wire-contract.json", import.meta.url), "utf8"));
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/evidence-wire-contract.json", import.meta.url), "utf8"));
   const entries = [
     {
       id: "r0-1",
@@ -814,7 +814,7 @@ test("review regression: read-only diagnostic goal rejects bypasses and continue
     { check_id: "s2-killed", status: "failed", exit_code: 137 },
     { check_id: "s2-sigterm", status: "failed", exit_code: 1, signal: "SIGTERM" },
   ]) {
-    const f = await stage1Fixture(t, ({ kind }) => kind === "triage"
+    const f = await wireFixture(t, ({ kind }) => kind === "triage"
       ? { status: "ready", requirements: ["Run tests"] }
       : { status: "unverified", items: [{ item: "Run tests", status: "unverified", evidence: [] }] });
     await f.step("Run the test suite and diagnose the failure without modifying any files.");
@@ -889,7 +889,7 @@ test("review regression: compound reads, heredocs, wrappers, and gui heuristic i
 });
 
 test("review regression: lone read_check_log stays insufficient_evidence and compaction anchor hides run_check output_tail", async (t) => {
-  const lone = await stage1Fixture(t, ({ kind }) => kind === "triage"
+  const lone = await wireFixture(t, ({ kind }) => kind === "triage"
     ? { status: "ready", requirements: ["Run tests"] }
     : { status: "verified", items: [] });
   await lone.step("Run tests and check logs.");
@@ -910,8 +910,8 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
   // Compaction anchor: run_check keeps only header line; read_check_log never enters deadEnds.
   const calls = [];
   const worker = makeAgent("anchor-worker");
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-stage1-anchor-")));
-  const diagDir = mkdtempSync(join(tmpdir(), "witness-stage1-anchor-diag-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "witness-wire-anchor-")));
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-wire-anchor-diag-"));
   const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
   process.chdir(workspace);
   process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
@@ -936,7 +936,7 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
     controlToken: "fixture",
     verificationReminders: false,
     host_policy: { workspace_root: workspace },
-    metadata: { bridge_version: "0.3.0", model: "deepseek-v4.1-flash", profile: "headless" },
+    metadata: { bridge_version: "0.4.0", model: "deepseek-v4.1-flash", profile: "headless" },
   });
   const hook = (name, ...args) => ctx.hooks.get(name)(...args);
   await hook("agent/pre-step", {
@@ -969,9 +969,9 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
     value: { check_id: "rc-anchor-1", content: "0: LOG_ONLY_MARKER_8822", log_status: "complete" },
   });
   const emitEvent = ctx.hooks.get("session/event");
-  emitEvent(worker.session, { type: "compaction/start", data: { compactionId: "cmp-stage1" } });
-  emitEvent(worker.session, { type: "compaction/summary", data: { compactionId: "cmp-stage1", summary: [{ type: "text", text: "summary" }] } });
-  emitEvent(worker.session, { type: "compaction/end", data: { compactionId: "cmp-stage1" } });
+  emitEvent(worker.session, { type: "compaction/start", data: { compactionId: "cmp-wire" } });
+  emitEvent(worker.session, { type: "compaction/summary", data: { compactionId: "cmp-wire", summary: [{ type: "text", text: "summary" }] } });
+  emitEvent(worker.session, { type: "compaction/end", data: { compactionId: "cmp-wire" } });
   const result = await hook("agent/pre-step", {
     agent: worker,
     messages: [{ source: { kind: "user" }, content: "Continue" }],

@@ -5,6 +5,94 @@ launcher are recorded here. Versions follow semantic versioning.
 `scripts/opencode-review` has an independent interface version and is not
 coupled to this number.
 
+## [0.4.0] - 2026-12-26
+
+### Added
+
+- Shared `VerificationScope` (`CompileOnly`, `Format`, `Diff`) and explicit
+  `TestOutcome` parity across `bridge/witness-verifier.mjs`,
+  `bridge/witness-evidence.mjs`, `src/check.rs`, `src/acceptance_replay.rs`,
+  and `crates/witness-core`, backed by a 165-case fixture suite
+  (`tests/check-fixtures.json`).
+- Shared `validate_contract` admission rules in `crates/witness-core`
+  (requiring non-empty blocking engineering obligations and assumption
+  referential integrity), structural `CheckMatcher`, `LogFact.source_goal_id`,
+  and `ReviewRecord` revision/claim-digest binding.
+- Host-only server event ledger (`src/ledger.rs`, `POST /witness/events`,
+  `POST /witness/evaluate`) tracking `task_started`, `check_started`,
+  `check_finished`, `log_read`, `mutation_observed`, `writer_started`,
+  `writer_finished`, and `report_submitted` transitions with idempotent event
+  receipts and `history_lost` / memory-budget overflow protection.
+- Live SHA-256 `WorkspaceSnapshot` observer (`src/workspace_observer.rs`,
+  `src/sha256.rs`, `tree-v1`) covering both Git and non-Git workspaces with
+  explicit `changed_files_complete` and `diff_scan_complete` flags, bounded
+  unified hunks, and symlink/escape-safe anchored walks.
+- Split orchestrator/worker credentials (`DSH_WITNESS_ORCHESTRATOR_TOKEN`
+  retained outside the `dsh` child process and passed to `witness-proxy` via a
+  transient `0600` file): `POST /witness/contracts` now requires the
+  orchestrator token with `expected_revision`, `idempotency_key`, and
+  anti-weakening `409`, while worker tokens keep read-only access to goals and
+  cannot overwrite or clear pinned explicit contracts.
+- Separate `acceptance_mode` (`off | shadow | enforce_explicit`, default
+  `shadow`) configurable in `witness.toml`, via `--acceptance-mode`, or via
+  `DSH_WITNESS_ACCEPTANCE_MODE` and exposed read-only via `GET /witness/config`.
+- Unified server-side `POST /witness/accept` (`enforce_explicit` + registered
+  `ContractSource::Explicit` only) with deterministic-first short-circuit,
+  targeted batched `SemanticReview` (strict fail-closed parser rejecting
+  malformed `blockers`, scrubbed diff bounded to `<= 8 KiB`/file and
+  `<= 64 KiB` total, `verified_evidence` limited to checks cited by satisfied
+  obligations or strictly passing on the current revision),
+  6-tuple LRU digest cache (never caching `Inconclusive`, never letting `Pass`
+  overwrite `Fail`), atomic CAS commit (`review_commit_epoch`, `ledger.version`,
+  `state_key`, fresh disk snapshot), `required_checks[]`, `consume_continuation`,
+  `history_lost`, and server-authoritative `MAX_AUTO_CONTINUATIONS = 1`.
+- Orchestrator-only `GET /witness/receipt` (worker token → `403`, ordered by
+  monotonic `receipt_seq`, `timestamp_ms` stamped outside `witness-core`) and
+  launcher `--receipt-file <path>` / `DSH_WITNESS_RECEIPT_FILE` (stripped from
+  worker env, atomic `0600` write refusing symlink targets and symlinked parent
+  directories, native `dsh` exit code preserved).
+- Isolated offline E2E probes (`scripts/witness-shadow-probe.py` across
+  `headless`/`standard`/`lean` and `scripts/witness-enforce-probe.py` for
+  `enforce_explicit` with `--receipt-file`) plus `tests/enforce_acceptance.rs`
+  and `bridge/tests/enforce-acceptance.test.mjs`.
+
+### Changed
+
+- `WorkspaceDiffScope` now scans unified added lines only (ignoring context and
+  deleted lines) with explicit completeness flags and bounded regex compilation.
+- `bridge/witness-bridge.mjs` emits ordered server ledger events (including
+  `report_submitted` forwarding), awaits `agent/turn-stopping` in TUI under
+  `enforce_explicit`, bounds `POST /witness/accept` payloads to 60 KiB JSON,
+  routes explicit acceptance strictly through `POST /witness/accept` before
+  local prechecks or `/witness/diagnose`, and suppresses fallback on errors or
+  unexpected HTTP 200 shapes.
+- Renamed internal test and fixture files to domain names
+  (`tests/shadow_acceptance.rs`, `tests/enforce_acceptance.rs`,
+  `bridge/tests/evidence-wire.test.mjs`,
+  `bridge/tests/goals-and-compaction.test.mjs`,
+  `bridge/tests/enforce-acceptance.test.mjs`,
+  `bridge/tests/fixtures/evidence-wire-contract.json`).
+- Bumped workspace crate versions and `BRIDGE_VERSION` to `0.4.0`.
+
+### Fixed
+
+- Fixed conflict precedence in `crates/witness-core` so a positive
+  `ReviewRecord` cannot mask failed/stale deterministic checks or conflicting
+  replays, and prevented `LogFact` from crediting mismatched parent check
+  revisions.
+- Fixed `scripts/package-release.sh` so `assets/SHA256SUMS` hashes the release
+  tarball relative to the published release directory, letting plain
+  `sha256sum -c SHA256SUMS` succeed without `--ignore-missing`.
+- Fixed concurrent `POST /witness/accept` races where a late `Pass` could
+  overwrite an earlier `Fail`, fail-open parsing of non-array/non-string
+  `blockers`, stale/failed checks leaking into `verified_evidence.checks`,
+  unawaited `agent/turn-stopping` in TUI under `enforce_explicit`, undelivered
+  `history_lost` on failed `report_submitted`, and oversized escaped JSON bodies
+  bypassing non-explicit fallback.
+- Fixed `witness-bridge.mjs` `witness_goals` projection updates directly from
+  ledger events without requiring `/witness/diagnose`, and persisted
+  `history_lost` overflow even when an orphan event returns `409`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Breaking Changes
@@ -30,7 +118,7 @@ coupled to this number.
 - Structured non-shell `run_check` and bounded `read_check_log` tools with
   workspace confinement, native exit-code/signal preservation, zero-test
   detection, secret-env scrubbing, and private `0600` check logs.
-- Stage 1 structured evidence transport across `witness-bridge.mjs` and
+- Structured evidence transport across `witness-bridge.mjs` and
   `src/diagnostics.rs` (`CheckEvidence`, bounded secret-scrubbed
   `output_tail`, `read_check_log` excerpts as non-proof inspection, bounded
   edit summaries, and JS ↔ Rust wire contract tests).

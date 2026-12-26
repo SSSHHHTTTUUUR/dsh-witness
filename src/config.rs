@@ -33,6 +33,42 @@ impl std::fmt::Display for Mode {
     }
 }
 
+/// Separate control switch for `witness-core` acceptance evaluation.
+/// Kept distinct from proxy policy `mode` (`shadow | advisory | enforce`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceMode {
+    Off,
+    #[default]
+    Shadow,
+    EnforceExplicit,
+}
+
+impl std::fmt::Display for AcceptanceMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::EnforceExplicit => "enforce_explicit",
+        })
+    }
+}
+
+impl std::str::FromStr for AcceptanceMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "enforce_explicit" => Ok(Self::EnforceExplicit),
+            other => Err(format!(
+                "expected off, shadow, or enforce_explicit, got {other:?}"
+            )),
+        }
+    }
+}
+
 /// How much of Jev's verdict appears inside the worker's own SSE stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -215,6 +251,8 @@ pub struct FileConfig {
     pub blocked_commands: Vec<String>,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default)]
+    pub acceptance_mode: AcceptanceMode,
     #[serde(default = "default_listen")]
     pub listen: String,
     #[serde(default = "default_proxy")]
@@ -417,6 +455,7 @@ impl Default for FileConfig {
     fn default() -> Self {
         Self {
             mode: Mode::Shadow,
+            acceptance_mode: AcceptanceMode::Shadow,
             listen: default_listen(),
             worker_model: None,
             reasoning_effort: default_effort(),
@@ -470,6 +509,7 @@ pub struct Cli {
     pub config: Option<PathBuf>,
     pub port_file: Option<PathBuf>,
     pub control_token_file: Option<PathBuf>,
+    pub acceptance_mode: Option<AcceptanceMode>,
 }
 
 #[derive(Debug)]
@@ -491,6 +531,7 @@ where
         config: None,
         port_file: None,
         control_token_file: None,
+        acceptance_mode: None,
     };
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
@@ -514,6 +555,13 @@ where
             "--config" => cli.config = Some(PathBuf::from(value)),
             "--port-file" => cli.port_file = Some(PathBuf::from(value)),
             "--control-token-file" => cli.control_token_file = Some(PathBuf::from(value)),
+            "--acceptance-mode" => {
+                cli.acceptance_mode = Some(
+                    value
+                        .parse::<AcceptanceMode>()
+                        .map_err(|err| format!("invalid --acceptance-mode: {err}"))?,
+                );
+            }
             "--mode" => {
                 return Err("mode is read from witness.toml, not the command line".to_string())
             }
@@ -527,8 +575,11 @@ pub const USAGE: &str = "\
 witness-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
           [--config ~/.config/dsh/witness.toml] [--port-file PATH]
           [--control-token-file PATH]
+          [--acceptance-mode off|shadow|enforce_explicit]
 
-Mode is shadow, advisory, or enforce in the config file. API keys are
+Mode is shadow, advisory, or enforce in the config file. acceptance_mode is
+off, shadow (default), or enforce_explicit (overridable via --acceptance-mode
+or DSH_WITNESS_ACCEPTANCE_MODE). API keys are
 OPENCODE_GO_API_KEY (always, for worker traffic) and OPENROUTER_API_KEY
 (only for the legacy openrouter route, openrouter_fallback, or slash model
 ids). When a control token file is supplied, POST /witness/control requires the
@@ -541,6 +592,7 @@ pub struct Settings {
     pub reasoning_effort: String,
     pub host_policy: HostPolicy,
     pub mode: Mode,
+    pub acceptance_mode: AcceptanceMode,
     pub listen: SocketAddr,
     pub upstream_proxy: String,
     pub worker_origin: String,
@@ -772,11 +824,24 @@ impl Settings {
             }
             None => None,
         };
+        let acceptance_mode = if let Some(mode) = cli.acceptance_mode {
+            mode
+        } else if let Some(raw) = env::var_os("DSH_WITNESS_ACCEPTANCE_MODE") {
+            let text = raw
+                .to_str()
+                .ok_or_else(|| anyhow!("DSH_WITNESS_ACCEPTANCE_MODE must be valid UTF-8"))?;
+            text.trim()
+                .parse::<AcceptanceMode>()
+                .map_err(|err| anyhow!("invalid DSH_WITNESS_ACCEPTANCE_MODE: {err}"))?
+        } else {
+            file.acceptance_mode
+        };
         Ok(Self {
             worker_model,
             reasoning_effort: file.reasoning_effort,
             host_policy,
             mode: file.mode,
+            acceptance_mode,
             listen: listen_addr,
             upstream_proxy,
             worker_origin: file.worker_origin,
@@ -851,6 +916,7 @@ impl Settings {
     pub fn for_test(upstream_proxy: &str, worker_origin: &str, mode: Mode) -> Self {
         Self {
             mode,
+            acceptance_mode: AcceptanceMode::Shadow,
             listen: "127.0.0.1:0".parse().unwrap(),
             worker_model: DEFAULT_WORKER_MODEL.into(),
             reasoning_effort: default_effort(),
@@ -1019,6 +1085,7 @@ mod tests {
                 config: None,
                 port_file: None,
                 control_token_file: None,
+                acceptance_mode: None,
             },
             "worker".into(),
             "router".into(),
@@ -1076,6 +1143,7 @@ enable_witness_tool = true
             config: None,
             port_file: None,
             control_token_file: Some(path.clone()),
+            acceptance_mode: None,
         };
         let settings = Settings::from_file(
             FileConfig::default(),
@@ -1151,6 +1219,7 @@ enable_witness_tool = true
                 config: None,
                 port_file: None,
                 control_token_file: None,
+                acceptance_mode: None,
             },
             "worker".into(),
             "router".into(),
@@ -1172,6 +1241,7 @@ enable_witness_tool = true
                 config: None,
                 port_file: None,
                 control_token_file: None,
+                acceptance_mode: None,
             },
             "worker".into(),
             "router".into(),
@@ -1205,6 +1275,7 @@ enable_witness_tool = true
                 config: None,
                 port_file: None,
                 control_token_file: None,
+                acceptance_mode: None,
             },
             "worker".into(),
             "router".into(),
@@ -1298,6 +1369,7 @@ enable_witness_tool = true
             config: None,
             port_file: None,
             control_token_file: None,
+            acceptance_mode: None,
         }
     }
 

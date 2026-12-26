@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 HOME = Path.home()
@@ -17,8 +18,9 @@ RUNTIME = HOME / ".local/lib/dsh-witness"
 CONFIG = HOME / ".config/dsh"
 DSH = HOME / ".local/bin/dsh"
 TUI_HOME = HOME / ".local/state/dsh-witness/tui-home"
-USAGE = ("Usage: dsh-witness tui [--github] [arguments] | "
-         "dsh-witness [--profile headless] [--github] [--inherit-home] [--check | task]")
+USAGE = ("Usage: dsh-witness tui [--github] [--acceptance-mode off|shadow|enforce_explicit] [--receipt-file PATH] [arguments] | "
+         "dsh-witness [--profile headless] [--github] [--inherit-home] [--acceptance-mode off|shadow|enforce_explicit] [--receipt-file PATH] [--check | task]")
+ACCEPTANCE_MODES = ("off", "shadow", "enforce_explicit")
 PROXY_NAMES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 KEYS = {
     "OPENCODE_GO_API_KEY": "opencode-go-api-key",
@@ -242,7 +244,7 @@ def overlay(base_url, token, profile, config):
         "thresholdChars": 1_000_000_000, "headChars": 4096, "tailChars": 1024,
     }
     metadata = {
-        "bridge_version": "0.3.0",
+        "bridge_version": "0.4.0",
         "bridge_revision": repo_revision(),
         "model": model,
         "reasoning_effort": effort,
@@ -345,10 +347,134 @@ def scratch_root():
     return root
 
 
+def extract_launcher_flags(args):
+    """Strip launcher-only flags before '--' so dsh never sees them."""
+    receipt_file = None
+    acceptance_mode = None
+    rest = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            rest.extend(args[i:])
+            break
+        if arg == "--receipt-file":
+            if i + 1 >= len(args):
+                raise ValueError("missing value for --receipt-file")
+            receipt_file = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--receipt-file="):
+            receipt_file = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--acceptance-mode":
+            if i + 1 >= len(args):
+                raise ValueError("missing value for --acceptance-mode")
+            acceptance_mode = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--acceptance-mode="):
+            acceptance_mode = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    if acceptance_mode is not None and acceptance_mode not in ACCEPTANCE_MODES:
+        raise ValueError(f"invalid --acceptance-mode: {acceptance_mode!r}")
+    if receipt_file is not None and not receipt_file.strip():
+        raise ValueError("--receipt-file must not be empty")
+    return receipt_file, acceptance_mode, rest
+
+
+def write_receipt_atomic(target_path, payload):
+    target = Path(os.path.abspath(os.path.expanduser(target_path)))
+    if target.is_symlink():
+        raise ValueError(f"refusing symlink receipt target: {target}")
+    if target.exists() and not target.is_file():
+        raise ValueError(f"receipt target is not a regular file: {target}")
+    if target.parent.resolve() != target.parent:
+        raise ValueError(f"refusing symlinked receipt parent directory: {target.parent}")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.parent.resolve() != target.parent or target.is_symlink():
+        raise ValueError(f"refusing symlink receipt path: {target}")
+    data = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".receipt-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if target.parent.resolve() != target.parent or target.is_symlink():
+            raise ValueError(f"refusing symlink receipt path: {target}")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def fetch_and_write_receipt(base_url, authority_value, receipt_path, acceptance_mode):
+    local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(
+        f"{base_url}/witness/receipt",
+        headers={"x-witness-control-token": authority_value},
+    )
+    now_ms = int(time.time() * 1000)
+    try:
+        with local.open(request, timeout=3.0) as response:
+            payload = json.load(response)
+            if not isinstance(payload, dict) or "schema_version" not in payload:
+                raise ValueError("invalid receipt payload")
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            payload = {
+                "schema_version": 1,
+                "status": "no_explicit_contract",
+                "detail": "no_explicit_receipt",
+                "enforced": False,
+                "acceptance_mode": acceptance_mode,
+                "timestamp_ms": now_ms,
+            }
+        else:
+            print(f"dsh-witness: failed to fetch receipt (HTTP {err.code})", file=sys.stderr)
+            payload = {
+                "schema_version": 1,
+                "status": "receipt_unavailable",
+                "enforced": False,
+                "acceptance_mode": acceptance_mode,
+                "error": f"http_{err.code}",
+                "timestamp_ms": now_ms,
+            }
+    except (OSError, ValueError, json.JSONDecodeError):
+        print("dsh-witness: failed to fetch receipt", file=sys.stderr)
+        payload = {
+            "schema_version": 1,
+            "status": "receipt_unavailable",
+            "enforced": False,
+            "acceptance_mode": acceptance_mode,
+            "error": "unavailable",
+            "timestamp_ms": now_ms,
+        }
+    write_receipt_atomic(receipt_path, payload)
+
+
 def main(args):
     # A parent harness may supply a capability it retains outside the worker.
     authority_token = os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN", "").strip()
     os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE", None)
+    receipt_env = os.environ.pop("DSH_WITNESS_RECEIPT_FILE", "").strip()
+    acceptance_env_raw = os.environ.pop("DSH_WITNESS_ACCEPTANCE_MODE", None)
+    acceptance_env = acceptance_env_raw.strip() if acceptance_env_raw is not None else None
+    if acceptance_env is not None and acceptance_env not in ACCEPTANCE_MODES:
+        raise ValueError(f"invalid DSH_WITNESS_ACCEPTANCE_MODE: {acceptance_env!r}")
+    receipt_arg, acceptance_arg, args = extract_launcher_flags(args)
+    receipt_file = receipt_arg if receipt_arg is not None else (receipt_env or None)
+    acceptance_mode = acceptance_arg if acceptance_arg is not None else acceptance_env
     profile = "headless"
     if args[:2] in (["--profile", "tui"], ["--profile", "dsh-tui"]):
         profile, args = "dsh-tui", args[2:]
@@ -417,8 +543,9 @@ def main(args):
         control.write_text(token)
         private = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="witness-authority-"))
         authority = Path(private) / "orchestrator"
+        authority_value = authority_token or secrets.token_hex(32)
         with os.fdopen(os.open(authority, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as output:
-            output.write(authority_token or secrets.token_hex(32))
+            output.write(authority_value)
         proxy_env["DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE"] = str(authority)
         port = temp / "port"
         patch = temp / "patch.yml"
@@ -428,6 +555,8 @@ def main(args):
             "--listen", "127.0.0.1:0", "--port-file", port,
             "--control-token-file", control, "--config", CONFIG / "witness.toml",
         ]
+        if acceptance_mode is not None:
+            command.extend(["--acceptance-mode", acceptance_mode])
         if upstream := os.environ.get("DSH_WITNESS_UPSTREAM_PROXY"):
             command.extend(["--upstream-proxy", upstream])
         proxy_env.pop("DSH_WITNESS_RUN_TMP", None)
@@ -530,6 +659,16 @@ def main(args):
                 )
                 try:
                     code = worker.wait()
+                    if receipt_file is not None:
+                        try:
+                            fetch_and_write_receipt(
+                                base_url,
+                                authority_value,
+                                receipt_file,
+                                config.get("acceptance_mode", "shadow"),
+                            )
+                        except (OSError, ValueError) as error:
+                            print(f"dsh-witness: receipt write failed: {error}", file=sys.stderr)
                     return code if code >= 0 else 128 - code
                 finally:
                     stop(worker)

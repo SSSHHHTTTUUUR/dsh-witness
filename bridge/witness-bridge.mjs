@@ -60,7 +60,7 @@ export function classifyAnchorEvidence(selected) {
   return { confirmed, deadEnds };
 }
 export const inject = ["tools", "commands"];
-export const BRIDGE_VERSION = "0.3.0";
+export const BRIDGE_VERSION = "0.4.0";
 function readRevisionFile(url) {
   try {
     const info = lstatSync(url);
@@ -513,7 +513,7 @@ export function apply(ctx, config) {
     });
     // Experimental review must finish its bounded verdict before the driver
     // checks the steer queue. Advisory/TUI keeps its non-blocking behavior.
-    if (diagnostics.experimental()) return done;
+    if (diagnostics.experimental() || diagnostics.enforced()) return done;
     // Headless tears the proxy down on exit. An interactive session can
     // display the pending outcome via /witness status while it settles.
     if (process.env.DSH_TUI_BACKEND !== "dsh") return done;
@@ -2765,6 +2765,12 @@ async function loadToolConfig(base, metadata = null) {
       throw new Error("invalid workflow_mode");
     }
     flags.workflow_mode = config.workflow_mode;
+  }
+  if (Object.hasOwn(config, "acceptance_mode")) {
+    if (!["off", "shadow", "enforce_explicit"].includes(config.acceptance_mode)) {
+      throw new Error("invalid acceptance_mode");
+    }
+    flags.acceptance_mode = config.acceptance_mode;
   }
   for (const key of ["enable_consult_tool", "enable_doc_tools", "automatic_diagnostics", "experimental_review"]) {
     if (!Object.hasOwn(config, key)) continue;
@@ -5311,9 +5317,11 @@ function taskDiagnostics(registration) {
   const unreadable = new WeakSet();
   const experimentalMode = (flags) => flags?.workflow_mode === "experimental-review" ||
     (flags?.workflow_mode === "advisory" && flags?.experimental_review === true);
-  const enabled = (flags) => experimentalMode(flags)
+  const enforceExplicitMode = (flags) => flags?.acceptance_mode === "enforce_explicit";
+  const diagnosticsActive = (flags) => experimentalMode(flags)
     ? true
     : flags?.automatic_diagnostics === true && flags?.workflow_mode === "advisory";
+  const enabled = (flags) => diagnosticsActive(flags) || enforceExplicitMode(flags);
   const key = (agent) => agent?.session || agent;
   const unavailable = { status: "unavailable", summary: "Jev diagnostic unavailable" };
 
@@ -5344,7 +5352,9 @@ function taskDiagnostics(registration) {
         if (event.history_lost) task.historyLostSent = true;
       } else {
         task.deliveryFailed = true;
-        if (res.status === 507) task.historyLostSent = true;
+        if (res.status === 507 && String(res.error || "").includes("ledger capacity exhausted")) {
+          task.historyLostSent = true;
+        }
       }
     });
   }
@@ -5750,7 +5760,7 @@ function taskDiagnostics(registration) {
     return task;
   }
 
-  async function ask(task, kind, context = "", items = [], trigger = "") {
+  async function ask(task, kind, context = "", items = [], trigger = "", skipServerAccept = false) {
     if (task.cancelled || !enabled(registration.config)) {
       const id = nextDiagnosticId(task);
       task.lastDiagnosticId = id;
@@ -5808,7 +5818,16 @@ function taskDiagnostics(registration) {
       if (specs.length) body.requirement_specs = specs;
     }
     enforceBodyByteCap(body, wireSelected.length);
-    if (kind === "acceptance") await emit(task, "report_submitted", { report_text: body.context });
+    if (kind === "acceptance" && !skipServerAccept) {
+      await emit(task, "report_submitted", { report_text: body.context });
+      if (enforceExplicitMode(registration.config)) {
+        const accepted = await requestServerAccept(task, body.context, trigger === "turn_stopping");
+        if (accepted._server_enforced) {
+          task.lastDiagnosticId = id;
+          return { ...accepted, diagnostic_id: id };
+        }
+      }
+    }
     const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, selected.length) : null;
     function reportFunnel(verdict) {
       if (!snapshot) return;
@@ -5882,7 +5901,120 @@ function taskDiagnostics(registration) {
     }
   }
 
+  function formatEnforcedAccept(res, continuing = false) {
+    const status = res.status || "unavailable";
+    const contract = res.contract_id ? ` (${res.contract_id}@r${res.contract_revision ?? "?"})` : "";
+    const counts = res.blocking ? ` blocking ${res.blocking.satisfied}/${res.blocking.total}` : "";
+    const rem = (res.remaining || []).slice(0, 6).map(r => `${r.id} (${r.reason})`);
+    const checks = (res.required_checks || []).slice(0, 6)
+      .map(c => `run_check ${c.goal_id}: kind=${c.verifier_kind} scope=${c.required_scope || "expected_fail"} phase=${c.phase}`);
+    const head = continuing
+      ? `[witness] Review attempt ${res.continuations_used || 1} of 1: acceptance ${status}${contract}${counts}.`
+      : `[witness] Acceptance ${status}${contract}${counts}.`;
+    const parts = [head];
+    if (res.reason) parts.push(`Reason: ${res.reason}`);
+    if (rem.length) parts.push(`Remaining: ${rem.join(", ")}`);
+    if (checks.length) parts.push(`Required checks: ${checks.join("; ")}`);
+    if (continuing) parts.push("Address the remaining items using run_check, or report the concrete blocker and stop.");
+    return clipUtf8(parts.join("\n"), 2000);
+  }
+
+  async function requestServerAccept(task, reportText, consumeContinuation = true) {
+    await task.delivery;
+    const historyLost = task.deliveryFailed === true && !task.historyLostSent;
+    const payload = {
+      task_id: taskIdentity(task),
+      report_text: diagnosticText(reportText || "", 16000),
+      goal: diagnosticText(task.goal || "", 4000),
+      requirements: (task.requirements || []).slice(0, 24).map(r => diagnosticText(r, 1600)).filter(Boolean),
+      ...(historyLost ? { history_lost: true } : {}),
+      ...(consumeContinuation ? {} : { consume_continuation: false }),
+    };
+    const ACCEPT_MAX_BYTES = 60 * 1024;
+    const fits = () => Buffer.byteLength(JSON.stringify(payload), "utf8") <= ACCEPT_MAX_BYTES;
+    while (!fits() && payload.requirements.length > 0) payload.requirements.pop();
+    if (!fits()) payload.goal = clipUtf8(payload.goal, 2000);
+    if (!fits()) payload.report_text = clipUtf8(payload.report_text, 4000);
+    if (!fits()) {
+      payload.goal = "";
+      payload.report_text = "";
+    }
+    const res = await postJsonResult(registration.base, "/witness/accept", payload, MODEL_TIMEOUT_MS, task.headers);
+    if (!res.ok) {
+      return {
+        _server_enforced: true, enforced: true,
+        status: res.status === 409 ? "conflict" : "unavailable",
+        reason: historyLost ? "event_history_lost"
+          : res.status === 409 ? "state_changed_during_review" : "accept_unavailable",
+        remaining: [], required_checks: [], continuations_used: 0, continuation_allowed: false,
+      };
+    }
+    if (res.data?.enforced === true) {
+      if (historyLost) {
+        return {
+          _server_enforced: true, enforced: true,
+          status: res.data.status === "accepted" ? "incomplete" : (res.data.status || "incomplete"),
+          reason: "event_history_lost",
+          contract_id: res.data.contract_id,
+          contract_revision: res.data.contract_revision,
+          blocking: res.data.blocking,
+          remaining: res.data.remaining || [],
+          required_checks: res.data.required_checks || [],
+          continuations_used: res.data.continuations_used || 0,
+          continuation_allowed: false,
+        };
+      }
+      return { _server_enforced: true, ...res.data };
+    }
+    if (res.data?.enforced === false) {
+      if (historyLost) {
+        return {
+          _server_enforced: true, enforced: true,
+          status: "unavailable",
+          reason: "event_history_lost",
+          remaining: [], required_checks: [], continuations_used: 0, continuation_allowed: false,
+        };
+      }
+      return { _server_enforced: false, enforced: false };
+    }
+    return {
+      _server_enforced: true, enforced: true,
+      status: "unavailable",
+      reason: "invalid_accept_response",
+      remaining: [], required_checks: [], continuations_used: 0, continuation_allowed: false,
+    };
+  }
+
+  function handleEnforcedAccept(task, agent, res) {
+    if (res.continuation_allowed === true && typeof agent.steer === "function") {
+      const message = formatEnforcedAccept(res, true);
+      try {
+        agent.steer(userNotice(message));
+        task.continuations = res.continuations_used || 1;
+        task.finished = false;
+        task.phase = "monitor";
+        task.outcome = res;
+        checkpoint(task);
+        return;
+      } catch {
+        // Fall through to clean stop when steer is unavailable.
+      }
+    }
+    const notice = formatEnforcedAccept(res, false);
+    setNotice(task, notice, { diagnosticId: task.lastDiagnosticId, kind: "acceptance", reason: res.status || "unavailable" });
+    task.limitation = res.status === "accepted" ? null : diagnosticText(notice, 512);
+    task.phase = "settled";
+    task.outcome = res;
+    task.finished = true;
+    checkpoint(task);
+  }
+
   async function prepare(task) {
+    if (!diagnosticsActive(registration.config)) {
+      task.phase = "monitor";
+      checkpoint(task);
+      return;
+    }
     const experimental = experimentalMode(registration.config);
     const triage = await ask(task, "triage", "", [], task.phase === "unavailable" ? "resume" : "goal");
     task.classification = triage.classification || triage.status;
@@ -6549,15 +6681,30 @@ function taskDiagnostics(registration) {
     if (!task || task.finished || task.restored) return;
     await task.ready;
     if (task.cancelled) return;
-    if (!task.requirements.length) {
+    const enforceExplicit = enforceExplicitMode(registration.config);
+    let serverBypassed = false;
+    if (enforceExplicit) {
+      const revision = task.revision;
+      const evidence = task.evidence;
       await emit(task, "report_submitted", { report_text: task.claim || "" });
+      const accepted = await requestServerAccept(task, task.claim || "");
+      if (revision !== task.revision || task.evidence !== evidence || task.cancelled) return;
+      if (accepted._server_enforced) {
+        task.finished = true;
+        handleEnforcedAccept(task, agent, accepted);
+        return;
+      }
+      serverBypassed = true;
+    }
+    if (!task.requirements.length) {
+      if (!serverBypassed) await emit(task, "report_submitted", { report_text: task.claim || "" });
       return evaluate(task, "fallback");
     }
     const experimental = experimentalMode(registration.config);
     const activeEvidence = (task.evidence || []).filter(entry => entry?.status !== "stale");
     if (task.resumed && activeEvidence.length === 0 && (!experimental || !task.revision || task.unknownWriter ||
         Array.from(task.jobs.values()).some(job => job.mayWrite))) {
-      await emit(task, "report_submitted", { report_text: task.claim || "" });
+      if (!serverBypassed) await emit(task, "report_submitted", { report_text: task.claim || "" });
       await evaluate(task, "turn_stop");
       task.phase = "monitor";
       setNotice(task, "Resume needs a fresh observation or check before acceptance.", {
@@ -6570,7 +6717,7 @@ function taskDiagnostics(registration) {
     task.phase = "acceptance";
     const revision = task.revision;
     const evidence = task.evidence;
-    const response = await ask(task, "acceptance", task.claim, [], "turn_stopping");
+    const response = await ask(task, "acceptance", task.claim, [], "turn_stopping", serverBypassed);
     if (revision !== task.revision || task.evidence !== evidence || task.cancelled) return;
     if (!experimental) {
       task.phase = "settled";
@@ -6706,6 +6853,9 @@ function taskDiagnostics(registration) {
       if (task.cancelled || task.revision !== revision || task.evidence !== evidence) {
         return { verdict: "unavailable", summary: "Workspace or goal changed.", findings: [] };
       }
+      if (response._server_enforced) {
+        return { verdict: response.status, findings: response.remaining || [], summary: formatEnforcedAccept(response, false) };
+      }
       const findings = response.items || [];
       return {
         verdict: response.status, findings,
@@ -6766,6 +6916,7 @@ function taskDiagnostics(registration) {
     enabled, tools, begin, observe, finish, clear, compaction,
     flush: agent => Promise.allSettled(tasks.get(key(agent))?.pendingTraces || []),
     experimental: () => experimentalMode(registration.config),
+    enforced: () => enforceExplicitMode(registration.config),
     dispatch(exec) {
       const task = tasks.get(key(exec.agent));
       if (!task) return;

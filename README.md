@@ -37,15 +37,29 @@ by default).
   private (`0600`) check logs for targeted inspection.
 - **Fail-closed evidence pipeline:** records structured `CheckEvidence`,
   bounded `output_tail`, `read_check_log` excerpts, and edit summaries with
-  explicit JS ↔ Rust wire contract parity. Pre-edit checks stay retained for
-  history without ever satisfying post-edit obligations; edits invalidate
-  prior evidence cleanly.
+  explicit JS ↔ Rust wire contract parity (`VerificationScope`, `TestOutcome`,
+  165-case fixture suite). Pre-edit checks stay retained for history without
+  ever satisfying post-edit obligations; edits invalidate prior evidence cleanly.
+- **Server-side event ledger & live workspace observer:** host-only lifecycle
+  events (`POST /witness/events`, `POST /witness/evaluate`) track task, check,
+  writer, mutation, log-read, and report transitions alongside live SHA-256
+  `WorkspaceSnapshot` captures (`tree-v1`, supporting both Git and non-Git
+  workspaces) with completeness flags and `history_lost` overflow protection.
 - **Pure Rust acceptance kernel (`crates/witness-core`):** zero I/O, network,
-  process spawning, clock reads, or async runtime. Evaluates typed contracts
-  against structured evidence, workspace snapshots, review records, and
-  assumptions. In `0.3.0`, `witness-core` runs in **shadow mode** inside
-  `/witness/diagnose` and logs comparison telemetry to `verdicts.jsonl`
-  without changing live verdicts.
+  process spawning, clock reads, or async runtime. Validates contracts
+  (`validate_contract`: non-empty blocking obligations, assumption referential
+  integrity), enforces structural `CheckMatcher`, `LogFact.source_goal_id`,
+  revision/claim-digest-bound `ReviewRecord`s, conflict precedence, and
+  added-line-only `WorkspaceDiffScope` scanning.
+- **Split orchestrator/worker auth & explicit acceptance (`acceptance_mode`):**
+  `DSH_WITNESS_ORCHESTRATOR_TOKEN` (stripped from the `dsh` child environment)
+  authenticates `POST /witness/contracts` (`expected_revision`,
+  `idempotency_key`, anti-weakening `409`) and `GET /witness/receipt`. By
+  default, `acceptance_mode = "shadow"` records shadow telemetry only; opting
+  into `acceptance_mode = "enforce_explicit"` activates server-authoritative
+  `POST /witness/accept` for tasks with a registered explicit contract
+  (deterministic-first short-circuit, targeted batched `SemanticReview` with
+  digest cache and CAS commit, `required_checks[]`, `<= 1` auto-continuation).
 - **Out-of-context goals and compaction recovery (`witness_goals`):**
   per-`(session_id, agent_id, task_id)` contract state served locally with
   zero LLM calls (`full: true` or delta mode). On compaction, the bridge
@@ -120,6 +134,25 @@ per_turn_judge = false
 | `enforce` | `mode = "enforce"` | Replaces the next turn on local policy hits or exact loops; final stops stream unmodified. |
 | `experimental-review` | `workflow_mode = "advisory"`, `automatic_diagnostics = true`, `experimental_review = true` | Enables structured requirement/evidence acceptance checkpoints with shadow `witness-core` comparison telemetry in `verdicts.jsonl`. |
 
+#### Acceptance mode (`acceptance_mode`)
+
+Separate from proxy policy `mode`, `acceptance_mode` controls `witness-core` evaluation (`--acceptance-mode` or `DSH_WITNESS_ACCEPTANCE_MODE`):
+
+- `off` — disables `witness-core` evaluation (both shadow and enforce).
+- `shadow` (default) — shadow telemetry only (`POST /witness/events`, `POST /witness/evaluate`, and `/witness/diagnose` shadow logging); zero live enforcement change.
+- `enforce_explicit` — enables server-authoritative `POST /witness/accept` enforcement (deterministic-first short-circuit, targeted batched `SemanticReview` with 6-tuple LRU digest cache and atomic CAS commit, `required_checks[]`, and `MAX_AUTO_CONTINUATIONS = 1`) **only** for tasks with a registered explicit contract (`ContractSource::Explicit`). Tasks without an explicit contract never enforce on heuristic contracts and fall back cleanly to shadow/legacy behavior.
+
+Split orchestrator/worker credentials keep contract mutation and receipt reads out of the worker's reach:
+
+- `DSH_WITNESS_ORCHESTRATOR_TOKEN` (stripped from the `dsh` child environment by the launcher) authorizes `POST /witness/contracts` (with `expected_revision`, `idempotency_key`, and anti-weakening `409`), orchestrator resets, and `GET /witness/receipt` (worker token → `403`).
+- `GET /witness/receipt` returns the latest terminal `AcceptanceReceipt` (`schema_version: 1`, `timestamp_ms` stamped in `witness-proxy`). Headless runs can pass:
+
+```sh
+dsh-witness --acceptance-mode enforce_explicit --receipt-file /path/to/receipt.json "task"
+```
+
+The launcher strips `--receipt-file` / `DSH_WITNESS_RECEIPT_FILE` and `DSH_WITNESS_ACCEPTANCE_MODE` from the worker environment, writes the JSON receipt atomically with mode `0600` (refusing symlink targets and symlinked parent directories) before stopping `witness-proxy`, emits `{"schema_version": 1, "status": "no_explicit_contract", "detail": "no_explicit_receipt", ...}` on `404`, and preserves `dsh`'s native exit code.
+
 Use `/witness status`, `/witness reset`, `/witness off`, and `/witness on`
 inside a session. Telemetry is written to
 `$XDG_STATE_HOME/witness-proxy/verdicts.jsonl` (default
@@ -129,6 +162,9 @@ checkpoints live under `~/.local/state/dsh-witness/diagnostics`.
 ### Environment variables
 
 - `DSH_WITNESS_UPSTREAM_PROXY` — override `upstream_proxy` at launch.
+- `DSH_WITNESS_ACCEPTANCE_MODE` — override `acceptance_mode` (`off | shadow | enforce_explicit`).
+- `DSH_WITNESS_RECEIPT_FILE` — launcher-only path for atomic `0600` terminal `receipt.json` (stripped from worker env).
+- `DSH_WITNESS_ORCHESTRATOR_TOKEN` — launcher-retained orchestrator capability for `POST /witness/contracts` and `GET /witness/receipt` (stripped from worker env; forwarded to `witness-proxy` via a transient `0600` file).
 - `DSH_WITNESS_SCRATCH_DIR` — private `0700` base dir for run scratch and
   check logs (default `/var/tmp/dsh-witness-<uid>`).
 - `DSH_WITNESS_CHECK_LOG_DIR`, `DSH_WITNESS_DIAGNOSTIC_DIR` — explicit log and

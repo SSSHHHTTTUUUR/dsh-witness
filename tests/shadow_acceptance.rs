@@ -1,6 +1,6 @@
-//! Integration tests for Stage 2B: contract storage, worker immutability,
-//! `/witness/goals` (full vs delta, 0 upstream LLM calls, isolation), and
-//! `/witness/diagnose` shadow acceptance telemetry in `verdicts.jsonl`.
+//! Integration tests for explicit contract storage, worker immutability,
+//! `/witness/goals` (full vs delta, 0 upstream LLM calls, isolation),
+//! server event ledger projection, and shadow acceptance telemetry in `verdicts.jsonl`.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use witness_proxy::{Cli, DecisionsRoute, FileConfig, ProxyApp, Settings, Workflo
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "witness-stage2b-{tag}-{}-{}",
+        "witness-shadow-{tag}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -60,7 +60,7 @@ async fn spawn_proxy(tag: &str) -> (SocketAddr, PathBuf, PathBuf, Arc<AtomicUsiz
     let dir = temp_dir(tag);
     let verdicts_path = dir.join("verdicts.jsonl");
     let token_path = dir.join("control-token");
-    fs::write(&token_path, "stage2b-secret-token\n").unwrap();
+    fs::write(&token_path, "witness-test-token\n").unwrap();
     let file = FileConfig {
         upstream_proxy: format!("http://{upstream_addr}"),
         worker_origin: format!("http://{upstream_addr}/inference/go/"),
@@ -77,6 +77,7 @@ async fn spawn_proxy(tag: &str) -> (SocketAddr, PathBuf, PathBuf, Arc<AtomicUsiz
         config: None,
         port_file: None,
         control_token_file: Some(token_path),
+        acceptance_mode: None,
     };
     let mut settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
     settings.orchestrator_token = Some("authority".into());
@@ -137,7 +138,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     });
     let worker_try = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("x-witness-contract-role", "worker")
@@ -198,7 +199,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     for (token, payload, status) in [
         ("authority", contract_body.clone(), 200),
         ("worker", contract_body.clone(), 403),
-        ("stage2b-secret-token", contract_body.clone(), 403),
+        ("witness-test-token", contract_body.clone(), 403),
         (
             "authority",
             {
@@ -236,7 +237,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // The worker credential fails regardless of role headers.
     let missing_role = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .json(&contract_body)
@@ -246,7 +247,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(missing_role.status(), 403);
     let dup_role = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("x-witness-contract-role", "orchestrator")
@@ -317,7 +318,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // Repeated /witness/goals returns delta; full=true returns complete snapshot.
     let delta: Value = client
         .post(format!("{base}/witness/goals"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .json(&json!({ "task_id": "task-1", "since_revision": 2, "since_hash": snap_hash }))
@@ -333,7 +334,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     let full: Value = client
         .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .send()
@@ -348,7 +349,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // Cross-session isolation: sess-b sees empty contract_source="none".
     let other: Value = client
         .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-b")
         .header("x-witness-agent", "agent-1")
         .send()
@@ -363,7 +364,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // Cross-agent isolation inside the same session.
     let other_agent: Value = client
         .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-2")
         .send()
@@ -378,7 +379,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // Oversized /witness/goals body is rejected with 413 (8 KiB limit).
     let huge_goals = client
         .post(format!("{base}/witness/goals"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("content-type", "application/json")
@@ -394,7 +395,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
             .post(format!("{base}/witness/{path}"))
             .header("x-witness-session", "sess-a")
             .header("x-witness-agent", "agent-1")
-            .header("x-witness-control-token", "stage2b-secret-token")
+            .header("x-witness-control-token", "witness-test-token")
     };
     assert_eq!(
         scoped("control")
@@ -429,7 +430,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         .unwrap();
     let after_reset: Value = client
         .get(format!("{base}/witness/goals?task_id=task-1&full=true"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .send()
@@ -501,7 +502,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
                 if path == "contracts" {
                     "authority"
                 } else {
-                    "stage2b-secret-token"
+                    "witness-test-token"
                 },
             )
             .header("x-witness-session", "sess-shadow")
@@ -521,7 +522,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     }
     let resp: Value = client
         .post(format!("{base}/witness/diagnose"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-shadow")
         .header("x-witness-agent", "agent-1")
         .json(&diagnose_body)
@@ -549,12 +550,12 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert_eq!(shadow["legacy_verdict"], "verified");
     assert!(shadow["agreement"].is_boolean());
     assert!(!log_text.contains("test result: ok. 3 passed"));
-    assert!(!log_text.contains("stage2b-secret-token"));
+    assert!(!log_text.contains("witness-test-token"));
 
     // Shadow state is immediately readable via /witness/goals with 0 extra LLM calls.
     let goals: Value = client
         .post(format!("{base}/witness/goals"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-shadow")
         .header("x-witness-agent", "agent-1")
         .json(&json!({ "task_id": "task-shadow-1", "full": true }))
@@ -605,7 +606,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     // Non-acceptance diagnose calls omit shadow_acceptance* fields completely.
     let triage_resp: Value = client
         .post(format!("{base}/witness/diagnose"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "witness-test-token")
         .header("x-witness-session", "sess-shadow")
         .header("x-witness-agent", "agent-1")
         .json(&json!({
@@ -642,7 +643,7 @@ async fn ledger_history_duplicate_and_overlap() {
                 if path == "contracts" {
                     "authority"
                 } else {
-                    "stage2b-secret-token"
+                    "witness-test-token"
                 },
             )
     };
@@ -737,8 +738,8 @@ async fn ledger_history_duplicate_and_overlap() {
 }
 
 #[tokio::test]
-async fn stage3b_goals_projection_history_lost_and_error_telemetry() {
-    let (addr, logs, dir, calls) = spawn_proxy("stage3b").await;
+async fn goals_projection_history_lost_and_error_telemetry() {
+    let (addr, logs, dir, calls) = spawn_proxy("ledger").await;
     let client = Client::new();
     let other_dir = dir.join("other");
     fs::create_dir(&other_dir).unwrap();
@@ -752,7 +753,7 @@ async fn stage3b_goals_projection_history_lost_and_error_telemetry() {
                 if path == "contracts" {
                     "authority"
                 } else {
-                    "stage2b-secret-token"
+                    "witness-test-token"
                 },
             )
     };

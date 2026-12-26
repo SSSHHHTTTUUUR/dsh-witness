@@ -23,10 +23,13 @@ policy at startup and the bridge refreshes it with the other flags from
   repeated-probe signals. It adds no image requests and only advises.
 - `tests/witness.test.mjs` — lifecycle, hook, diagnostics, resume/off, and
   policy tests.
-- `tests/evidence.test.mjs`, `tests/evidence-stage1.test.mjs` — ranking,
+- `tests/evidence.test.mjs`, `tests/evidence-wire.test.mjs` — ranking,
   freshness, budget, structured check wire transport, and schema rejection.
-- `tests/stage2b-goals.test.mjs` — `witness_goals` read-only contract,
+- `tests/goals-and-compaction.test.mjs` — `witness_goals` read-only contract,
   delta/full modes, compaction recovery, and concurrency races.
+- `tests/enforce-acceptance.test.mjs` — `enforce_explicit` routing to
+  `POST /witness/accept`, continuation steer handling, payload bounds, and
+  fail-closed behavior.
 - `tests/parity-fixtures.test.mjs` — fixture parity and the approval-assist
   answerer, including the real `/witness/config`
   `approval_assist_scope_roots` wire shape.

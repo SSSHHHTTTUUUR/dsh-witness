@@ -1,4 +1,4 @@
-//! Deterministic offline replay tests converting sanitized Stage 1 wire
+//! Deterministic offline replay tests converting sanitized structured wire
 //! fixtures through `witness_proxy::acceptance_replay` into `witness_core::evaluate`.
 
 use serde::Deserialize;

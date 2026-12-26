@@ -1,6 +1,6 @@
 {
   "kind": "acceptance",
-  "goal": "Stage 1 JS->Rust wire contract",
+  "goal": "Structured evidence JS->Rust wire contract",
   "requirements": [
     "Run verification"
   ],

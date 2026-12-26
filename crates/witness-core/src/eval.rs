@@ -284,7 +284,7 @@ fn check_admissible_for_phase(
             if rec.freshness == Freshness::Unknown {
                 return Err(UnresolvedReason::UnknownOutcome);
             }
-            // Stage 1 marks pre_edit checks freshness=stale once a later edit
+            // The evidence wire marks pre_edit checks freshness=stale once a later edit
             // invalidates them for post-edit proof. For Baseline/PreEdit
             // obligations, the strict revision bound above proves pre-edit order.
             Ok(())

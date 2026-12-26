@@ -23,9 +23,9 @@ mod workflow;
 mod workspace_observer;
 
 pub use config::{
-    default_config_path, load_or_create, parse_cli, ApprovalAssist, ApprovalAssistScope, Cli,
-    CliParse, DecisionsRoute, FileConfig, HostPolicy, Mode, ModelPin, Settings, TuiField,
-    TuiNotice, WorkflowMode, USAGE,
+    default_config_path, load_or_create, parse_cli, AcceptanceMode, ApprovalAssist,
+    ApprovalAssistScope, Cli, CliParse, DecisionsRoute, FileConfig, HostPolicy, Mode, ModelPin,
+    Settings, TuiField, TuiNotice, WorkflowMode, USAGE,
 };
 pub use egress::Egress;
 pub use enforce::{local_enforce, Hit};

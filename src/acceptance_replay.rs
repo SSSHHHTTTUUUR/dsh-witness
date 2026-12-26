@@ -1,16 +1,13 @@
-//! Thin adapter converting Stage 1 `diagnostics::Evidence` wire payloads
-//! into pure `witness_core::EvidenceStore` inputs for offline replay.
+//! Thin adapter converting structured `diagnostics::Evidence` wire payloads
+//! into pure `witness_core::EvidenceStore` inputs for offline replay and
+//! shadow/explicit acceptance evaluation.
 //!
-//! IMPORTANT: Stage 1 wire `diagnostics::Evidence` does not carry `task_id`
+//! IMPORTANT: wire `diagnostics::Evidence` does not carry `task_id`
 //! or `session_id`. Callers MUST guarantee that every entry in
 //! `wire_evidence` belongs to the supplied `(task_id, session_id)`.
 //! `check.authorization` and `check.cleanup_incomplete` are carried explicitly
 //! on the wire and are not reconstructed from `proof_eligible` or `reason`;
 //! missing values fail closed.
-//!
-//! Shared wire adapter converting Stage 1 `diagnostics::Evidence` payloads
-//! into pure `witness_core::EvidenceStore` inputs for offline replay and
-//! Stage 2B shadow evaluation.
 
 use crate::diagnostics::Evidence;
 use serde_json::Value;
@@ -67,7 +64,7 @@ fn log_read_freshness(entry: &Evidence) -> Freshness {
             return Freshness::parse_wire(f);
         }
     }
-    // Stage 1 `recordCheckLogRead` emits `phase: "current"` without `check.freshness`.
+    // `recordCheckLogRead` emits `phase: "current"` without `check.freshness`.
     if entry.phase.as_deref() == Some("current") {
         Freshness::Fresh
     } else {
@@ -75,8 +72,8 @@ fn log_read_freshness(entry: &Evidence) -> Freshness {
     }
 }
 
-/// Convert Stage 1 wire `Evidence` JSON entries (validated against
-/// `diagnostics::Evidence`'s `#[serde(deny_unknown_fields)]` schema and Stage 1
+/// Convert structured wire `Evidence` JSON entries (validated against
+/// `diagnostics::Evidence`'s `#[serde(deny_unknown_fields)]` schema and
 /// enum/bounds rules) into an `witness_core::EvidenceStore`.
 pub fn evidence_store_from_wire(
     wire_evidence: &[Value],
@@ -88,14 +85,14 @@ pub fn evidence_store_from_wire(
     let mut entries = Vec::with_capacity(wire_evidence.len());
     for raw in wire_evidence {
         let entry: Evidence = serde_json::from_value(raw.clone())
-            .map_err(|err| format!("invalid Stage 1 wire evidence: {err}"))?;
+            .map_err(|err| format!("invalid structured wire evidence: {err}"))?;
         entries.push(entry);
     }
     evidence_store_from_diagnostics(&entries, task_id, session_id, report_text, assumptions)
 }
 
-/// Shared converter used by both offline replay (`evidence_store_from_wire`)
-/// and Stage 2B shadow evaluation in `/witness/diagnose`.
+/// Shared converter used by offline replay (`evidence_store_from_wire`),
+/// shadow evaluation in `/witness/diagnose`, and the server event ledger.
 pub(crate) fn evidence_store_from_diagnostics(
     entries: &[Evidence],
     task_id: &str,
@@ -121,13 +118,13 @@ pub(crate) fn evidence_store_from_diagnostics(
             || !seen_ids.insert(entry.id.clone())
             || !valid_status(entry.status.as_deref())
         {
-            return Err("invalid Stage 1 wire evidence field or duplicate id".into());
+            return Err("invalid wire evidence field or duplicate id".into());
         }
         let parsed_phase = match entry.phase.as_deref() {
             None => None,
             Some(p) => Some(
                 EvidencePhase::parse_wire(p)
-                    .ok_or_else(|| format!("invalid Stage 1 wire phase: {p}"))?,
+                    .ok_or_else(|| format!("invalid wire evidence phase: {p}"))?,
             ),
         };
         let tool_lower = entry.tool.trim().to_ascii_lowercase();

@@ -1,5 +1,5 @@
 {
-  "source": "eval-run-check-ab.K2ZgDsL8/runs/S4-edit-invalidate-B (Stage 1 normalized baseline shape)",
+  "source": "eval-run-check-ab.K2ZgDsL8/runs/S4-edit-invalidate-B (normalized baseline shape)",
   "contract": {
     "version": 1,
     "contract_id": "s4b-contract",

@@ -166,6 +166,10 @@ impl Ledger {
     pub fn is_overflow(&self) -> bool {
         self.overflow
     }
+    pub fn mark_overflow(&mut self) {
+        self.overflow = true;
+        self.version += 1;
+    }
     pub fn review_ready(&self) -> bool {
         self.baseline.complete
             && self.last_complete

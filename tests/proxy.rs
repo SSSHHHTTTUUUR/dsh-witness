@@ -606,6 +606,7 @@ async fn default_go_route_approves_requirements_with_system_one() {
         config: None,
         port_file: None,
         control_token_file: None,
+        acceptance_mode: None,
     };
     let app = serve(Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap()).await;
     let result = post_json(
@@ -704,7 +705,7 @@ async fn unknown_witness_endpoints_never_contact_the_upstream() {
         "/witness/audit",
         "/witness/review",
         "/witness/acceptance",
-        "/witness/accept",
+        "/witness/approve",
     ] {
         let response = client
             .post(format!("{app}{path}"))
@@ -3104,6 +3105,7 @@ async fn host_settings_reach_the_bridge_and_pre_execute() {
         config: None,
         port_file: None,
         control_token_file: None,
+        acceptance_mode: None,
     };
     let mut settings = Settings::from_file(file, &cli, "worker".into(), String::new()).unwrap();
     assert_eq!(settings.upstream_proxy, proxy);
@@ -3173,6 +3175,7 @@ async fn staged_workflow_requires_opt_in_and_policy_remains_active() {
         config: None,
         port_file: None,
         control_token_file: None,
+        acceptance_mode: None,
     };
     let client = direct_client();
     for (config, mode, edit_action) in [

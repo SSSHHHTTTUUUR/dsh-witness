@@ -1470,7 +1470,7 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
 }
 
 #[test]
-fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
+fn hardening_regex_semantic_phase_and_log_fact_parent_rev() {
     // 1. Oversized / invalid / DFA-explosive forbidden_diff_patterns fail closed.
     let ws = WorkspaceSnapshot {
         changed_files_complete: true,

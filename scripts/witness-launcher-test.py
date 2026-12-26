@@ -75,6 +75,9 @@ if [ "${5:-}" = --add-dir ]; then
     shift 2
 fi
 env > "$RECORD_FILE"
+if [ "${5:-}" = exit-code-probe ]; then
+    exit "$6"
+fi
 if [ "${5:-}" = signal-probe ]; then
     kill "-$6" "$PPID"
     exec sleep 15
@@ -479,6 +482,46 @@ def run_tests(root):
         result = run_launcher(home, ["--help"])
         check("help also isolates DSH_HOME", result.returncode == 0 and read_env(record)["DSH_HOME"] == str(isolated)
               and profiles.samefile(real / "profiles"))
+
+        receipt_path = base / "receipts" / "out.json"
+        result = run_launcher(
+            home,
+            ["--profile", "headless", "--acceptance-mode", "enforce_explicit", "--receipt-file", str(receipt_path), "exit-code-probe", "7"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+            DSH_WITNESS_RECEIPT_FILE=str(base / "unused-env-receipt.json"),
+            DSH_WITNESS_ACCEPTANCE_MODE="shadow",
+        )
+        env = read_env(record)
+        receipt_exists = receipt_path.is_file()
+        receipt_mode = stat.S_IMODE(receipt_path.stat().st_mode) if receipt_exists else None
+        receipt_data = json.loads(receipt_path.read_text()) if receipt_exists else {}
+        check("receipt preserves native dsh exit code", result.returncode == 7, result.stderr[-400:])
+        check("receipt written atomically with mode 0600",
+              receipt_exists and receipt_mode == 0o600
+              and receipt_data.get("schema_version") == 1
+              and receipt_data.get("status") == "no_explicit_contract"
+              and receipt_data.get("acceptance_mode") == "enforce_explicit",
+              repr((receipt_exists, receipt_mode, receipt_data)))
+        check("receipt path and acceptance env stripped from worker",
+              not any("RECEIPT" in name or "ACCEPTANCE_MODE" in name for name in env)
+              and str(receipt_path) not in repr(env)
+              and not (base / "unused-env-receipt.json").exists())
+        bad_mode = run_launcher(home, ["--profile", "headless", "--acceptance-mode", "invalid", "probe"])
+        check("launcher rejects invalid --acceptance-mode",
+              bad_mode.returncode != 0 and "acceptance-mode" in bad_mode.stderr)
+        real_parent = base / "real-receipts"
+        real_parent.mkdir(mode=0o700)
+        sym_parent = base / "sym-receipts"
+        sym_parent.symlink_to(real_parent)
+        sym_receipt = sym_parent / "out.json"
+        sym_res = run_launcher(
+            home,
+            ["--profile", "headless", "--receipt-file", str(sym_receipt), "probe"],
+            DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+        )
+        check("launcher refuses symlinked receipt parent directory",
+              sym_res.returncode == 0 and "symlink" in sym_res.stderr and not (real_parent / "out.json").exists(),
+              sym_res.stderr[-400:])
 
         result = run_launcher(home, ["tui", "--inherit-home", "probe"])
         check("tui rejects --inherit-home", result.returncode != 0 and "--inherit-home" in result.stderr)
