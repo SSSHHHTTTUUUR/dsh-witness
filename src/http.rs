@@ -242,8 +242,9 @@ impl ProxyApp {
                 deny_log_seen: Mutex::new(std::collections::HashMap::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
-                goals: tokio::sync::Mutex::new(crate::goals::GoalStore::new(
+                goals: tokio::sync::Mutex::new(crate::goals::GoalStore::with_blocked_paths(
                     settings.workspace_root.clone(),
+                    settings.host_policy.blocked_paths.clone(),
                 )),
                 receipt_seq,
                 session_id,
@@ -3305,14 +3306,13 @@ async fn witness_accept(
     let inner = app.inner.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let mut goals = inner.goals.blocking_lock();
-        let seq = inner.receipt_seq.fetch_add(1, Ordering::SeqCst) + 1;
         goals.prepare_accept(
             &inner.session_id,
             &inner.agent_id,
             acceptance_mode,
             &judge_model,
             req,
-            seq,
+            &inner.receipt_seq,
         )
     })
     .await;
@@ -3360,8 +3360,7 @@ async fn witness_accept(
             let inner = app.inner.clone();
             let committed = tokio::task::spawn_blocking(move || {
                 let mut goals = inner.goals.blocking_lock();
-                let commit_seq = inner.receipt_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                goals.commit_semantic_review(job, acceptance_mode, judge_result, commit_seq)
+                goals.commit_semantic_review(job, acceptance_mode, judge_result, &inner.receipt_seq)
             })
             .await;
             match committed {
@@ -3465,26 +3464,52 @@ async fn witness_receipt_get(
             if !crate::goals::valid_clean_id(raw) {
                 return (StatusCode::BAD_REQUEST, "invalid task_id").into_response();
             }
-            Some(raw)
+            Some(raw.to_string())
         }
         None => None,
     };
 
     let found = if !app.inner.session_id.is_empty() {
-        app.inner.goals.lock().await.latest_receipt(task_id)
+        let inner = app.inner.clone();
+        match tokio::task::spawn_blocking(move || {
+            inner.goals.blocking_lock().get_receipt(task_id.as_deref())
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     } else {
         let mut apps = vec![sessions.legacy.clone()];
         {
             let scoped = lock(&sessions.scoped);
             apps.extend(scoped.values().cloned());
         }
-        let mut best: Option<(u64, crate::goals::AcceptanceReceipt)> = None;
+        let mut best = crate::goals::ReceiptLookup::Missing;
+        let mut best_seq = 0u64;
         for candidate in apps {
-            if let Some((seq, receipt)) = candidate.inner.goals.lock().await.latest_receipt(task_id)
+            let tid = task_id.clone();
+            let res = match tokio::task::spawn_blocking(move || {
+                candidate
+                    .inner
+                    .goals
+                    .blocking_lock()
+                    .get_receipt(tid.as_deref())
+            })
+            .await
             {
-                let replace = best.as_ref().is_none_or(|(bseq, _)| seq > *bseq);
-                if replace {
-                    best = Some((seq, receipt));
+                Ok(res) => res,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            let seq = match &res {
+                crate::goals::ReceiptLookup::Found(s, _)
+                | crate::goals::ReceiptLookup::Stale(s) => Some(*s),
+                crate::goals::ReceiptLookup::Missing => None,
+            };
+            if let Some(s) = seq {
+                if matches!(best, crate::goals::ReceiptLookup::Missing) || s > best_seq {
+                    best_seq = s;
+                    best = res;
                 }
             }
         }
@@ -3492,8 +3517,13 @@ async fn witness_receipt_get(
     };
 
     match found {
-        Some((_, receipt)) => Json(receipt).into_response(),
-        None => (
+        crate::goals::ReceiptLookup::Found(_, receipt) => Json(receipt).into_response(),
+        crate::goals::ReceiptLookup::Stale(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "receipt_stale" })),
+        )
+            .into_response(),
+        crate::goals::ReceiptLookup::Missing => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no_explicit_receipt" })),
         )

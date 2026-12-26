@@ -1185,5 +1185,13 @@ test("shadow outcomes require parsed counts and preserve structured cargo select
   assert.equal(shadowTestOutcome(classify("cargo", ["check"]), {}), "not_applicable");
   const args = ["test", "-p", "a", "--test=unit", "--", "--nocapture", "-p", "b"];
   assert.deepEqual(checkInvocationMetadata({ program: "cargo", args, workdir: "/repo/sub" }, "/repo"),
-    { args, package: "a", target: "unit", cwd_rel: "sub" });
+    { args, runner: "cargo", subcommand: "test", target_kind: "test", package: "a", target: "unit", cwd_rel: "sub" });
+  assert.deepEqual(
+    checkInvocationMetadata({ program: "cargo", args: ["test", "--bin", "smoke"], workdir: "/repo" }, "/repo"),
+    { args: ["test", "--bin", "smoke"], runner: "cargo", subcommand: "test", target_kind: "bin", target: "smoke", cwd_rel: "." },
+  );
+  assert.deepEqual(
+    checkInvocationMetadata({ program: "cargo", args: ["test", "--lib"], workdir: "/repo" }, "/repo"),
+    { args: ["test", "--lib"], runner: "cargo", subcommand: "test", target_kind: "lib", cwd_rel: "." },
+  );
 });

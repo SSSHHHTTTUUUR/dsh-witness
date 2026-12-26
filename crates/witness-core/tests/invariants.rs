@@ -173,6 +173,7 @@ fn rand_check(rng: &mut Rng, idx: usize, max_rev: u64) -> CheckRecord {
             "noise".into()
         },
         cleanup_incomplete: rng.range(8) == 0,
+        start_seq: None,
         check_seq: Some((rng.range(8) + 1) as u64),
         authorization: if rng.range(8) == 0 {
             Some("denied".into())
@@ -526,6 +527,7 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     workspace_revision: Some(post_rev),
                     output_tail: "ok".into(),
                     cleanup_incomplete: false,
+                    start_seq: None,
                     check_seq: Some(1),
                     authorization: Some("allowed".into()),
                 },
@@ -548,6 +550,7 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     workspace_revision: Some(pre_rev),
                     output_tail: "err".into(),
                     cleanup_incomplete: false,
+                    start_seq: None,
                     check_seq: Some(2),
                     authorization: Some("allowed".into()),
                 },
@@ -764,6 +767,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             workspace_revision: Some(rev - 1),
             output_tail: "ALL TESTS PASSED".into(),
             cleanup_incomplete: false,
+            start_seq: None,
             check_seq: Some(1),
             authorization: Some("allowed".into()),
         };
@@ -916,6 +920,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             workspace_revision: Some(rev),
             output_tail: "ok".into(),
             cleanup_incomplete: false,
+            start_seq: None,
             check_seq: Some(1),
             authorization: Some("allowed".into()),
         };
@@ -1000,6 +1005,7 @@ fn unit_foreign_evidence_and_non_git_no_mutation() {
         workspace_revision: Some(0),
         output_tail: "ok".into(),
         cleanup_incomplete: false,
+        start_seq: None,
         check_seq: Some(1),
         authorization: Some("allowed".into()),
     };
@@ -1069,6 +1075,7 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
         workspace_revision: Some(1),
         output_tail: "ok".into(),
         cleanup_incomplete: false,
+        start_seq: None,
         check_seq: Some(1),
         authorization: Some("allowed".into()),
     };
@@ -1652,6 +1659,7 @@ fn hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         workspace_revision: Some(0),
         output_tail: "".into(),
         cleanup_incomplete: false,
+        start_seq: None,
         check_seq: Some(1),
         authorization: Some("allowed".into()),
     };
@@ -1721,6 +1729,7 @@ fn hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         workspace_revision: Some(0),
         output_tail: "".into(),
         cleanup_incomplete: false,
+        start_seq: None,
         check_seq: Some(1),
         authorization: Some("allowed".into()),
     };
@@ -1783,6 +1792,7 @@ fn hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         workspace_revision: Some(0),
         output_tail: "EARLY_CODE=OK_S1".into(),
         cleanup_incomplete: false,
+        start_seq: None,
         check_seq: Some(1),
         authorization: Some("allowed".into()),
     };
@@ -1859,6 +1869,656 @@ fn hardening_regex_semantic_phase_and_log_fact_parent_rev() {
             &EvidenceStore::default(),
             &empty_ws,
             &[]
+        )
+        .status,
+        AcceptanceStatus::Rejected
+    );
+}
+
+#[test]
+fn concurrent_start_seq_zero_tests_matcher_and_transitive_assumptions() {
+    use witness_core::{CheckInvocation, CheckMatcher};
+
+    let ws_rev1 = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
+        current_revision: 1,
+        first_mutation_revision: Some(1),
+        has_git: true,
+        baseline_digest: Some("sha256:base".into()),
+        current_digest: Some("sha256:curr".into()),
+        changed_files: vec!["src/lib.rs".into()],
+        diff_excerpts: vec![],
+    };
+    let make_chk = |id: &str,
+                    start_seq: Option<u64>,
+                    check_seq: Option<u64>,
+                    exit_code: Option<i32>,
+                    test_outcome: TestOutcome,
+                    invocation: CheckInvocation| CheckRecord {
+        evidence_id: format!("ev-{id}"),
+        check_id: id.into(),
+        task_id: "task-1".into(),
+        session_id: "sess-1".into(),
+        verifier_kind: "test".into(),
+        verification_scope: VerificationScope::Full,
+        proof_eligible: true,
+        exit_code,
+        signal: None,
+        freshness: Freshness::Fresh,
+        invocation,
+        test_outcome,
+        phase: EvidencePhase::Current,
+        start_revision: Some(1),
+        end_revision: Some(1),
+        workspace_revision: Some(1),
+        output_tail: "ok".into(),
+        cleanup_incomplete: false,
+        start_seq,
+        check_seq,
+        authorization: Some("allowed".into()),
+    };
+
+    let test_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "tests".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::CheckPass {
+                matcher: None,
+                verifier_kind: "test".into(),
+                required_scope: RequiredScope::Full,
+                require_non_zero_tests: true,
+            },
+        }],
+    );
+
+    // Concurrent checks: A starts 1, B starts 2, B fails 3, A passes 4 -> MUST reject/conflict.
+    let a_pass = make_chk(
+        "a",
+        Some(1),
+        Some(4),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let b_fail = make_chk(
+        "b",
+        Some(2),
+        Some(3),
+        Some(1),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let concurrent = evaluate(
+        &test_contract,
+        &EvidenceStore {
+            checks: vec![a_pass.clone(), b_fail.clone()],
+            ..Default::default()
+        },
+        &ws_rev1,
+        &[],
+    );
+    assert_eq!(concurrent.status, AcceptanceStatus::Rejected);
+    assert!(concurrent
+        .contradictions
+        .iter()
+        .any(|c| c.kind == ConflictKind::CheckFailedAfterPass));
+
+    // Sequential check C starting strictly after B finished (start_seq=5 > check_seq=3) supersedes B.
+    let c_pass = make_chk(
+        "c",
+        Some(5),
+        Some(6),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let seq_ok = evaluate(
+        &test_contract,
+        &EvidenceStore {
+            checks: vec![a_pass, b_fail.clone(), c_pass],
+            ..Default::default()
+        },
+        &ws_rev1,
+        &[],
+    );
+    assert_eq!(seq_ok.status, AcceptanceStatus::Accepted);
+
+    // Early slow pass (start=1, finish=10) does NOT shadow a later sequential pass (start=4, finish=5)
+    // after a mid failure (start=2, finish=3).
+    let p_early = make_chk(
+        "early",
+        Some(1),
+        Some(10),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let p_after = make_chk(
+        "after",
+        Some(4),
+        Some(5),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let after_ok = evaluate(
+        &test_contract,
+        &EvidenceStore {
+            checks: vec![p_early, b_fail, p_after],
+            ..Default::default()
+        },
+        &ws_rev1,
+        &[],
+    );
+    assert_eq!(after_ok.status, AcceptanceStatus::Accepted);
+
+    // Pass followed by ZeroTests in the same generation is NOT masked.
+    let pass_first = make_chk(
+        "pf",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let zero_after = make_chk(
+        "za",
+        Some(3),
+        Some(4),
+        Some(0),
+        TestOutcome::Zero,
+        Default::default(),
+    );
+    let zero_verdict = evaluate(
+        &test_contract,
+        &EvidenceStore {
+            checks: vec![pass_first, zero_after],
+            ..Default::default()
+        },
+        &ws_rev1,
+        &[],
+    );
+    assert_ne!(zero_verdict.status, AcceptanceStatus::Accepted);
+    assert!(zero_verdict
+        .unresolved
+        .iter()
+        .any(|u| u.reason == UnresolvedReason::ZeroTests));
+    assert!(zero_verdict
+        .contradictions
+        .iter()
+        .any(|c| c.kind == ConflictKind::CheckFailedAfterPass));
+
+    // CheckMatcher distinguishes --test smoke vs --bin smoke and rejects unrequested narrowing flags.
+    let smoke_test_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "smoke".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::CheckPass {
+                matcher: Some(CheckMatcher {
+                    runner: Some("cargo".into()),
+                    subcommand: Some("test".into()),
+                    target_kind: Some("test".into()),
+                    target: Some("smoke".into()),
+                    ..Default::default()
+                }),
+                verifier_kind: "test".into(),
+                required_scope: RequiredScope::Filtered,
+                require_non_zero_tests: true,
+            },
+        }],
+    );
+    let mut bin_smoke = make_chk(
+        "bin",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        CheckInvocation {
+            runner: Some("cargo".into()),
+            subcommand: Some("test".into()),
+            target_kind: Some("bin".into()),
+            target: Some("smoke".into()),
+            cwd_rel: Some(".".into()),
+            args: vec!["test".into(), "--bin".into(), "smoke".into()],
+            ..Default::default()
+        },
+    );
+    bin_smoke.verification_scope = VerificationScope::Filtered;
+    assert_eq!(
+        evaluate(
+            &smoke_test_contract,
+            &EvidenceStore {
+                checks: vec![bin_smoke],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+
+    let mut test_smoke_skip = make_chk(
+        "skip",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        CheckInvocation {
+            runner: Some("cargo".into()),
+            subcommand: Some("test".into()),
+            target_kind: Some("test".into()),
+            target: Some("smoke".into()),
+            cwd_rel: Some(".".into()),
+            args: vec![
+                "test".into(),
+                "--test".into(),
+                "smoke".into(),
+                "--".into(),
+                "--skip".into(),
+                "slow".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    test_smoke_skip.verification_scope = VerificationScope::Filtered;
+    assert_eq!(
+        evaluate(
+            &smoke_test_contract,
+            &EvidenceStore {
+                checks: vec![test_smoke_skip],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+
+    let mut test_smoke_display = make_chk(
+        "ok",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        CheckInvocation {
+            runner: Some("cargo".into()),
+            subcommand: Some("test".into()),
+            target_kind: Some("test".into()),
+            target: Some("smoke".into()),
+            cwd_rel: Some(".".into()),
+            args: vec![
+                "test".into(),
+                "--test".into(),
+                "smoke".into(),
+                "--".into(),
+                "--nocapture".into(),
+                "--color=never".into(),
+                "--show-output".into(),
+                "-v".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    test_smoke_display.verification_scope = VerificationScope::Filtered;
+    assert_eq!(
+        evaluate(
+            &smoke_test_contract,
+            &EvidenceStore {
+                checks: vec![test_smoke_display],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Accepted
+    );
+
+    // Transitive assumption propagation: blocking LogFact with non-blocking source_goal_id
+    // affected by an unverified assumption yields Blocked.
+    let transitive_contract = base_contract(
+        TaskMode::Fix,
+        vec![
+            Obligation {
+                id: "parent-check".into(),
+                origin: ObligationOrigin::User,
+                blocking: false,
+                phase: Phase::PostEdit,
+                kind: ObligationKind::CheckPass {
+                    matcher: None,
+                    verifier_kind: "test".into(),
+                    required_scope: RequiredScope::Full,
+                    require_non_zero_tests: true,
+                },
+            },
+            Obligation {
+                id: "log-fact".into(),
+                origin: ObligationOrigin::User,
+                blocking: true,
+                phase: Phase::PostEdit,
+                kind: ObligationKind::LogFact {
+                    source_goal_id: Some("parent-check".into()),
+                    needle: "MARKER=OK".into(),
+                    require_in_report: false,
+                },
+            },
+        ],
+    );
+    let mut parent_chk = make_chk(
+        "pc",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    parent_chk.output_tail = "MARKER=OK".into();
+    let trans_verdict = evaluate(
+        &transitive_contract,
+        &EvidenceStore {
+            checks: vec![parent_chk],
+            assumptions: vec![Assumption {
+                id: "a-env".into(),
+                claim: "service stubbed".into(),
+                affects_obligations: vec!["parent-check".into()],
+                status: AssumptionStatus::Unverified,
+                reason: "offline".into(),
+            }],
+            ..Default::default()
+        },
+        &ws_rev1,
+        &[],
+    );
+    assert_eq!(trans_verdict.status, AcceptanceStatus::Blocked);
+    assert_eq!(trans_verdict.proof_status, ProofStatus::Blocked);
+    assert!(trans_verdict.unresolved.iter().any(|u| {
+        u.obligation_id.as_str() == "log-fact"
+            && u.blocking
+            && u.reason == UnresolvedReason::BlockedByAssumption
+    }));
+
+    // Unrequested -k / --test-name-pattern / --lib rejected by CheckMatcher.
+    let broad_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "broad".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::CheckPass {
+                matcher: Some(CheckMatcher {
+                    cwd_rel: Some(".".into()),
+                    ..Default::default()
+                }),
+                verifier_kind: "test".into(),
+                required_scope: RequiredScope::Filtered,
+                require_non_zero_tests: true,
+            },
+        }],
+    );
+    for (runner, args) in [
+        ("pytest", vec!["-k", "only_one"]),
+        ("node", vec!["--test", "--test-name-pattern=only"]),
+        ("cargo", vec!["test", "--lib"]),
+    ] {
+        let mut narrowed = make_chk(
+            runner,
+            Some(1),
+            Some(2),
+            Some(0),
+            TestOutcome::NonZero,
+            CheckInvocation {
+                runner: Some(runner.into()),
+                cwd_rel: Some(".".into()),
+                args: args.into_iter().map(String::from).collect(),
+                ..Default::default()
+            },
+        );
+        narrowed.verification_scope = VerificationScope::Filtered;
+        assert_eq!(
+            evaluate(
+                &broad_contract,
+                &EvidenceStore {
+                    checks: vec![narrowed],
+                    ..Default::default()
+                },
+                &ws_rev1,
+                &[],
+            )
+            .status,
+            AcceptanceStatus::Incomplete,
+            "narrowed {runner} must be rejected"
+        );
+    }
+
+    // python -m pytest is NOT falsely rejected as pytest -m.
+    let py_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "py".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::CheckPass {
+                matcher: Some(CheckMatcher {
+                    runner: Some("python".into()),
+                    subcommand: Some("pytest".into()),
+                    ..Default::default()
+                }),
+                verifier_kind: "test".into(),
+                required_scope: RequiredScope::Full,
+                require_non_zero_tests: true,
+            },
+        }],
+    );
+    let py_ok = make_chk(
+        "py-ok",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        CheckInvocation {
+            runner: Some("python".into()),
+            subcommand: Some("pytest".into()),
+            cwd_rel: Some(".".into()),
+            args: vec!["-m".into(), "pytest".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        evaluate(
+            &py_contract,
+            &EvidenceStore {
+                checks: vec![py_ok],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Accepted
+    );
+
+    // Bundled pytest flags, extra runner narrowing flags, positional filters, and loose `=`.
+    for (runner, sub, args) in [
+        ("pytest", None, vec!["-vk", "foo"]),
+        ("pytest", None, vec!["-qm", "slow"]),
+        ("pytest", None, vec!["--lf"]),
+        ("pytest", None, vec!["tests/test_tiny.py::test_ok"]),
+        ("node", Some("test"), vec!["--test", "--test-shard=1/2"]),
+        ("node", Some("test"), vec!["--test", "test/one.mjs"]),
+        ("go", Some("test"), vec!["test", "-skip", "Foo"]),
+        ("go", Some("test"), vec!["test", "-short"]),
+        (
+            "cargo",
+            Some("test"),
+            vec!["test", "--test", "smoke", "--", "only_one_test"],
+        ),
+        (
+            "cargo",
+            Some("test"),
+            vec!["test", "--test", "smoke", "only_one_test"],
+        ),
+    ] {
+        let mut chk = make_chk(
+            "n",
+            Some(1),
+            Some(2),
+            Some(0),
+            TestOutcome::NonZero,
+            CheckInvocation {
+                runner: Some(runner.into()),
+                subcommand: sub.map(String::from),
+                cwd_rel: Some(".".into()),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        chk.verification_scope = VerificationScope::Filtered;
+        assert_eq!(
+            evaluate(
+                &broad_contract,
+                &EvidenceStore {
+                    checks: vec![chk],
+                    ..Default::default()
+                },
+                &ws_rev1,
+                &[],
+            )
+            .status,
+            AcceptanceStatus::Incomplete,
+            "narrowed {runner} {args:?} must be rejected"
+        );
+    }
+    let eq_contract = base_contract(
+        TaskMode::Fix,
+        vec![Obligation {
+            id: "eq".into(),
+            origin: ObligationOrigin::User,
+            blocking: true,
+            phase: Phase::PostEdit,
+            kind: ObligationKind::CheckPass {
+                matcher: Some(CheckMatcher {
+                    required_args: vec!["--test".into()],
+                    ..Default::default()
+                }),
+                verifier_kind: "test".into(),
+                required_scope: RequiredScope::Filtered,
+                require_non_zero_tests: true,
+            },
+        }],
+    );
+    let mut eq_chk = make_chk(
+        "eq",
+        Some(1),
+        Some(2),
+        Some(0),
+        TestOutcome::NonZero,
+        CheckInvocation {
+            runner: Some("cargo".into()),
+            subcommand: Some("test".into()),
+            target_kind: Some("test".into()),
+            target: Some("smoke".into()),
+            cwd_rel: Some(".".into()),
+            args: vec!["test".into(), "--test=smoke".into()],
+            ..Default::default()
+        },
+    );
+    eq_chk.verification_scope = VerificationScope::Filtered;
+    assert_eq!(
+        evaluate(
+            &eq_contract,
+            &EvidenceStore {
+                checks: vec![eq_chk],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Incomplete
+    );
+
+    // Mixed None/Some sequence numbers must fail closed.
+    let f_seq = make_chk(
+        "f10",
+        None,
+        Some(10),
+        Some(1),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let p_real = make_chk(
+        "p8",
+        Some(8),
+        Some(12),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let p_legacy = make_chk(
+        "pl",
+        None,
+        Some(11),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    assert_eq!(
+        evaluate(
+            &test_contract,
+            &EvidenceStore {
+                checks: vec![f_seq, p_real, p_legacy],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
+        )
+        .status,
+        AcceptanceStatus::Rejected
+    );
+    let b_no_seq = make_chk(
+        "bn",
+        None,
+        None,
+        Some(1),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let b_known = make_chk(
+        "bk",
+        Some(1),
+        Some(3),
+        Some(1),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    let p_later = make_chk(
+        "pl2",
+        Some(4),
+        Some(5),
+        Some(0),
+        TestOutcome::NonZero,
+        Default::default(),
+    );
+    assert_eq!(
+        evaluate(
+            &test_contract,
+            &EvidenceStore {
+                checks: vec![b_no_seq, b_known, p_later],
+                ..Default::default()
+            },
+            &ws_rev1,
+            &[],
         )
         .status,
         AcceptanceStatus::Rejected

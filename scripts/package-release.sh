@@ -5,11 +5,16 @@ set -euo pipefail
 
 version="${1:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)}"
 [ -n "$version" ] || { echo "package-release: cannot read Cargo.toml version" >&2; exit 2; }
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+    echo "package-release: invalid semver version: $version" >&2
+    exit 2
+fi
 name="witness-proxy-v${version}-linux-x86_64"
-stage_root="target/release/stage"
+target_dir="${CARGO_TARGET_DIR:-target}"
+stage_root="$target_dir/release/stage"
 stage="$stage_root/$name"
-assets="target/release/assets"
-tarball="target/release/$name.tar.gz"
+assets="$target_dir/release/assets"
+tarball="$target_dir/release/$name.tar.gz"
 
 revision="${WITNESS_PROXY_REVISION:-}"
 if [ -z "$revision" ]; then
@@ -31,7 +36,7 @@ mkdir -p "$stage/bin" "$stage/lib/dsh-witness" "$stage/config" "$stage/share/doc
 chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-witness" "$stage/config" \
     "$stage/share" "$stage/share/doc" "$stage/share/doc/witness-proxy"
 
-install -m 0755 target/release/witness-proxy "$stage/lib/dsh-witness/witness-proxy"
+install -m 0755 "$target_dir/release/witness-proxy" "$stage/lib/dsh-witness/witness-proxy"
 install -m 0755 scripts/dsh-witness-launcher.py "$stage/bin/dsh-witness"
 for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs; do
     install -m 0600 "bridge/$module" "$stage/lib/dsh-witness/$module"
@@ -69,7 +74,7 @@ tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     -C "$stage_root" -cf - "$name" | gzip -9n > "$tarball"
 chmod 0644 "$tarball"
 
-install -m 0755 target/release/witness-proxy "$assets/witness-proxy-v${version}-linux-x86_64"
+install -m 0755 "$target_dir/release/witness-proxy" "$assets/witness-proxy-v${version}-linux-x86_64"
 install -m 0755 scripts/dsh-witness-launcher.py "$assets/dsh-witness-v${version}"
 for module in witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs; do
     install -m 0600 "bridge/$module" "$assets/$module"
@@ -79,7 +84,7 @@ install -m 0600 config.example.toml "$assets/witness.toml.example"
 install -m 0755 "$stage/install.sh" "$assets/install.sh"
 
 (
-    cd target/release
+    cd "$target_dir/release"
     sha256sum "$name.tar.gz" > assets/SHA256SUMS
     sha256sum -c assets/SHA256SUMS
 )

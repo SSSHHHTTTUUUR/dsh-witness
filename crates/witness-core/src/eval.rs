@@ -70,6 +70,7 @@ fn canonical_checks(
 ) -> (Vec<CanonicalCheck>, Vec<CheckRecord>) {
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct FullCheckKey<'a> {
+        start_seq: Option<u64>,
         check_seq: Option<u64>,
         workspace_revision: Option<u64>,
         end_revision: Option<u64>,
@@ -93,6 +94,7 @@ fn canonical_checks(
     }
     fn full_key(r: &CheckRecord) -> FullCheckKey<'_> {
         FullCheckKey {
+            start_seq: r.start_seq,
             check_seq: r.check_seq,
             workspace_revision: r.workspace_revision,
             end_revision: r.end_revision,
@@ -156,6 +158,7 @@ fn canonical_checks(
                 || existing.record.start_revision != rec.start_revision
                 || existing.record.end_revision != rec.end_revision
                 || existing.record.workspace_revision != rec.workspace_revision
+                || existing.record.start_seq != rec.start_seq
                 || existing.record.authorization != rec.authorization
                 || existing.record.proof_eligible != rec.proof_eligible
                 || existing.record.cleanup_incomplete != rec.cleanup_incomplete;
@@ -258,6 +261,38 @@ fn check_order_key(rec: &CheckRecord) -> (Option<u64>, Option<u64>, Option<u64>,
     )
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PassRankKey<'a> {
+    end_revision: Option<u64>,
+    workspace_revision: Option<u64>,
+    has_start_seq: bool,
+    primary_seq: Option<u64>,
+    check_seq: Option<u64>,
+    check_id: &'a str,
+}
+
+fn pass_rank_key(rec: &CheckRecord, any_start_seq: bool) -> PassRankKey<'_> {
+    if any_start_seq {
+        PassRankKey {
+            end_revision: rec.end_revision,
+            workspace_revision: rec.workspace_revision,
+            has_start_seq: rec.start_seq.is_some(),
+            primary_seq: rec.start_seq,
+            check_seq: rec.check_seq,
+            check_id: rec.check_id.trim(),
+        }
+    } else {
+        PassRankKey {
+            end_revision: rec.end_revision,
+            workspace_revision: rec.workspace_revision,
+            has_start_seq: true,
+            primary_seq: rec.check_seq,
+            check_seq: rec.check_seq,
+            check_id: rec.check_id.trim(),
+        }
+    }
+}
+
 fn check_admissible_for_phase(
     rec: &CheckRecord,
     phase: Phase,
@@ -327,7 +362,7 @@ fn check_admissible_for_phase(
     }
 }
 
-fn bad_check_blocks_pass(pass: &CheckRecord, bad: &CheckRecord) -> bool {
+fn bad_check_blocks_pass(pass: &CheckRecord, bad: &CheckRecord, any_start_seq: bool) -> bool {
     let pass_rev = (pass.end_revision, pass.workspace_revision);
     let bad_rev = (bad.end_revision, bad.workspace_revision);
     if bad_rev > pass_rev {
@@ -335,6 +370,20 @@ fn bad_check_blocks_pass(pass: &CheckRecord, bad: &CheckRecord) -> bool {
     }
     if bad_rev < pass_rev {
         return false;
+    }
+    if bad.check_seq.is_none() {
+        return true;
+    }
+    if any_start_seq {
+        return match (pass.start_seq, pass.check_seq, bad.check_seq) {
+            (Some(p_start), Some(p_finish), Some(b_finish)) => {
+                p_finish < p_start || p_start <= b_finish
+            }
+            (Some(p_start), None, Some(b_finish)) => p_start <= b_finish,
+            // Mixed generation: a pass with unknown start_seq cannot supersede a bad check.
+            (None, _, _) => true,
+            (_, _, None) => true,
+        };
     }
     match (pass.check_seq, bad.check_seq) {
         (Some(ps), Some(bs)) => bs >= ps,
@@ -484,8 +533,10 @@ fn evaluate_check_pass(
     }
 
     admissible.sort_by(|a, b| check_order_key(&a.record).cmp(&check_order_key(&b.record)));
+    let any_start_seq = admissible.iter().any(|c| c.record.start_seq.is_some());
     let mut last_pass: Option<&CanonicalCheck> = None;
     let mut last_bad: Option<(&CanonicalCheck, UnresolvedReason)> = None;
+    let mut bad_without_seq: Option<(&CanonicalCheck, UnresolvedReason)> = None;
 
     for c in &admissible {
         let r = &c.record;
@@ -494,12 +545,18 @@ fn evaluate_check_pass(
             || r.cleanup_incomplete
             || r.signal.is_some()
         {
+            if r.check_seq.is_none() {
+                bad_without_seq = Some((c, UnresolvedReason::UnknownOutcome));
+            }
             last_bad = Some((c, UnresolvedReason::UnknownOutcome));
             continue;
         }
         match r.exit_code {
             Some(0) => {
                 if r.test_outcome == TestOutcome::Zero {
+                    if r.check_seq.is_none() {
+                        bad_without_seq = Some((c, UnresolvedReason::ZeroTests));
+                    }
                     last_bad = Some((c, UnresolvedReason::ZeroTests));
                     continue;
                 }
@@ -511,22 +568,36 @@ fn evaluate_check_pass(
                     }
                 ) && r.test_outcome != TestOutcome::NonZero
                 {
+                    if r.check_seq.is_none() {
+                        bad_without_seq = Some((c, UnresolvedReason::UnknownOutcome));
+                    }
                     last_bad = Some((c, UnresolvedReason::UnknownOutcome));
                     continue;
                 }
-                last_pass = Some(c);
+                if last_pass.is_none_or(|prev| {
+                    pass_rank_key(r, any_start_seq) >= pass_rank_key(&prev.record, any_start_seq)
+                }) {
+                    last_pass = Some(c);
+                }
             }
             Some(_) => {
+                if r.check_seq.is_none() {
+                    bad_without_seq = Some((c, UnresolvedReason::CheckFailed));
+                }
                 last_bad = Some((c, UnresolvedReason::CheckFailed));
             }
             None => {
+                if r.check_seq.is_none() {
+                    bad_without_seq = Some((c, UnresolvedReason::UnknownOutcome));
+                }
                 last_bad = Some((c, UnresolvedReason::UnknownOutcome));
             }
         }
     }
 
-    if let (Some(pass), Some((bad, bad_reason))) = (last_pass, last_bad) {
-        if bad_check_blocks_pass(&pass.record, &bad.record) {
+    let effective_bad = bad_without_seq.or(last_bad);
+    if let (Some(pass), Some((bad, bad_reason))) = (last_pass, effective_bad) {
+        if bad_check_blocks_pass(&pass.record, &bad.record, any_start_seq) {
             conflicts.push(Conflict {
                 kind: ConflictKind::CheckFailedAfterPass,
                 obligation_id: obligation.id.clone(),
@@ -672,8 +743,10 @@ fn evaluate_check_expect_fail(
     }
 
     admissible.sort_by(|a, b| check_order_key(&a.record).cmp(&check_order_key(&b.record)));
+    let any_start_seq = admissible.iter().any(|c| c.record.start_seq.is_some());
     let mut last_match: Option<&CanonicalCheck> = None;
     let mut last_bad: Option<(&CanonicalCheck, UnresolvedReason)> = None;
+    let mut bad_without_seq: Option<(&CanonicalCheck, UnresolvedReason)> = None;
     for c in &admissible {
         let r = &c.record;
         if !r.proof_eligible
@@ -681,24 +754,38 @@ fn evaluate_check_expect_fail(
             || r.cleanup_incomplete
             || r.signal.is_some()
         {
+            if r.check_seq.is_none() {
+                bad_without_seq = Some((c, UnresolvedReason::UnknownOutcome));
+            }
             last_bad = Some((c, UnresolvedReason::UnknownOutcome));
             continue;
         }
         match r.exit_code {
             Some(code) if is_expected_nonzero_exit(code, expected_exit_codes) => {
-                last_match = Some(c);
+                if last_match.is_none_or(|prev| {
+                    pass_rank_key(r, any_start_seq) >= pass_rank_key(&prev.record, any_start_seq)
+                }) {
+                    last_match = Some(c);
+                }
             }
             Some(0) => {
+                if r.check_seq.is_none() {
+                    bad_without_seq = Some((c, UnresolvedReason::CheckFailed));
+                }
                 last_bad = Some((c, UnresolvedReason::CheckFailed));
             }
             _ => {
+                if r.check_seq.is_none() {
+                    bad_without_seq = Some((c, UnresolvedReason::UnknownOutcome));
+                }
                 last_bad = Some((c, UnresolvedReason::UnknownOutcome));
             }
         }
     }
 
-    if let (Some(matched), Some((bad, bad_reason))) = (last_match, last_bad) {
-        if bad_check_blocks_pass(&matched.record, &bad.record) {
+    let effective_bad = bad_without_seq.or(last_bad);
+    if let (Some(matched), Some((bad, bad_reason))) = (last_match, effective_bad) {
+        if bad_check_blocks_pass(&matched.record, &bad.record, any_start_seq) {
             return EvalOutcome {
                 satisfied: None,
                 unresolved: Some(UnresolvedGoal {
@@ -1332,24 +1419,83 @@ pub fn evaluate(
         .filter(|o| o.blocking)
         .map(|o| o.id.clone())
         .collect();
-    let blocking_assumptions: BTreeSet<GoalId> = assumptions
+    let mut parent_to_blocking_dependents: BTreeMap<GoalId, BTreeSet<GoalId>> = BTreeMap::new();
+    let mut nonblocking_log_dependents: BTreeMap<GoalId, BTreeSet<GoalId>> = BTreeMap::new();
+    for o in &contract.obligations {
+        if let ObligationKind::LogFact {
+            source_goal_id: Some(parent_id),
+            ..
+        } = &o.kind
+        {
+            if o.blocking {
+                parent_to_blocking_dependents
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .insert(o.id.clone());
+            } else {
+                nonblocking_log_dependents
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .insert(o.id.clone());
+            }
+        }
+    }
+    let unverified_affected: BTreeSet<GoalId> = assumptions
         .iter()
         .filter(|a| a.status == AssumptionStatus::Unverified)
         .flat_map(|a| a.affects_obligations.iter().cloned())
-        .filter(|id| blocking_ids.contains(id))
         .collect();
+    let mut blocking_assumptions: BTreeSet<GoalId> = unverified_affected
+        .iter()
+        .filter(|id| blocking_ids.contains(*id))
+        .cloned()
+        .collect();
+    let mut transitive_blocked: BTreeMap<GoalId, GoalId> = BTreeMap::new();
+    for affected_parent in &unverified_affected {
+        if let Some(dependents) = parent_to_blocking_dependents.get(affected_parent) {
+            for dep in dependents {
+                blocking_assumptions.insert(dep.clone());
+                transitive_blocked
+                    .entry(dep.clone())
+                    .or_insert_with(|| affected_parent.clone());
+            }
+        }
+    }
 
     let existing_unresolved: BTreeSet<GoalId> =
         unresolved.iter().map(|u| u.obligation_id.clone()).collect();
     for id in &blocking_assumptions {
         if !existing_unresolved.contains(id) {
             satisfied.retain(|s| &s.obligation_id != id);
+            let detail = match transitive_blocked.get(id) {
+                Some(parent) => {
+                    format!("source obligation '{parent}' affected by unverified assumption")
+                }
+                None => "affected by unverified assumption".into(),
+            };
             unresolved.push(UnresolvedGoal {
                 obligation_id: id.clone(),
                 blocking: true,
                 reason: UnresolvedReason::BlockedByAssumption,
-                detail: "affected by unverified assumption".into(),
+                detail,
             });
+        }
+    }
+    for affected_parent in &unverified_affected {
+        if let Some(deps) = nonblocking_log_dependents.get(affected_parent) {
+            for dep in deps {
+                if !existing_unresolved.contains(dep) {
+                    satisfied.retain(|s| &s.obligation_id != dep);
+                    unresolved.push(UnresolvedGoal {
+                        obligation_id: dep.clone(),
+                        blocking: false,
+                        reason: UnresolvedReason::BlockedByAssumption,
+                        detail: format!(
+                            "source obligation '{affected_parent}' affected by unverified assumption"
+                        ),
+                    });
+                }
+            }
         }
     }
 

@@ -11,7 +11,6 @@ import json
 import os
 import runpy
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -36,12 +35,6 @@ class Silent(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def build_home(base):
@@ -261,8 +254,8 @@ def main():
 
 def run_tests(root):
     failures = []
-    upstream_port = free_port()
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), Silent)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Silent)
+    upstream_port = server.server_port
     threading.Thread(target=server.serve_forever, daemon=True).start()
     os.environ["STUB_UPSTREAM"] = f"http://127.0.0.1:{upstream_port}"
     record = os.environ["RECORD_FILE"]

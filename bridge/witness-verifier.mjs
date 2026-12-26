@@ -2050,22 +2050,163 @@ export function shadowTestOutcome(classification, result) {
 }
 
 // Preserve argv boundaries. Cargo selectors after -- belong to the test binary.
-export function checkInvocationMetadata({ program, args, workdir }, workspace) {
-  const end = args.indexOf("--");
-  const flags = end < 0 ? args : args.slice(0, end);
-  function selector(names) {
-    const values = [];
-    for (const [i, arg] of flags.entries()) {
-      if (names.includes(arg)) values.push(flags[i + 1]);
-      else if (names.some(name => arg.startsWith(name + "="))) values.push(arg.slice(arg.indexOf("=") + 1));
+function isPythonBase(base) {
+  if (base === "python") return true;
+  if (!base.startsWith("python")) return false;
+  const parts = base.slice("python".length).split(".");
+  return parts.length > 0 && parts.every((part) => part.length > 0 && /^[0-9]+$/.test(part));
+}
+
+function findGitSubcommand(args) {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") return null;
+    if (token === "-C" || token === "-c" || token === "--git-dir" || token === "--work-tree" ||
+        token === "--exec-path" || token === "--namespace") {
+      i++;
+      continue;
     }
-    return values.length === 1 ? values[0] : undefined;
+    if (token.startsWith("--git-dir=") || token.startsWith("--work-tree=") ||
+        token.startsWith("--exec-path=") || token.startsWith("--namespace=") ||
+        (token.startsWith("-C") && token.length > 2) ||
+        (token.startsWith("-c") && token.length > 2)) {
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return token;
   }
-  const cargo = path.basename(program) === "cargo";
-  return {
-    args,
-    cwd_rel: path.relative(workspace, workdir) || ".",
-    package: cargo ? selector(["-p", "--package"]) : undefined,
-    target: cargo ? selector(["--test", "--bin", "--example", "--bench", "--target"]) : undefined,
-  };
+  return null;
+}
+
+function findPythonModule(args) {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") return null;
+    if (token === "-m") return args[i + 1] ?? null;
+    if (token === "-c" || (token.startsWith("-c") && token.length > 2) ||
+        (token.startsWith("-") && !token.startsWith("--") && token.slice(1).includes("c"))) {
+      return null;
+    }
+    if (!token.startsWith("-") || token === "-") return null;
+    if (token === "-W" || token === "-X" || token === "-Q") i++;
+  }
+  return null;
+}
+
+const CARGO_METADATA_VALUED = new Set([
+  "--features", "-F", "--target", "--target-dir", "--manifest-path", "--config",
+  "--config-path", "--message-format", "--profile", "--color", "--jobs", "-j", "-Z",
+  "--filter-expr", "-E", "--partition", "--run-ignored", "--exclude", "--config-file",
+  "--tool-config-file", "--retries", "--failure-output", "--success-output",
+  "--status-level", "--final-status-level", "--capture", "--edition", "--style-edition",
+  "--emit", "--file-lines", "--print-config", "--log-file", "--baseline",
+]);
+
+function parseCargoSelectors(args) {
+  const packages = [];
+  const targets = [];
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") break;
+    if (token === "-p" || token === "--package") {
+      if (i + 1 < args.length) packages.push(args[++i]);
+      continue;
+    }
+    if (token.startsWith("--package=")) {
+      packages.push(token.slice("--package=".length));
+      continue;
+    }
+    if (token.startsWith("-p") && !token.startsWith("--") && token.length > 2) {
+      packages.push(token.slice(2));
+      continue;
+    }
+    if (token === "--test" || token === "--bin" || token === "--example" || token === "--bench") {
+      if (i + 1 < args.length) targets.push([token.slice(2), args[++i]]);
+      continue;
+    }
+    const inlineTarget = ["--test=", "--bin=", "--example=", "--bench="].find((p) => token.startsWith(p));
+    if (inlineTarget) {
+      targets.push([inlineTarget.slice(2, -1), token.slice(inlineTarget.length)]);
+      continue;
+    }
+    if (["--lib", "--doc", "--bins", "--tests", "--examples", "--benches"].includes(token)) {
+      targets.push([token.slice(2), undefined]);
+      continue;
+    }
+    if (CARGO_METADATA_VALUED.has(token)) {
+      if (i + 1 < args.length) i++;
+      continue;
+    }
+  }
+  const out = {};
+  if (packages.length === 1) out.package = packages[0];
+  if (targets.length === 1) {
+    out.target_kind = targets[0][0];
+    if (typeof targets[0][1] === "string") out.target = targets[0][1];
+  }
+  return out;
+}
+
+export function checkInvocationMetadata({ program, args, workdir }, workspace) {
+  const safeArgs = Array.isArray(args) ? args.map(String) : [];
+  const base = path.basename(String(program || "").trim());
+  const metadata = { args: safeArgs };
+  if (typeof workspace === "string" && workspace.trim()) {
+    const ws = path.resolve(workspace.trim());
+    const wd = typeof workdir === "string" && workdir.trim()
+      ? (path.isAbsolute(workdir.trim()) ? path.resolve(workdir.trim()) : path.resolve(ws, workdir.trim()))
+      : ws;
+    const rel = path.relative(ws, wd).split(path.sep).join("/");
+    if (rel !== ".." && !rel.startsWith("../") && !path.isAbsolute(rel)) {
+      metadata.cwd_rel = rel || ".";
+    }
+  }
+  if (base === "cargo") {
+    metadata.runner = "cargo";
+    const found = findCargoSubcommand(safeArgs);
+    if (!found.help && found.subcommand) {
+      if (found.subcommand === "nextest") {
+        const action = found.subArgs[0];
+        if (action === "run") {
+          metadata.subcommand = "nextest run";
+          Object.assign(metadata, parseCargoSelectors(found.subArgs.slice(1)));
+        } else if (action && !action.startsWith("-")) {
+          metadata.subcommand = `nextest ${action}`;
+        } else {
+          metadata.subcommand = "nextest";
+        }
+      } else {
+        metadata.subcommand = found.subcommand;
+        Object.assign(metadata, parseCargoSelectors(found.subArgs));
+      }
+    }
+  } else if (base === "node") {
+    metadata.runner = "node";
+    const end = safeArgs.indexOf("--");
+    const pre = end < 0 ? safeArgs : safeArgs.slice(0, end);
+    if (pre.includes("--test")) metadata.subcommand = "test";
+  } else if (base === "pytest" || base === "py.test") {
+    metadata.runner = "pytest";
+  } else if (isPythonBase(base)) {
+    metadata.runner = "python";
+    const mod = findPythonModule(safeArgs);
+    if (mod) metadata.subcommand = mod;
+  } else if (base === "ruff") {
+    metadata.runner = "ruff";
+    if (safeArgs[0] === "check" || safeArgs[0] === "format") metadata.subcommand = safeArgs[0];
+  } else if (base === "git") {
+    metadata.runner = "git";
+    const sub = findGitSubcommand(safeArgs);
+    if (sub) metadata.subcommand = sub;
+  } else if (base === "go") {
+    metadata.runner = "go";
+    if (safeArgs[0] && !safeArgs[0].startsWith("-")) metadata.subcommand = safeArgs[0];
+  } else if (base === "npm" || base === "pnpm" || base === "yarn") {
+    metadata.runner = base;
+    if (safeArgs[0] === "test") metadata.subcommand = "test";
+    else if (safeArgs[0] === "run" && safeArgs[1]) metadata.subcommand = `run ${safeArgs[1]}`;
+  } else if (base) {
+    metadata.runner = base;
+  }
+  return metadata;
 }

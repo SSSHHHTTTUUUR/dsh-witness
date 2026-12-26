@@ -183,6 +183,285 @@ fn value_option_match(token: &str, long_names: &[&str], short_names: &[&str]) ->
     None
 }
 
+pub fn canonical_cwd_rel(workdir: &str, workspace: &str) -> Option<String> {
+    let ws_raw = workspace.trim();
+    if ws_raw.is_empty() {
+        return None;
+    }
+    let ws = normalize_path(Path::new(ws_raw));
+    let wd_raw = workdir.trim();
+    let wd = if wd_raw.is_empty() {
+        ws.clone()
+    } else {
+        let input = Path::new(wd_raw);
+        if input.is_absolute() {
+            normalize_path(input)
+        } else {
+            normalize_path(&ws.join(input))
+        }
+    };
+    if ws.is_absolute() != wd.is_absolute() {
+        return None;
+    }
+    let rel = wd.strip_prefix(&ws).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some(".".to_string());
+    }
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg.to_str()?.to_string()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn parse_cargo_selectors(args: &[String]) -> (Option<String>, Option<String>, Option<String>) {
+    let mut packages: Vec<String> = Vec::new();
+    let mut targets: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            break;
+        }
+        if matches!(token, "-p" | "--package") {
+            if let Some(val) = args.get(index + 1) {
+                packages.push(val.clone());
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--package=") {
+            packages.push(val.to_string());
+            index += 1;
+            continue;
+        }
+        if token.starts_with("-p") && !token.starts_with("--") && token.len() > 2 {
+            packages.push(token[2..].to_string());
+            index += 1;
+            continue;
+        }
+        let target_flag = match token {
+            "--test" => Some(("test", None)),
+            "--bin" => Some(("bin", None)),
+            "--example" => Some(("example", None)),
+            "--bench" => Some(("bench", None)),
+            _ => token
+                .strip_prefix("--test=")
+                .map(|v| ("test", Some(v)))
+                .or_else(|| token.strip_prefix("--bin=").map(|v| ("bin", Some(v))))
+                .or_else(|| {
+                    token
+                        .strip_prefix("--example=")
+                        .map(|v| ("example", Some(v)))
+                })
+                .or_else(|| token.strip_prefix("--bench=").map(|v| ("bench", Some(v)))),
+        };
+        if let Some((kind, inline)) = target_flag {
+            if let Some(val) = inline {
+                targets.push((kind, Some(val.to_string())));
+                index += 1;
+            } else if let Some(val) = args.get(index + 1) {
+                targets.push((kind, Some(val.clone())));
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        let bool_kind = match token {
+            "--lib" => Some("lib"),
+            "--doc" => Some("doc"),
+            "--bins" => Some("bins"),
+            "--tests" => Some("tests"),
+            "--examples" => Some("examples"),
+            "--benches" => Some("benches"),
+            _ => None,
+        };
+        if let Some(kind) = bool_kind {
+            targets.push((kind, None));
+            index += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "--features"
+                | "-F"
+                | "--target"
+                | "--target-dir"
+                | "--manifest-path"
+                | "--config"
+                | "--config-path"
+                | "--message-format"
+                | "--profile"
+                | "--color"
+                | "--jobs"
+                | "-j"
+                | "-Z"
+                | "--filter-expr"
+                | "-E"
+                | "--partition"
+                | "--run-ignored"
+                | "--exclude"
+                | "--config-file"
+                | "--tool-config-file"
+                | "--retries"
+                | "--failure-output"
+                | "--success-output"
+                | "--status-level"
+                | "--final-status-level"
+                | "--capture"
+                | "--edition"
+                | "--style-edition"
+                | "--emit"
+                | "--file-lines"
+                | "--print-config"
+                | "--log-file"
+                | "--baseline"
+        ) {
+            index += usize::from(args.get(index + 1).is_some()) + 1;
+            continue;
+        }
+        index += 1;
+    }
+    let package = (packages.len() == 1).then(|| packages.remove(0));
+    let (target_kind, target) = if targets.len() == 1 {
+        let (kind, name) = targets.remove(0);
+        (Some(kind.to_string()), name)
+    } else {
+        (None, None)
+    };
+    (package, target_kind, target)
+}
+
+fn node_has_test_flag(args: &[String]) -> bool {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if token == "--test" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Produce canonical matcher/invocation metadata for a check command.
+/// Mirrors `bridge/witness-verifier.mjs::checkInvocationMetadata`.
+pub fn canonical_check_invocation(
+    program: &str,
+    args: &[String],
+    workdir: &str,
+    workspace: &str,
+) -> witness_core::CheckInvocation {
+    let base = policy::command_base(program.trim());
+    let cwd_rel = canonical_cwd_rel(workdir, workspace);
+    let mut runner: Option<String> = None;
+    let mut subcommand: Option<String> = None;
+    let mut package: Option<String> = None;
+    let mut target_kind: Option<String> = None;
+    let mut target: Option<String> = None;
+
+    match base {
+        "cargo" => {
+            runner = Some("cargo".to_string());
+            if let Some(sub_idx) = cargo_subcommand_index(args) {
+                let sub = args[sub_idx].as_str();
+                let sub_args = &args[sub_idx + 1..];
+                if sub == "nextest" {
+                    if let Some(action) = sub_args.first().map(String::as_str) {
+                        if action == "run" {
+                            subcommand = Some("nextest run".to_string());
+                            let (p, tk, t) = parse_cargo_selectors(&sub_args[1..]);
+                            package = p;
+                            target_kind = tk;
+                            target = t;
+                        } else if !action.starts_with('-') {
+                            subcommand = Some(format!("nextest {action}"));
+                        } else {
+                            subcommand = Some("nextest".to_string());
+                        }
+                    } else {
+                        subcommand = Some("nextest".to_string());
+                    }
+                } else {
+                    subcommand = Some(sub.to_string());
+                    let (p, tk, t) = parse_cargo_selectors(sub_args);
+                    package = p;
+                    target_kind = tk;
+                    target = t;
+                }
+            }
+        }
+        "node" => {
+            runner = Some("node".to_string());
+            if node_has_test_flag(args) {
+                subcommand = Some("test".to_string());
+            }
+        }
+        "pytest" | "py.test" => {
+            runner = Some("pytest".to_string());
+        }
+        _ if is_python_program(base) => {
+            runner = Some("python".to_string());
+            if let Some(module_idx) = python_module_index(args) {
+                subcommand = args.get(module_idx + 1).cloned();
+            }
+        }
+        "ruff" => {
+            runner = Some("ruff".to_string());
+            subcommand = args
+                .first()
+                .filter(|s| matches!(s.as_str(), "check" | "format"))
+                .cloned();
+        }
+        "git" => {
+            runner = Some("git".to_string());
+            if let (Some(idx), _, _) = git_top_level_scan(args) {
+                subcommand = args.get(idx).cloned();
+            }
+        }
+        "go" => {
+            runner = Some("go".to_string());
+            subcommand = args.first().filter(|s| !s.starts_with('-')).cloned();
+        }
+        "npm" | "pnpm" | "yarn" => {
+            runner = Some(base.to_string());
+            if args.first().map(String::as_str) == Some("test") {
+                subcommand = Some("test".to_string());
+            } else if args.first().map(String::as_str) == Some("run") {
+                if let Some(script) = args.get(1) {
+                    subcommand = Some(format!("run {script}"));
+                }
+            }
+        }
+        other if !other.is_empty() => {
+            runner = Some(other.to_string());
+        }
+        _ => {}
+    }
+
+    witness_core::CheckInvocation {
+        spec_id: None,
+        runner,
+        subcommand,
+        target_kind,
+        package,
+        target,
+        cwd_rel,
+        args: args.to_vec(),
+    }
+}
+
 pub fn classify_check_invocation(
     program: &str,
     args: &[String],
@@ -1845,5 +2124,49 @@ mod tests {
             Some("history-rewrite")
         );
         assert_eq!(deny(&["push", "origin", "--", "--force"]), None);
+    }
+
+    #[test]
+    fn canonical_check_invocation_distinguishes_target_kinds() {
+        let test_inv = canonical_check_invocation(
+            "cargo",
+            &args(&["test", "-p", "pkg", "--test", "smoke", "--", "--nocapture"]),
+            "/repo/sub",
+            "/repo",
+        );
+        assert_eq!(test_inv.runner.as_deref(), Some("cargo"));
+        assert_eq!(test_inv.subcommand.as_deref(), Some("test"));
+        assert_eq!(test_inv.package.as_deref(), Some("pkg"));
+        assert_eq!(test_inv.target_kind.as_deref(), Some("test"));
+        assert_eq!(test_inv.target.as_deref(), Some("smoke"));
+        assert_eq!(test_inv.cwd_rel.as_deref(), Some("sub"));
+
+        let bin_inv = canonical_check_invocation(
+            "cargo",
+            &args(&["test", "--bin", "smoke"]),
+            "/repo",
+            "/repo",
+        );
+        assert_eq!(bin_inv.target_kind.as_deref(), Some("bin"));
+        assert_eq!(bin_inv.target.as_deref(), Some("smoke"));
+
+        let lib_inv =
+            canonical_check_invocation("cargo", &args(&["test", "--lib"]), "/repo", "/repo");
+        assert_eq!(lib_inv.target_kind.as_deref(), Some("lib"));
+        assert_eq!(lib_inv.target, None);
+
+        let ex_inv = canonical_check_invocation(
+            "cargo",
+            &args(&[
+                "test",
+                "--example=demo",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ]),
+            "/repo",
+            "/repo",
+        );
+        assert_eq!(ex_inv.target_kind.as_deref(), Some("example"));
+        assert_eq!(ex_inv.target.as_deref(), Some("demo"));
     }
 }

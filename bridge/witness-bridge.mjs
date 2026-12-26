@@ -5350,6 +5350,12 @@ function taskDiagnostics(registration) {
       const res = await postJsonResult(registration.base, "/witness/events", event, timeoutMs, task.headers);
       if (res.ok) {
         if (event.history_lost) task.historyLostSent = true;
+      } else if (
+        type === "log_read" &&
+        res.status === 409 &&
+        String(res.error || "").includes("unknown check_id")
+      ) {
+        // Observation error for an unrecorded check_id must not trigger history_lost.
       } else {
         task.deliveryFailed = true;
         if (res.status === 507 && String(res.error || "").includes("ledger capacity exhausted")) {
@@ -5590,7 +5596,13 @@ function taskDiagnostics(registration) {
       check,
     }, 0, Date.now());
     if (!entry) return;
-    if (checkId) emit(task, "log_read", { check_id: checkId, log_status: logStatus, excerpt, matched: !result?.isError });
+    if (
+      checkId &&
+      !result?.isError &&
+      (logStatus === "complete" || logStatus === "truncated")
+    ) {
+      emit(task, "log_read", { check_id: checkId, log_status: logStatus, excerpt, matched: true });
+    }
     task.logReads.push(entry);
     if (task.logReads.length > 16) task.logReads.shift();
   }
@@ -5753,7 +5765,8 @@ function taskDiagnostics(registration) {
       reviewedPlanRaw: null, reviewedPlanSignature: null, extractedPlan: "",
       jobs: new Map(writers.map((id) => [id, { inherited: true, mayWrite: true }])),
       detect: createProgressDetector(saved.progress, saved.sourceRevision),
-      unknownWriter: saved.pendingWriter === true && writers.length === 0,
+      unknownWriter: saved.untrackedWriter === true || (saved.pendingWriter === true && writers.length === 0),
+      untrackedWriter: saved.untrackedWriter === true,
       historicalOutcome: saved.outcome, outcome: null,
     };
     tasks.set(key(agent), task);
@@ -5819,13 +5832,19 @@ function taskDiagnostics(registration) {
     }
     enforceBodyByteCap(body, wireSelected.length);
     if (kind === "acceptance" && !skipServerAccept) {
-      await emit(task, "report_submitted", { report_text: body.context });
+      const consumeContinuation = trigger === "turn_stopping";
       if (enforceExplicitMode(registration.config)) {
-        const accepted = await requestServerAccept(task, body.context, trigger === "turn_stopping");
+        if (consumeContinuation) await emit(task, "report_submitted", { report_text: body.context });
+        const accepted = await requestServerAccept(task, body.context, consumeContinuation);
         if (accepted._server_enforced) {
           task.lastDiagnosticId = id;
           return { ...accepted, diagnostic_id: id };
         }
+        if (!consumeContinuation && accepted.enforced === false) {
+          await emit(task, "report_submitted", { report_text: body.context });
+        }
+      } else {
+        await emit(task, "report_submitted", { report_text: body.context });
       }
     }
     const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, selected.length) : null;
@@ -5906,8 +5925,31 @@ function taskDiagnostics(registration) {
     const contract = res.contract_id ? ` (${res.contract_id}@r${res.contract_revision ?? "?"})` : "";
     const counts = res.blocking ? ` blocking ${res.blocking.satisfied}/${res.blocking.total}` : "";
     const rem = (res.remaining || []).slice(0, 6).map(r => `${r.id} (${r.reason})`);
-    const checks = (res.required_checks || []).slice(0, 6)
-      .map(c => `run_check ${c.goal_id}: kind=${c.verifier_kind} scope=${c.required_scope || "expected_fail"} phase=${c.phase}`);
+    const checks = (res.required_checks || []).slice(0, 6).map(c => {
+      const parts = [
+        `kind=${c.verifier_kind}`,
+        `scope=${c.required_scope || "expected_fail"}`,
+        `phase=${c.phase}`,
+      ];
+      if (c.require_non_zero_tests === true) parts.push("non_zero_tests=true");
+      if (Array.isArray(c.expected_exit_codes) && c.expected_exit_codes.length) {
+        parts.push(`exit=[${c.expected_exit_codes.join(",")}]`);
+      }
+      const m = c.matcher;
+      if (m && typeof m === "object") {
+        if (m.spec_id) parts.push(`spec=${m.spec_id}`);
+        if (m.runner) parts.push(`runner=${m.runner}`);
+        if (m.subcommand) parts.push(`sub=${m.subcommand}`);
+        if (m.package) parts.push(`pkg=${m.package}`);
+        if (m.target_kind) parts.push(`target_kind=${m.target_kind}`);
+        if (m.target) parts.push(`target=${m.target}`);
+        if (m.cwd_rel) parts.push(`cwd=${m.cwd_rel}`);
+        if (Array.isArray(m.required_args) && m.required_args.length) {
+          parts.push(`args=[${m.required_args.slice(0, 6).join(" ")}]`);
+        }
+      }
+      return `run_check ${c.goal_id}: ${parts.join(" ")}`;
+    });
     const head = continuing
       ? `[witness] Review attempt ${res.continuations_used || 1} of 1: acceptance ${status}${contract}${counts}.`
       : `[witness] Acceptance ${status}${contract}${counts}.`;
@@ -6095,6 +6137,7 @@ function taskDiagnostics(registration) {
       // A new goal does not stop older background writes. A completion
       // releases the writer but its output belongs to the previous goal.
       unknownWriter: previous?.unknownWriter,
+      untrackedWriter: previous?.untrackedWriter,
       jobs: new Map([...(previous?.jobs || [])].filter(([, job]) => job.mayWrite)
         .map(([id, job]) => [id, { ...job, inherited: true }])),
       trace: [], sourceRevision: 0, detect: createProgressDetector(), phase: "triage",
@@ -6108,6 +6151,9 @@ function taskDiagnostics(registration) {
     for (const job of task.jobs.values()) {
       job.writerId = randomUUID();
       emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+    }
+    if (task.untrackedWriter === true) {
+      emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: "background" });
     }
     task.ready = prepare(task);
   }
@@ -6158,7 +6204,10 @@ function taskDiagnostics(registration) {
     }
     const statusRaw = typeof value.status === "string" ? value.status : "";
     const authorization = typeof value.authorization === "string" ? value.authorization : "";
-    const effectiveEligible = classification.proof_eligible === true && value.proof_eligible === true;
+    const checkId = typeof value.check_id === "string" && value.check_id
+      ? value.check_id : (exec?.callId != null ? String(exec.callId) : "");
+    const unpinnedCheck = Boolean(checkId && task.unpinnedChecks?.delete(checkId));
+    const effectiveEligible = !unpinnedCheck && classification.proof_eligible === true && value.proof_eligible === true;
     const classScope = typeof classification.verification_scope === "string"
       ? classification.verification_scope : "non_proof";
     const effectiveScope = ["filtered", "non_proof"].includes(value.verification_scope)
@@ -6256,8 +6305,6 @@ function taskDiagnostics(registration) {
       ? value.check_seq : null;
     const exitCode = typeof value.exit_code === "number" && Number.isFinite(value.exit_code)
       ? value.exit_code : null;
-    const checkId = typeof value.check_id === "string" && value.check_id
-      ? value.check_id : (exec?.callId != null ? String(exec.callId) : "");
     const normalizedInvocation = normalizedCheckInvocation(value.normalized_invocation, invocation);
     const taskId = taskIdentity(task);
     const eligibilityReason = !effectiveEligible
@@ -6404,6 +6451,8 @@ function taskDiagnostics(registration) {
     if (!body) return;
     if (name === "job_output" && (!origin || body.tool !== "bash")) return;
     const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
+    let trackedBackgroundJob = isShell(name) && body.exit_code == null
+      && Boolean(task.jobs.get(result?.value?.jobId || backgroundLaunch(resultText(result))));
     let trackedBackgroundWriter = false;
     if (isShell(name) && body.exit_code == null) {
       const job = task.jobs.get(result?.value?.jobId || backgroundLaunch(resultText(result)));
@@ -6452,11 +6501,17 @@ function taskDiagnostics(registration) {
     const concurrentWrite = origin && origin.revision !== task.revision;
     // Restored jobs retain the writer flag but no command text.
     let write = (origin?.inherited && origin.mayWrite) || workspaceWrite(body.tool, body);
-    const untrackedBackgroundShell = isShell(name) && body.exit_code == null && !failed && !trackedBackgroundWriter;
-    if (origin?.writerId && !late && !trackedBackgroundWriter) {
+    const untrackedBackgroundShell = isShell(name) && body.exit_code == null && !failed && !trackedBackgroundJob;
+    if (untrackedBackgroundShell) {
+      task.unknownWriter = true;
+      task.untrackedWriter = true;
+      if (!origin?.writerId) {
+        emit(task, "writer_started", { writer_id: `unknown-${randomUUID()}`, tool: name });
+      }
+    } else if (origin?.writerId && !late && !trackedBackgroundWriter) {
       emit(task, "writer_finished", {
         writer_id: origin.writerId,
-        mutated: !!write || untrackedBackgroundShell,
+        mutated: !!write,
         paths: fsOperands(exec).slice(0, 32),
       });
     } else if (write && (!origin?.writerId || late)) {
@@ -6535,7 +6590,9 @@ function taskDiagnostics(registration) {
     if (late || origin?.inherited) {
       if (origin?.inherited) {
         task.jobs.delete(jobIdOf(exec));
-        if (!Array.from(task.jobs.values()).some((job) => job.mayWrite)) task.unknownWriter = false;
+        if (!task.untrackedWriter && !Array.from(task.jobs.values()).some((job) => job.mayWrite)) {
+          task.unknownWriter = false;
+        }
       }
       checkpoint(task);
       return;
@@ -6928,20 +6985,55 @@ function taskDiagnostics(registration) {
         return emit(task, "writer_started", { writer_id: start.writerId, tool: exec.name });
       }
     },
-    checkStarted(check_id, args, exec) {
+    checkStarted(check_id, args, exec, resolvedInvocation) {
       const task = tasks.get(key(exec?.agent));
       if (!task || task.cancelled || !registration.controlToken) return;
+      const workspace = workspaceOf();
+      const invProgram = typeof resolvedInvocation?.program === "string" && resolvedInvocation.program
+        ? resolvedInvocation.program
+        : (typeof args?.program === "string" ? args.program : "");
+      const invArgs = Array.isArray(resolvedInvocation?.args)
+        ? resolvedInvocation.args.map(String)
+        : (Array.isArray(args?.args) ? args.args.map(String) : []);
+      const invWorkdir = typeof resolvedInvocation?.workdir === "string" && resolvedInvocation.workdir
+        ? resolvedInvocation.workdir
+        : (typeof args?.workdir === "string" && args.workdir ? args.workdir : workspace);
       let spec;
       try {
-        spec = classifyCheckInvocation({ ...args, workspace: workspaceOf() });
+        spec = classifyCheckInvocation({ program: invProgram, args: invArgs, workdir: invWorkdir, workspace });
       } catch {
         spec = { may_mutate: true };
       }
+      const meta = checkInvocationMetadata({ program: invProgram, args: invArgs, workdir: invWorkdir }, workspace);
+      const argv = invProgram ? [invProgram, ...invArgs] : [];
+      const sensitive = /(?:api[_-]?key|token|password|passwd|secret|authorization|cookie)\b/i;
+      const pinValues = [invProgram, meta.cwd_rel ?? "", ...argv];
+      const canPin = Boolean(invProgram)
+        && argv.length > 0
+        && argv.length <= 129
+        && !invWorkdir.includes("\0")
+        && !sensitive.test(invWorkdir)
+        && Buffer.byteLength(invWorkdir) <= 1024
+        && redactDiagnostic(invWorkdir).text === invWorkdir
+        && pinValues.every(v => typeof v === "string" && !v.includes("\0") && !sensitive.test(v) && Buffer.byteLength(v) <= 512 && redactDiagnostic(v).text === v)
+        && redactDiagnostic([...pinValues, invWorkdir].join(" ")).text === [...pinValues, invWorkdir].join(" ");
       task.openChecks = task.openChecks instanceof Set ? task.openChecks : new Set();
       task.openChecks.add(check_id);
+      if (!canPin) {
+        task.unpinnedChecks = task.unpinnedChecks instanceof Set ? task.unpinnedChecks : new Set();
+        task.unpinnedChecks.add(check_id);
+      }
       return emit(task, "check_started", {
         may_write: spec.may_mutate !== false,
-        check_id, command: diagnosticText(args?.program || "", 256), workspace_root: workspaceOf(),
+        check_id,
+        command: diagnosticText(invProgram || "", 256),
+        workspace_root: workspace,
+        ...(canPin ? {
+          program: invProgram,
+          argv,
+          workdir: invWorkdir,
+          ...(typeof meta.cwd_rel === "string" ? { cwd_rel: meta.cwd_rel } : {}),
+        } : {}),
       });
     },
     checkAborted(check_id, value, exec) {

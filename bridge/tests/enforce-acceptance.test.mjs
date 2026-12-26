@@ -69,7 +69,15 @@ test("enforce_explicit calls /witness/accept before local precheck and /witness/
           status: "incomplete",
           blocking: { total: 1, satisfied: 0 },
           remaining: [{ id: "tests", status: "unresolved", reason: "missing_evidence", blocking: true }],
-          required_checks: [{ goal_id: "tests", phase: "post_edit", verifier_kind: "test", required_scope: "full", reason: "missing_evidence" }],
+          required_checks: [{
+            goal_id: "tests",
+            phase: "post_edit",
+            verifier_kind: "test",
+            required_scope: "filtered",
+            require_non_zero_tests: true,
+            matcher: { package: "pkg", target_kind: "test", target: "smoke", cwd_rel: "sub" },
+            reason: "missing_evidence",
+          }],
           semantic_calls: 0,
           continuations_used: 1,
           continuation_allowed: true,
@@ -126,6 +134,11 @@ test("enforce_explicit calls /witness/accept before local precheck and /witness/
   assert.equal(worker.steered.length, 1);
   const steerText = JSON.stringify(worker.steered[0]);
   assert.match(steerText, /run_check tests/);
+  assert.match(steerText, /non_zero_tests=true/);
+  assert.match(steerText, /pkg=pkg/);
+  assert.match(steerText, /target_kind=test/);
+  assert.match(steerText, /target=smoke/);
+  assert.match(steerText, /cwd=sub/);
   assert.match(steerText, /missing_evidence/);
 
   // 2. continuation_allowed: false -> stops cleanly without steering again.

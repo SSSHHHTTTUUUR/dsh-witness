@@ -1,6 +1,13 @@
 //! tree-v1 hashes all working bytes (including ignored, staged and untracked
-//! paths), except .git, target, node_modules directories, configured run scratch
-//! and check logs. Linux /proc/self/fd anchors every lookup in an open directory.
+//! paths), except root-level `.git` and `target`, any `node_modules`
+//! directory, configured run scratch, and check logs. Linux `/proc/self/fd`
+//! anchors every lookup in an open directory.
+//!
+//! Paths matching `host_policy.blocked_paths` are NEVER opened, stat'd,
+//! read, hashed, or diffed. If any blocked path is encountered inside the
+//! walked workspace tree (or matches the root itself), `complete` is marked
+//! `false` conservatively because coverage of mutations and diffs under that
+//! path cannot be confirmed without inspecting it.
 use crate::sha256::digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,12 +44,24 @@ pub(crate) struct WorkspaceManifest {
     pub root_digest: String,
     pub complete: bool,
     pub has_git: bool,
+    pub saw_blocked: bool,
 }
 struct Budget {
     scan: u64,
     cache: usize,
     entries: usize,
     excluded: Vec<PathBuf>,
+    blocked_paths: Vec<String>,
+    canonical_root: Option<PathBuf>,
+}
+
+pub(crate) fn path_matches_blocked(abs_path: &Path, blocked_paths: &[String]) -> bool {
+    let Some(abs_str) = abs_path.to_str() else {
+        return false;
+    };
+    blocked_paths
+        .iter()
+        .any(|blocked| crate::policy::path_is_under(abs_str, blocked))
 }
 
 fn open(path: &Path, dir: bool) -> io::Result<File> {
@@ -125,7 +144,7 @@ impl WorkspaceManifest {
             .map(|(path, e)| path.len() + 384 + e.bytes.as_ref().map_or(0, Vec::capacity))
             .sum()
     }
-    pub fn capture(root: &Path, generation: u64) -> Self {
+    pub fn capture(root: &Path, generation: u64, blocked_paths: &[String]) -> Self {
         let mut m = Self {
             workspace_root: root.into(),
             coverage_policy_id: "tree-v1",
@@ -134,17 +153,37 @@ impl WorkspaceManifest {
             root_digest: String::new(),
             complete: false,
             has_git: false,
+            saw_blocked: false,
         };
+        if path_matches_blocked(root, blocked_paths) {
+            m.saw_blocked = true;
+            m.root_digest =
+                digest(&serde_json::to_vec(&(m.coverage_policy_id, &m.entries)).unwrap());
+            return m;
+        }
+        let canonical_root = fs::canonicalize(root).ok();
+        if canonical_root
+            .as_deref()
+            .is_some_and(|canon| path_matches_blocked(canon, blocked_paths))
+        {
+            m.saw_blocked = true;
+            m.root_digest =
+                digest(&serde_json::to_vec(&(m.coverage_policy_id, &m.entries)).unwrap());
+            return m;
+        }
         let excluded = configured_exclusions();
         let mut budget = Budget {
             scan: MAX_SCAN,
             cache: MAX_CACHE,
             entries: MAX_ENTRIES,
             excluded,
+            blocked_paths: blocked_paths.to_vec(),
+            canonical_root,
         };
-        m.complete = root_dir(root)
+        let walk_ok = root_dir(root)
             .and_then(|d| m.walk(d, Path::new(""), &mut budget, 0))
             .is_ok();
+        m.complete = walk_ok && !m.saw_blocked;
         m.root_digest = digest(&serde_json::to_vec(&(m.coverage_policy_id, &m.entries)).unwrap());
         m
     }
@@ -168,6 +207,15 @@ impl WorkspaceManifest {
             let path = item.path();
             let name = item.file_name();
             let relative = rel.join(&name);
+            let abs_path = self.workspace_root.join(&relative);
+            let canon_blocked = b.canonical_root.as_ref().is_some_and(|canon| {
+                path_matches_blocked(&canon.join(&relative), &b.blocked_paths)
+            });
+            // Enforce host_policy.blocked_paths BEFORE symlink_metadata, open, read_link, or read.
+            if path_matches_blocked(&abs_path, &b.blocked_paths) || canon_blocked {
+                self.saw_blocked = true;
+                continue;
+            }
             let key = relative
                 .to_str()
                 .filter(|s| s.len() <= 1024 && s.trim() == *s && !s.contains(['\\', '\n', '\r']))
@@ -177,9 +225,10 @@ impl WorkspaceManifest {
                 self.has_git = true;
             }
             if meta.is_dir() {
-                if matches!(name.to_str(), Some(".git" | "target" | "node_modules"))
-                    || b.excluded.contains(&self.workspace_root.join(&relative))
-                {
+                let is_root_excluded =
+                    depth == 0 && matches!(name.to_str(), Some(".git" | "target"));
+                let is_node_modules = name.to_str() == Some("node_modules");
+                if is_root_excluded || is_node_modules || b.excluded.contains(&abs_path) {
                     continue;
                 }
                 self.walk(open(&path, true)?, &relative, b, depth + 1)?;
@@ -412,14 +461,14 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
             .success());
         fs::write(root.join("dirty"), "unstaged").unwrap();
         fs::write(root.join("untracked"), "local").unwrap();
-        let baseline = WorkspaceManifest::capture(&root, 0);
+        let baseline = WorkspaceManifest::capture(&root, 0, &[]);
         assert!(baseline.has_git);
         assert_eq!(
             baseline.entries["dirty"].content_digest,
             digest(b"unstaged")
         );
         assert!(baseline.entries.contains_key("untracked"));
-        let ws = baseline.delta(&WorkspaceManifest::capture(&root, 0), None);
+        let ws = baseline.delta(&WorkspaceManifest::capture(&root, 0, &[]), None);
         assert!(ws.changed_files.is_empty());
         assert_eq!(ws.baseline_digest, ws.current_digest);
         assert_eq!(
@@ -434,7 +483,7 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
         let file = root.join("code");
         fs::write(&file, "DELETE\nkeep\n").unwrap();
         std::os::unix::fs::symlink("/", root.join("outside")).unwrap();
-        let base = WorkspaceManifest::capture(&root, 0);
+        let base = WorkspaceManifest::capture(&root, 0, &[]);
         assert_eq!(base.entries["outside"].content_digest, digest(b"/"));
         assert!(!base.has_git);
         let scope = |pattern: &str| ObligationKind::WorkspaceDiffScope {
@@ -442,7 +491,7 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
             forbidden_diff_patterns: vec![pattern.into()],
         };
         fs::write(&file, "ADD\nkeep\n").unwrap();
-        let delta = || base.delta(&WorkspaceManifest::capture(&root, 1), Some(1));
+        let delta = || base.delta(&WorkspaceManifest::capture(&root, 1, &[]), Some(1));
         let ws = delta();
         assert_eq!(ws.changed_files, ["code"]);
         assert!(ws.changed_files_complete && ws.diff_scan_complete);
@@ -494,12 +543,15 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
                 root_digest: String::new(),
                 complete: false,
                 has_git: false,
+                saw_blocked: false,
             };
             let mut budget = Budget {
                 scan: MAX_SCAN,
                 cache: MAX_CACHE,
                 entries: MAX_ENTRIES,
                 excluded: vec![root.join("run-1/scratch"), root.join("check-logs")],
+                blocked_paths: Vec::new(),
+                canonical_root: None,
             };
             m.complete = root_dir(root)
                 .and_then(|d| m.walk(d, Path::new(""), &mut budget, 0))
@@ -580,5 +632,42 @@ index=b'DIRC'+struct.pack('>II',2,1)+entry.ljust(72,b'\0')
 
         fs::remove_dir_all(&git_root).unwrap();
         fs::remove_dir_all(&plain_root).unwrap();
+    }
+
+    #[test]
+    fn nested_target_is_tracked_and_blocked_paths_are_never_read() {
+        let root = temp("blocked-and-target");
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::write(root.join("target/debug/ignored"), "build output").unwrap();
+        fs::write(root.join("src/target/mod.rs"), "pub fn tracked() {}\n").unwrap();
+
+        let secret = root.join("blocked-secret.txt");
+        fs::write(&secret, "TOP_SECRET_VALUE").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&secret).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&secret, perms).unwrap();
+
+        let blocked = vec![secret.to_string_lossy().into_owned()];
+        let snap = WorkspaceManifest::capture(&root, 0, &blocked);
+        assert!(snap.saw_blocked);
+        assert!(!snap.complete, "blocked path must mark coverage incomplete");
+        assert!(snap.entries.contains_key("src/target/mod.rs"));
+        assert!(!snap.entries.contains_key("target/debug/ignored"));
+        assert!(!snap.entries.contains_key("blocked-secret.txt"));
+
+        // Without blocked path entries, src/target/mod.rs is tracked with complete=true.
+        let mut restore = fs::metadata(&secret).unwrap().permissions();
+        restore.set_mode(0o600);
+        fs::set_permissions(&secret, restore).unwrap();
+        fs::remove_file(&secret).unwrap();
+        let clean = WorkspaceManifest::capture(&root, 0, &blocked);
+        assert!(!clean.saw_blocked);
+        assert!(clean.complete);
+        assert!(clean.entries.contains_key("src/target/mod.rs"));
+        assert!(!clean.entries.contains_key("target/debug/ignored"));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

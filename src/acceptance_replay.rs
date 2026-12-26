@@ -169,6 +169,12 @@ pub(crate) fn evidence_store_from_diagnostics(
                 let status_admissible = match status {
                     Some("verified") => entry.ok && check.exit_code == Some(0),
                     Some("failed") => check.exit_code != Some(0),
+                    Some("unverified") => {
+                        !entry.ok
+                            && check.zero_tests == Some(true)
+                            && check.test_outcome == Some(TestOutcome::Zero)
+                            && check.exit_code == Some(0)
+                    }
                     Some("stale") => true,
                     _ => false,
                 };
@@ -224,6 +230,7 @@ pub(crate) fn evidence_store_from_diagnostics(
                     workspace_revision: check.workspace_revision,
                     output_tail: entry.output_tail.clone().unwrap_or_default(),
                     cleanup_incomplete,
+                    start_seq: None,
                     check_seq: check.check_seq,
                     authorization,
                 });

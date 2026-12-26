@@ -217,6 +217,18 @@ async fn spawn_proxy(
     (addr, verdicts_path, workspace, dir)
 }
 
+fn start_check_event(task_id: &str, event_id: &str, check_id: &str) -> Value {
+    json!({
+        "task_id": task_id,
+        "event_id": event_id,
+        "type": "check_started",
+        "check_id": check_id,
+        "program": "cargo",
+        "argv": ["cargo", "test"],
+        "cwd_rel": "."
+    })
+}
+
 fn pass_check_event(task_id: &str, check_id: &str, verifier_kind: &str, scope: &str) -> Value {
     json!({
         "task_id": task_id,
@@ -234,7 +246,13 @@ fn pass_check_event(task_id: &str, check_id: &str, verifier_kind: &str, scope: &
             "exit_code": 0,
             "freshness": "fresh",
             "zero_tests": false,
-            "test_outcome": "non_zero"
+            "test_outcome": "non_zero",
+            "invocation": {
+                "runner": "cargo",
+                "subcommand": "test",
+                "cwd_rel": ".",
+                "args": ["test"]
+            }
         }
     })
 }
@@ -256,7 +274,41 @@ fn fail_check_event(task_id: &str, check_id: &str, verifier_kind: &str, scope: &
             "exit_code": 1,
             "freshness": "fresh",
             "zero_tests": false,
-            "test_outcome": "non_zero"
+            "test_outcome": "non_zero",
+            "invocation": {
+                "runner": "cargo",
+                "subcommand": "test",
+                "cwd_rel": ".",
+                "args": ["test"]
+            }
+        }
+    })
+}
+
+fn zero_tests_check_event(task_id: &str, check_id: &str) -> Value {
+    json!({
+        "task_id": task_id,
+        "event_id": format!("cf-{check_id}"),
+        "type": "check_finished",
+        "check_id": check_id,
+        "status": "zero_tests",
+        "output_tail": "running 0 tests",
+        "check": {
+            "verifier_kind": "test",
+            "verification_scope": "full",
+            "proof_eligible": true,
+            "authorization": "allowed",
+            "cleanup_incomplete": false,
+            "exit_code": 0,
+            "freshness": "fresh",
+            "zero_tests": true,
+            "test_outcome": "zero",
+            "invocation": {
+                "runner": "cargo",
+                "subcommand": "test",
+                "cwd_rel": ".",
+                "args": ["test"]
+            }
         }
     })
 }
@@ -500,6 +552,7 @@ async fn enforce_explicit_skips_heuristic_and_enforces_deterministic_with_contin
     assert_eq!(first["required_checks"][0]["goal_id"], "unit-tests");
     assert_eq!(first["required_checks"][0]["verifier_kind"], "test");
     assert_eq!(first["required_checks"][0]["required_scope"], "full");
+    assert_eq!(first["required_checks"][0]["require_non_zero_tests"], true);
     assert_eq!(first["required_checks"][0]["phase"], "post_edit");
     assert_eq!(judge.call_count(), 0);
 
@@ -522,7 +575,7 @@ async fn enforce_explicit_skips_heuristic_and_enforces_deterministic_with_contin
     for ev in [
         json!({ "task_id": "t-det", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
         json!({ "task_id": "t-det", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["lib.rs"] }),
-        json!({ "task_id": "t-det", "event_id": "cs-1", "type": "check_started", "check_id": "chk-1" }),
+        start_check_event("t-det", "cs-1", "chk-1"),
         pass_check_event("t-det", "chk-1", "test", "full"),
     ] {
         assert_eq!(
@@ -681,7 +734,7 @@ async fn hybrid_semantic_batch_cache_invalidation_inconclusive_cas_and_history_l
     for ev in [
         json!({ "task_id": "t-hyb", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
         json!({ "task_id": "t-hyb", "event_id": "mut1", "type": "mutation_observed", "source": "edit", "paths": ["app.rs"] }),
-        json!({ "task_id": "t-hyb", "event_id": "cs-fail", "type": "check_started", "check_id": "chk-fail" }),
+        start_check_event("t-hyb", "cs-fail", "chk-fail"),
         fail_check_event("t-hyb", "chk-fail", "test", "full"),
     ] {
         assert_eq!(
@@ -707,18 +760,18 @@ async fn hybrid_semantic_batch_cache_invalidation_inconclusive_cas_and_history_l
     assert_eq!(r_fail["semantic_calls"], 0);
     assert_eq!(judge.call_count(), 0);
 
-    // 3. Deterministic check passes on new rev -> 1 batched judge call with only pending semantic claims + bounded diff (<= 8 KiB/file).
+    // 3. Deterministic check passes on new rev -> 1 batched judge call with only pending semantic claims + scrubbed diff.
     fs::write(
         ws.join("app.rs"),
         format!(
             "pub fn v() -> i32 {{ 2 }}\n// sk-secret1234567890\n// {}\n",
-            "b".repeat(10 * 1024)
+            "b".repeat(2 * 1024)
         ),
     )
     .unwrap();
     for ev in [
         json!({ "task_id": "t-hyb", "event_id": "mut2", "type": "mutation_observed", "source": "edit", "paths": ["app.rs"] }),
-        json!({ "task_id": "t-hyb", "event_id": "cs-ok", "type": "check_started", "check_id": "chk-ok" }),
+        start_check_event("t-hyb", "cs-ok", "chk-ok"),
         pass_check_event("t-hyb", "chk-ok", "test", "full"),
     ] {
         assert_eq!(
@@ -758,7 +811,7 @@ async fn hybrid_semantic_batch_cache_invalidation_inconclusive_cas_and_history_l
         diff_excerpt.len()
     );
     assert!(!diff_excerpt.contains("sk-secret1234567890"));
-    assert_eq!(sent["state"]["workspace"]["diff_truncated"], true);
+    assert_eq!(sent["state"]["workspace"]["diff_truncated"], false);
     assert_eq!(sent["state"]["workspace"]["changed_files_complete"], true);
 
     // 4. Repeat accept on unchanged snapshot -> cache hit, 0 extra judge calls.
@@ -893,7 +946,7 @@ async fn hybrid_semantic_batch_cache_invalidation_inconclusive_cas_and_history_l
 
     // 8. Re-passing deterministic check on current revision -> 1 fresh judge call -> accepted.
     for ev in [
-        json!({ "task_id": "t-hyb", "event_id": "cs-ok-2", "type": "check_started", "check_id": "chk-ok-2" }),
+        start_check_event("t-hyb", "cs-ok-2", "chk-ok-2"),
         pass_check_event("t-hyb", "chk-ok-2", "test", "full"),
     ] {
         assert_eq!(
@@ -1021,12 +1074,14 @@ async fn review_regressions_blockers_evidence_filter_and_concurrent_cas() {
     fs::write(ws.join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
     for ev in [
         json!({ "task_id": "t-reg", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
-        json!({ "task_id": "t-reg", "event_id": "cs-old", "type": "check_started", "check_id": "chk-old" }),
+        start_check_event("t-reg", "cs-old", "chk-old"),
         pass_check_event("t-reg", "chk-old", "test", "full"),
         json!({ "task_id": "t-reg", "event_id": "mut1", "type": "mutation_observed", "source": "edit", "paths": ["main.rs"] }),
-        json!({ "task_id": "t-reg", "event_id": "cs-fail", "type": "check_started", "check_id": "chk-fail" }),
+        start_check_event("t-reg", "cs-refuted", "chk-refuted"),
+        pass_check_event("t-reg", "chk-refuted", "test", "full"),
+        start_check_event("t-reg", "cs-fail", "chk-fail"),
         fail_check_event("t-reg", "chk-fail", "test", "full"),
-        json!({ "task_id": "t-reg", "event_id": "cs-ok", "type": "check_started", "check_id": "chk-ok" }),
+        start_check_event("t-reg", "cs-ok", "chk-ok"),
         pass_check_event("t-reg", "chk-ok", "test", "full"),
     ] {
         assert_eq!(
@@ -1056,7 +1111,8 @@ async fn review_regressions_blockers_evidence_filter_and_concurrent_cas() {
         assert_eq!(resp["continuation_allowed"], false, "{resp}");
     }
 
-    // 2. verified_evidence.checks sent to the judge must ONLY contain current passing chk-ok (never stale chk-old or failed chk-fail).
+    // 2. verified_evidence.checks sent to the judge must ONLY contain current surviving chk-ok
+    // (never stale chk-old, same-generation refuted chk-refuted, or failed chk-fail).
     let sent = judge.last_payload().unwrap();
     let check_ids: Vec<&str> = sent["state"]["verified_evidence"]["checks"]
         .as_array()
@@ -1165,4 +1221,798 @@ async fn review_regressions_blockers_evidence_filter_and_concurrent_cas() {
     assert_eq!(lost["reason"], "event_history_lost");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn receipt_terminality_freshness_concurrent_zero_tests_invocation_and_semantic_hygiene() {
+    let judge = MockJudge::new(MockMode::PassAll);
+    let (addr, _logs, ws, dir) = spawn_proxy(
+        "pass1-e2e",
+        AcceptanceMode::EnforceExplicit,
+        judge.clone(),
+        5,
+    )
+    .await;
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let post = |path: &str, token: &str| {
+        client
+            .post(format!("{base}/witness/{path}"))
+            .header("x-witness-session", "s-p1")
+            .header("x-witness-agent", "a-p1")
+            .header("x-witness-control-token", token)
+    };
+    let get_receipt = |task_id: &str| {
+        client
+            .get(format!("{base}/witness/receipt?task_id={task_id}"))
+            .header("x-witness-session", "s-p1")
+            .header("x-witness-agent", "a-p1")
+            .header("x-witness-control-token", "orch-token")
+    };
+
+    // 1. Accepted receipt is preserved across preview (consume_continuation=false),
+    // invalidated by new ledger events, and returns 409 receipt_stale on on-disk drift.
+    assert_eq!(
+        post("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-rcpt",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "tests",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    fs::write(ws.join("f.rs"), "pub fn a() {}\n").unwrap();
+    for ev in [
+        json!({ "task_id": "t-rcpt", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
+        json!({ "task_id": "t-rcpt", "event_id": "mut1", "type": "mutation_observed", "source": "edit", "paths": ["f.rs"] }),
+        start_check_event("t-rcpt", "cs-1", "chk-1"),
+        pass_check_event("t-rcpt", "chk-1", "test", "full"),
+    ] {
+        assert_eq!(
+            post("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let acc: Value = post("accept", "worker-token")
+        .json(&json!({ "task_id": "t-rcpt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc["status"], "accepted");
+
+    // Preview does NOT overwrite latest_receipt.
+    let preview: Value = post("accept", "worker-token")
+        .json(&json!({ "task_id": "t-rcpt", "consume_continuation": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["status"], "accepted");
+    let rcpt_ok = get_receipt("t-rcpt").send().await.unwrap();
+    assert_eq!(rcpt_ok.status(), 200);
+    let rcpt_body: Value = rcpt_ok.json().await.unwrap();
+    assert_eq!(rcpt_body["status"], "accepted");
+
+    // On-disk mutation after acceptance -> GET /witness/receipt returns 409 receipt_stale.
+    fs::write(ws.join("f.rs"), "pub fn drifted() {}\n").unwrap();
+    let stale_res = get_receipt("t-rcpt").send().await.unwrap();
+    assert_eq!(stale_res.status(), 409);
+    let stale_body: Value = stale_res.json().await.unwrap();
+    assert_eq!(stale_body["error"], "receipt_stale");
+
+    // Subsequent ledger event invalidates latest_receipt -> 404 no_explicit_receipt.
+    assert_eq!(
+        post("events", "worker-token")
+            .json(&json!({ "task_id": "t-rcpt", "event_id": "mut2", "type": "mutation_observed", "source": "edit", "paths": ["f.rs"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after_ev = get_receipt("t-rcpt").send().await.unwrap();
+    assert_eq!(after_ev.status(), 404);
+    let after_ev_body: Value = after_ev.json().await.unwrap();
+    assert_eq!(after_ev_body["error"], "no_explicit_receipt");
+
+    // 2. Concurrent checks (start A -> start B -> finish B fail -> finish A pass) stay rejected.
+    assert_eq!(
+        post("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-conc",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "tests",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for ev in [
+        json!({ "task_id": "t-conc", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
+        json!({ "task_id": "t-conc", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["f.rs"] }),
+        start_check_event("t-conc", "cs-a", "chk-a"),
+        start_check_event("t-conc", "cs-b", "chk-b"),
+        fail_check_event("t-conc", "chk-b", "test", "full"),
+        pass_check_event("t-conc", "chk-a", "test", "full"),
+    ] {
+        assert_eq!(
+            post("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let conc: Value = post("accept", "worker-token")
+        .json(&json!({ "task_id": "t-conc" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conc["status"], "rejected", "{conc}");
+
+    // 3. Pass followed by zero_tests in the same generation does NOT accept.
+    assert_eq!(
+        post("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-zero",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "tests",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for ev in [
+        json!({ "task_id": "t-zero", "event_id": "ts", "type": "task_started", "workspace_root": ws }),
+        json!({ "task_id": "t-zero", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["f.rs"] }),
+        start_check_event("t-zero", "cs-p", "chk-p"),
+        pass_check_event("t-zero", "chk-p", "test", "full"),
+        start_check_event("t-zero", "cs-z", "chk-z"),
+        zero_tests_check_event("t-zero", "chk-z"),
+    ] {
+        assert_eq!(
+            post("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let zero_resp: Value = post("accept", "worker-token")
+        .json(&json!({ "task_id": "t-zero" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(zero_resp["status"], "accepted", "{zero_resp}");
+    assert_eq!(zero_resp["remaining"][0]["reason"], "zero_tests");
+
+    // 4. Mismatched check_finished vs check_started and missing invocation on proof-eligible check fail closed (409).
+    assert_eq!(
+        post("events", "worker-token")
+            .json(&start_check_event("t-zero", "cs-mis", "chk-mis"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mismatch = post("events", "worker-token")
+        .json(&json!({
+            "task_id": "t-zero",
+            "event_id": "cf-mis",
+            "type": "check_finished",
+            "check_id": "chk-mis",
+            "status": "passed",
+            "check": {
+                "verifier_kind": "test",
+                "verification_scope": "full",
+                "proof_eligible": true,
+                "authorization": "allowed",
+                "cleanup_incomplete": false,
+                "exit_code": 0,
+                "freshness": "fresh",
+                "invocation": { "runner": "cargo", "subcommand": "test", "cwd_rel": ".", "args": ["test", "--lib"] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), 409);
+
+    assert_eq!(
+        post("events", "worker-token")
+            .json(&json!({ "task_id": "t-zero", "event_id": "cs-noinv", "type": "check_started", "check_id": "chk-noinv" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let no_inv = post("events", "worker-token")
+        .json(&json!({
+            "task_id": "t-zero",
+            "event_id": "cf-noinv",
+            "type": "check_finished",
+            "check_id": "chk-noinv",
+            "status": "passed",
+            "check": {
+                "verifier_kind": "test",
+                "verification_scope": "full",
+                "proof_eligible": true,
+                "authorization": "allowed",
+                "cleanup_incomplete": false,
+                "exit_code": 0
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_inv.status(), 409);
+
+    // Worker cannot spoof spec_id in check_finished.
+    assert_eq!(
+        post("events", "worker-token")
+            .json(&start_check_event("t-zero", "cs-spec", "chk-spec"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let spoof_spec = post("events", "worker-token")
+        .json(&json!({
+            "task_id": "t-zero",
+            "event_id": "cf-spec",
+            "type": "check_finished",
+            "check_id": "chk-spec",
+            "status": "passed",
+            "check": {
+                "verifier_kind": "test",
+                "verification_scope": "full",
+                "proof_eligible": true,
+                "authorization": "allowed",
+                "cleanup_incomplete": false,
+                "exit_code": 0,
+                "freshness": "fresh",
+                "invocation": { "spec_id": "forged", "runner": "cargo", "subcommand": "test", "cwd_rel": ".", "args": ["test"] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_spec.status(), 409);
+
+    // 5. Semantic hygiene: refuted check excluded from verified_evidence, report_text separated & excluded from cache digest,
+    //    rewording report_text preserves Fail with 0 extra judge calls, and diff_truncated=true fails closed to Inconclusive.
+    let (addr_s, _logs_s, ws_s, dir_s) = spawn_proxy(
+        "pass1-sem",
+        AcceptanceMode::EnforceExplicit,
+        judge.clone(),
+        5,
+    )
+    .await;
+    let base_s = format!("http://{addr_s}");
+    let post_s = |path: &str, token: &str| {
+        client
+            .post(format!("{base_s}/witness/{path}"))
+            .header("x-witness-session", "s-sem")
+            .header("x-witness-agent", "a-sem")
+            .header("x-witness-control-token", token)
+    };
+    assert_eq!(
+        post_s("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-sem",
+                "task_mode": "fix",
+                "obligations": [
+                    {
+                        "id": "fact",
+                        "origin": "user",
+                        "blocking": true,
+                        "phase": "any",
+                        "kind": { "type": "log_fact", "needle": "FAIL_MARKER" }
+                    },
+                    {
+                        "id": "sem",
+                        "origin": "user",
+                        "blocking": true,
+                        "phase": "post_edit",
+                        "kind": { "type": "semantic_review", "claim": "Code is correct" }
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    fs::write(ws_s.join("big.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
+    for ev in [
+        json!({ "task_id": "t-sem", "event_id": "ts", "type": "task_started", "workspace_root": ws_s }),
+        json!({ "task_id": "t-sem", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["big.rs"] }),
+        start_check_event("t-sem", "cs-p1", "chk-p1"),
+        pass_check_event("t-sem", "chk-p1", "test", "full"),
+    ] {
+        assert_eq!(
+            post_s("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    fs::write(
+        ws_s.join("big.rs"),
+        format!("pub fn v() -> i32 {{ 1 }}\n// {}\n", "z".repeat(10 * 1024)),
+    )
+    .unwrap();
+    // Re-sync ledger on the new bytes with a clean edit event, plus an unbound failing check
+    // matching the log_fact needle; it must NOT leak into verified_evidence.checks.
+    for ev in [
+        json!({ "task_id": "t-sem", "event_id": "mut2", "type": "mutation_observed", "source": "edit", "paths": ["big.rs"] }),
+        start_check_event("t-sem", "cs-f-log", "chk-f-log"),
+        json!({
+            "task_id": "t-sem",
+            "event_id": "cf-f-log",
+            "type": "check_finished",
+            "check_id": "chk-f-log",
+            "status": "failed",
+            "output_tail": "FAIL_MARKER",
+            "check": {
+                "verifier_kind": "test",
+                "verification_scope": "full",
+                "proof_eligible": true,
+                "authorization": "allowed",
+                "cleanup_incomplete": false,
+                "exit_code": 1,
+                "freshness": "fresh",
+                "zero_tests": false,
+                "test_outcome": "non_zero",
+                "invocation": { "runner": "cargo", "subcommand": "test", "cwd_rel": ".", "args": ["test"] }
+            }
+        }),
+    ] {
+        assert_eq!(
+            post_s("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let calls_before_trunc = judge.call_count();
+    let trunc_resp: Value = post_s("accept", "worker-token")
+        .json(&json!({ "task_id": "t-sem", "report_text": "looks great" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trunc_resp["status"], "incomplete", "{trunc_resp}");
+    assert_eq!(trunc_resp["inconclusive"], true);
+    let trunc_payload = judge.last_payload().unwrap();
+    assert_eq!(trunc_payload["state"]["workspace"]["diff_truncated"], true);
+    assert!(trunc_payload["state"]["verified_evidence"]
+        .get("report_excerpt")
+        .is_none());
+    assert_eq!(
+        trunc_payload["state"]["untrusted_report_text"],
+        "looks great"
+    );
+    assert_eq!(
+        trunc_payload["state"]["verified_evidence"]["checks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(judge.call_count(), calls_before_trunc + 1);
+
+    // Shrink file below 8 KiB, add fresh FAIL_MARKER check, trigger Fail, then reword report_text -> cache hit preserves Fail!
+    fs::write(ws_s.join("big.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    for ev in [
+        json!({ "task_id": "t-sem", "event_id": "mut3", "type": "mutation_observed", "source": "edit", "paths": ["big.rs"] }),
+        start_check_event("t-sem", "cs-f-log-2", "chk-f-log-2"),
+        json!({
+            "task_id": "t-sem",
+            "event_id": "cf-f-log-2",
+            "type": "check_finished",
+            "check_id": "chk-f-log-2",
+            "status": "failed",
+            "output_tail": "FAIL_MARKER",
+            "check": {
+                "verifier_kind": "test",
+                "verification_scope": "full",
+                "proof_eligible": true,
+                "authorization": "allowed",
+                "cleanup_incomplete": false,
+                "exit_code": 1,
+                "freshness": "fresh",
+                "zero_tests": false,
+                "test_outcome": "non_zero",
+                "invocation": { "runner": "cargo", "subcommand": "test", "cwd_rel": ".", "args": ["test"] }
+            }
+        }),
+    ] {
+        assert_eq!(
+            post_s("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    judge.set_mode(MockMode::BarrierThenChoice {
+        choice: "fail",
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let c_fail = client.clone();
+    let b_fail = base_s.clone();
+    let fail_fut = tokio::spawn(async move {
+        c_fail
+            .post(format!("{b_fail}/witness/accept"))
+            .header("x-witness-session", "s-sem")
+            .header("x-witness-agent", "a-sem")
+            .header("x-witness-control-token", "worker-token")
+            .json(&json!({ "task_id": "t-sem", "report_text": "draft 1" }))
+            .send()
+            .await
+            .unwrap()
+    });
+    entered.notified().await;
+    release.notify_one();
+    let fail_body: Value = fail_fut.await.unwrap().json().await.unwrap();
+    assert_eq!(fail_body["status"], "rejected");
+    let calls_after_fail = judge.call_count();
+
+    judge.set_mode(MockMode::PassAll);
+    let reworded: Value = post_s("accept", "worker-token")
+        .json(&json!({ "task_id": "t-sem", "report_text": "completely reworded prose" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reworded["status"], "rejected");
+    assert_eq!(reworded["semantic_calls"], 0);
+    assert_eq!(judge.call_count(), calls_after_fail);
+
+    // 6. Accepted receipt -> new finalization attempt returning 409 clears previous accepted receipt.
+    let (addr_c, _logs_c, ws_c, dir_c) = spawn_proxy(
+        "pass1-409",
+        AcceptanceMode::EnforceExplicit,
+        judge.clone(),
+        5,
+    )
+    .await;
+    let base_c = format!("http://{addr_c}");
+    let post_c = |path: &str, token: &str| {
+        client
+            .post(format!("{base_c}/witness/{path}"))
+            .header("x-witness-session", "s-c")
+            .header("x-witness-agent", "a-c")
+            .header("x-witness-control-token", token)
+    };
+    assert_eq!(
+        post_c("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-409",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "sem",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "semantic_review", "claim": "Safe" }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    fs::write(ws_c.join("x.rs"), "pub fn x() {}\n").unwrap();
+    for ev in [
+        json!({ "task_id": "t-409", "event_id": "ts", "type": "task_started", "workspace_root": ws_c }),
+        json!({ "task_id": "t-409", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["x.rs"] }),
+    ] {
+        assert_eq!(
+            post_c("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let ok_409: Value = post_c("accept", "worker-token")
+        .json(&json!({ "task_id": "t-409" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_409["status"], "accepted");
+
+    // Amend to force new judge call, mutate workspace mid-judge -> 409, receipt cleared (404).
+    assert_eq!(
+        post_c("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 1,
+                "allow_weaken": true,
+                "task_id": "t-409",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "sem",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "semantic_review", "claim": "Safe v2" }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    judge.set_mode(MockMode::MutateWorkspaceThenPass(ws_c.join("x.rs")));
+    let cas_409 = post_c("accept", "worker-token")
+        .json(&json!({ "task_id": "t-409" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cas_409.status(), 409);
+    let rcpt_after_409 = client
+        .get(format!("{base_c}/witness/receipt?task_id=t-409"))
+        .header("x-witness-session", "s-c")
+        .header("x-witness-agent", "a-c")
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rcpt_after_409.status(), 404);
+
+    // 7. blocked_paths file inside workspace is never read or sent to judge.
+    let judge_blk = MockJudge::new(MockMode::PassAll);
+    let upstream_blk = spawn_mock_judge(judge_blk.clone()).await;
+    let dir_blk = temp_dir("pass1-blocked");
+    let ws_blk = dir_blk.join("workspace");
+    fs::create_dir(&ws_blk).unwrap();
+    let secret_file = ws_blk.join("secret.env");
+    fs::write(&secret_file, "SECRET_TOKEN_SHOULD_NOT_LEAK").unwrap();
+    let token_blk = dir_blk.join("control-token");
+    fs::write(&token_blk, "worker-token\n").unwrap();
+    let file_blk = FileConfig {
+        upstream_proxy: format!("http://{upstream_blk}"),
+        worker_origin: format!("http://{upstream_blk}/inference/go/"),
+        verdicts_path: Some(dir_blk.join("verdicts.jsonl")),
+        blocked_paths: vec![secret_file.to_string_lossy().into_owned()],
+        workflow_mode: WorkflowMode::Advisory,
+        experimental_review: true,
+        automatic_diagnostics: true,
+        acceptance_mode: AcceptanceMode::EnforceExplicit,
+        judge_timeout_secs: 5,
+        decisions_route: Some(DecisionsRoute::OpencodeGo),
+        ..FileConfig::default()
+    };
+    let cli_blk = Cli {
+        listen: None,
+        upstream_proxy: None,
+        config: None,
+        port_file: None,
+        control_token_file: Some(token_blk),
+        acceptance_mode: None,
+    };
+    let mut settings_blk =
+        Settings::from_file(file_blk, &cli_blk, "go-key".into(), String::new()).unwrap();
+    settings_blk.orchestrator_token = Some("orch-token".into());
+    settings_blk.workspace_root = ws_blk.clone();
+    let app_blk = ProxyApp::new(settings_blk).unwrap();
+    let listener_blk = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_blk = listener_blk.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener_blk, app_blk.router()).await.unwrap();
+    });
+    let base_blk = format!("http://{addr_blk}");
+    let post_blk = |path: &str, token: &str| {
+        client
+            .post(format!("{base_blk}/witness/{path}"))
+            .header("x-witness-session", "s-b")
+            .header("x-witness-agent", "a-b")
+            .header("x-witness-control-token", token)
+    };
+    assert_eq!(
+        post_blk("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-blk",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "sem",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "any",
+                    "kind": { "type": "semantic_review", "claim": "Safe" }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let blk_resp: Value = post_blk("accept", "worker-token")
+        .json(&json!({ "task_id": "t-blk" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blk_resp["status"], "incomplete", "{blk_resp}");
+    assert_eq!(blk_resp["reason"], "incomplete_diff_or_snapshot");
+    assert_eq!(judge_blk.call_count(), 0);
+
+    // 8. accepted -> edit -> cancel/reset invalidates receipt (404 no_explicit_receipt).
+    let (addr_r, _logs_r, ws_r, dir_r) = spawn_proxy(
+        "pass1-reset",
+        AcceptanceMode::EnforceExplicit,
+        judge_blk.clone(),
+        5,
+    )
+    .await;
+    let base_r = format!("http://{addr_r}");
+    let post_r = |path: &str, token: &str| {
+        client
+            .post(format!("{base_r}/witness/{path}"))
+            .header("x-witness-session", "s-r")
+            .header("x-witness-agent", "a-r")
+            .header("x-witness-control-token", token)
+    };
+    assert_eq!(
+        post_r("contracts", "orch-token")
+            .json(&json!({
+                "expected_revision": 0,
+                "task_id": "t-rst",
+                "task_mode": "fix",
+                "obligations": [{
+                    "id": "tests",
+                    "origin": "user",
+                    "blocking": true,
+                    "phase": "post_edit",
+                    "kind": { "type": "check_pass", "verifier_kind": "test", "required_scope": "full", "require_non_zero_tests": true }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    fs::write(ws_r.join("r.rs"), "pub fn r() {}\n").unwrap();
+    for ev in [
+        json!({ "task_id": "t-rst", "event_id": "ts", "type": "task_started", "workspace_root": ws_r }),
+        json!({ "task_id": "t-rst", "event_id": "mut", "type": "mutation_observed", "source": "edit", "paths": ["r.rs"] }),
+        start_check_event("t-rst", "cs-r", "chk-r"),
+        pass_check_event("t-rst", "chk-r", "test", "full"),
+    ] {
+        assert_eq!(
+            post_r("events", "worker-token")
+                .json(&ev)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let acc_r: Value = post_r("accept", "worker-token")
+        .json(&json!({ "task_id": "t-rst" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc_r["status"], "accepted");
+    assert_eq!(
+        post_r("events", "worker-token")
+            .json(&json!({ "task_id": "t-rst", "event_id": "mut2", "type": "mutation_observed", "source": "edit", "paths": ["r.rs"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        post_r("control", "orch-token")
+            .json(&json!({ "command": "reset" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let rcpt_r = client
+        .get(format!("{base_r}/witness/receipt?task_id=t-rst"))
+        .header("x-witness-session", "s-r")
+        .header("x-witness-agent", "a-r")
+        .header("x-witness-control-token", "orch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rcpt_r.status(), 404);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_s);
+    let _ = fs::remove_dir_all(&dir_c);
+    let _ = fs::remove_dir_all(&dir_blk);
+    let _ = fs::remove_dir_all(&dir_r);
 }

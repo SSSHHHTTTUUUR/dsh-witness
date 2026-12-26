@@ -727,7 +727,7 @@ test("event timeout, prompt history_lost propagation, bounded evaluate, and untr
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(timeouts.includes(5000), `expected 5000ms snapshot event timeout, got ${timeouts}`);
 
-  // Unregistered background shell launch must close writer_id immediately (no leak).
+  // Unregistered background shell launch must keep an open unknown writer (no premature writer_finished).
   const bgExec = { name: "bash", callId: "bg-1", agent: worker, arguments: { command: "touch a.txt &" } };
   await hook("tools/execute", bgExec, () => {});
   await hook("tools/result", bgExec, { isError: false, value: { text: "started without job id" } });
@@ -736,9 +736,15 @@ test("event timeout, prompt history_lost propagation, bounded evaluate, and untr
   const bgEvents = seen.filter(e => e.path === "/witness/events");
   const ws = bgEvents.find(e => e.body.type === "writer_started");
   const wf = bgEvents.find(e => e.body.type === "writer_finished");
-  assert.ok(ws && wf, `expected writer_started and writer_finished, got ${bgEvents.map(e => e.body.type)}`);
-  assert.equal(wf.body.writer_id, ws.body.writer_id);
-  assert.equal(wf.body.mutated, true);
+  assert.ok(ws, `expected writer_started, got ${bgEvents.map(e => e.body.type)}`);
+  assert.equal(wf, undefined, "untracked background shell must not emit writer_finished");
+
+  // Erroneous read_check_log (unknown check_id / isError) must NOT emit log_read or trigger history_lost.
+  const badLog = { name: "read_check_log", callId: "log-missing", agent: worker, arguments: { check_id: "missing-chk" } };
+  await hook("tools/result", badLog, { isError: true, value: { check_id: "missing-chk", log_status: "unavailable" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen.filter(e => e.body.type === "log_read").length, 0);
+  assert.equal(seen.filter(e => e.body.history_lost === true).length, 0);
 
   // Delivery failure must propagate history_lost promptly on the next event (before report_submitted).
   failNextEvent = true;
@@ -771,4 +777,68 @@ test("event timeout, prompt history_lost propagation, bounded evaluate, and untr
   const evalReq = seen.find(e => e.path === "/witness/evaluate");
   assert.ok(evalReq, "expected /witness/evaluate request");
   assert.ok(evalReq.rawBytes <= 60 * 1024, `evaluate body too large: ${evalReq.rawBytes}`);
+});
+
+test("untrackedWriter survives checkpoint restore alongside tracked pendingWriters and re-emits on begin", async t => {
+  const prevDiag = process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+  const diagDir = mkdtempSync(join(tmpdir(), "witness-untracked-restore-"));
+  process.env.DSH_WITNESS_DIAGNOSTIC_DIR = diagDir;
+  t.after(() => {
+    if (prevDiag === undefined) delete process.env.DSH_WITNESS_DIAGNOSTIC_DIR;
+    else process.env.DSH_WITNESS_DIAGNOSTIC_DIR = prevDiag;
+    rmSync(diagDir, { recursive: true, force: true });
+  });
+  const events = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/witness/config") {
+      return Response.json({
+        mode: "advisory", workflow_mode: "advisory",
+        automatic_diagnostics: true, experimental_review: true,
+      });
+    }
+    if (path === "/witness/events") {
+      events.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
+    if (path === "/witness/diagnose") {
+      return Response.json({ status: "ready", requirements: ["Run tests"] });
+    }
+    return Response.json({});
+  });
+  const worker = makeAgent("untracked-restore-worker");
+  const ctx1 = makeCtx();
+  apply(ctx1, { baseURL: "http://127.0.0.1:9", controlToken: "tok" });
+  const hook1 = (event, ...args) => ctx1.hooks.get(event)(...args);
+  await hook1("agent/pre-step", {
+    agent: worker, turn: 1, step: 1,
+    messages: [{ source: { kind: "user" }, content: [{ type: "text", text: "Fix and verify" }] }],
+  }, () => ({ kind: "enter" }));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const bgTracked = { name: "bash", callId: "bg-t", agent: worker, arguments: { command: "touch tracked.txt" } };
+  await hook1("tools/execute", bgTracked, () => {});
+  await hook1("tools/result", bgTracked, { isError: false, value: { jobId: "job-1", text: "started background job job-1" } });
+
+  const bgUntracked = { name: "bash", callId: "bg-u", agent: worker, arguments: { command: "touch untracked.txt &" } };
+  await hook1("tools/execute", bgUntracked, () => {});
+  await hook1("tools/result", bgUntracked, { isError: false, value: { text: "started without job id" } });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Simulate process restart and new turn inheriting both tracked job and untrackedWriter.
+  const eventsBefore = events.length;
+  const ctx2 = makeCtx();
+  apply(ctx2, { baseURL: "http://127.0.0.1:9", controlToken: "tok" });
+  const hook2 = (event, ...args) => ctx2.hooks.get(event)(...args);
+  await hook2("agent/pre-step", {
+    agent: worker, turn: 2, step: 1,
+    messages: [{ source: { kind: "user" }, content: [{ type: "text", text: "Follow-up task" }] }],
+  }, () => ({ kind: "enter" }));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const reemitted = events.slice(eventsBefore).filter(e => e.type === "writer_started");
+  assert.ok(
+    reemitted.some(e => typeof e.writer_id === "string" && e.writer_id.startsWith("unknown-")),
+    `expected inherited unknown writer_started, got ${JSON.stringify(reemitted)}`,
+  );
 });

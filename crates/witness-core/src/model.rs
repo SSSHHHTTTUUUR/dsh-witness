@@ -278,6 +278,8 @@ pub struct CheckRecord {
     #[serde(default)]
     pub cleanup_incomplete: bool,
     #[serde(default)]
+    pub start_seq: Option<u64>,
+    #[serde(default)]
     pub check_seq: Option<u64>,
     #[serde(default)]
     pub authorization: Option<String>,
@@ -584,6 +586,12 @@ pub enum TestOutcome {
 #[serde(deny_unknown_fields)]
 pub struct CheckInvocation {
     pub spec_id: Option<String>,
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub subcommand: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<String>,
     pub package: Option<String>,
     pub target: Option<String>,
     pub cwd_rel: Option<String>,
@@ -595,6 +603,12 @@ pub struct CheckInvocation {
 #[serde(deny_unknown_fields)]
 pub struct CheckMatcher {
     pub spec_id: Option<String>,
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub subcommand: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<String>,
     pub package: Option<String>,
     pub target: Option<String>,
     pub cwd_rel: Option<String>,
@@ -602,10 +616,399 @@ pub struct CheckMatcher {
     pub required_args: Vec<String>,
 }
 
+fn is_benign_display_flag(token: &str) -> bool {
+    matches!(
+        token,
+        "--nocapture"
+            | "--color"
+            | "-v"
+            | "--verbose"
+            | "-q"
+            | "--quiet"
+            | "--show-output"
+            | "--format"
+            | "--no-fail-fast"
+            | "--test-threads"
+            | "--report-time"
+    ) || token.starts_with("--color=")
+        || token.starts_with("--format=")
+        || token.starts_with("--test-threads=")
+        || token.starts_with("--report-time=")
+}
+
+fn required_args_allow(required_args: &[String], token: &str) -> bool {
+    required_args.iter().any(|req| req == token)
+}
+
+fn skip_python_prefix(args: &[String]) -> usize {
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--" {
+            return i;
+        }
+        if token == "-m" {
+            return (i + 2).min(args.len());
+        }
+        if matches!(token, "-W" | "-X" | "-Q") {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if token.starts_with('-') && token != "-" {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn skip_cargo_prefix(args: &[String]) -> (usize, bool) {
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--" {
+            return (i, false);
+        }
+        if token.starts_with('+') {
+            i += 1;
+        } else if matches!(
+            token,
+            "--color" | "--config" | "-C" | "--explain" | "-Z" | "--manifest-path"
+        ) {
+            i = (i + 2).min(args.len());
+        } else if token.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return (i, false);
+    };
+    if sub == "test" {
+        (i + 1, true)
+    } else if sub == "nextest" && args.get(i + 1).map(String::as_str) == Some("run") {
+        (i + 2, true)
+    } else {
+        (i + 1, false)
+    }
+}
+
+fn has_pytest_bundled_narrow_flag(token: &str) -> Option<bool> {
+    if !token.starts_with('-') || token.starts_with("--") || token.len() <= 1 {
+        return None;
+    }
+    let chars: Vec<char> = token[1..].chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            'k' | 'm' | 'x' => return Some(true),
+            'c' | 'n' | 'o' | 'r' | 'W' => {
+                // Option takes a value: if at end of bundle, next token is its value.
+                return Some(false);
+            }
+            _ => {
+                let _ = idx;
+            }
+        }
+    }
+    Some(false)
+}
+
+fn pytest_short_takes_next(token: &str) -> bool {
+    if !token.starts_with('-') || token.starts_with("--") || token.len() <= 1 {
+        return false;
+    }
+    let chars: Vec<char> = token[1..].chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, 'c' | 'n' | 'o' | 'r' | 'W' | 'k' | 'm') {
+            return idx + 1 == chars.len();
+        }
+    }
+    false
+}
+
+fn has_unrequested_narrowing_arg(matcher: &CheckMatcher, run: &CheckInvocation) -> bool {
+    let mut after_sep = false;
+    let is_node = run.runner.as_deref() == Some("node");
+    let is_cargo = matches!(run.runner.as_deref(), Some("cargo") | None);
+    let is_python_pytest =
+        run.runner.as_deref() == Some("python") && run.subcommand.as_deref() == Some("pytest");
+    let is_pytest = run.runner.as_deref() == Some("pytest") || is_python_pytest;
+    let is_go = run.runner.as_deref() == Some("go");
+
+    let (start_idx, cargo_is_test) = if is_python_pytest {
+        (skip_python_prefix(&run.args), false)
+    } else if is_cargo {
+        skip_cargo_prefix(&run.args)
+    } else {
+        (0, false)
+    };
+    let mut i = start_idx;
+    while i < run.args.len() {
+        let token = run.args[i].as_str();
+        if !after_sep && token == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if is_benign_display_flag(token) {
+            if matches!(
+                token,
+                "--color" | "--format" | "--test-threads" | "--report-time"
+            ) {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let flag_name = token.split_once('=').map_or(token, |(name, _)| name);
+        let requested = required_args_allow(&matcher.required_args, token);
+
+        let universal_narrow = matches!(
+            flag_name,
+            "--skip"
+                | "--exact"
+                | "--ignored"
+                | "--include-ignored"
+                | "--test-name-pattern"
+                | "--test-skip-pattern"
+                | "--test-only"
+                | "--test-shard"
+                | "--filter-expr"
+                | "--exclude"
+                | "--partition"
+                | "--run-ignored"
+        );
+        if universal_narrow && !requested {
+            return true;
+        }
+
+        if is_pytest {
+            if matches!(
+                flag_name,
+                "--lf"
+                    | "--last-failed"
+                    | "--ff"
+                    | "--failed-first"
+                    | "--sw"
+                    | "--stepwise"
+                    | "--exitfirst"
+                    | "--maxfail"
+                    | "--deselect"
+                    | "--ignore"
+                    | "--ignore-glob"
+            ) && !requested
+            {
+                return true;
+            }
+            if has_pytest_bundled_narrow_flag(token) == Some(true) && !requested {
+                return true;
+            }
+            if matches!(
+                flag_name,
+                "-o" | "--override-ini"
+                    | "--rootdir"
+                    | "--confcutdir"
+                    | "--tb"
+                    | "--capture"
+                    | "--color"
+                    | "-r"
+                    | "--durations"
+                    | "--basetemp"
+                    | "--junitxml"
+                    | "--cache-dir"
+                    | "-c"
+                    | "-n"
+                    | "--dist"
+                    | "-W"
+                    | "--asyncio-mode"
+            ) || pytest_short_takes_next(token)
+            {
+                if !token.contains('=') {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+        }
+
+        if !is_pytest
+            && (token == "-k" || (!is_cargo && token.starts_with("-k") && !token.starts_with("--")))
+            && !requested
+        {
+            return true;
+        }
+        if is_cargo
+            && (token == "-E" || (token.starts_with("-E") && !token.starts_with("--")))
+            && !requested
+        {
+            return true;
+        }
+        if is_go
+            && matches!(
+                flag_name,
+                "-run"
+                    | "--run"
+                    | "-bench"
+                    | "--bench"
+                    | "-skip"
+                    | "--skip"
+                    | "-short"
+                    | "--short"
+                    | "-test.run"
+                    | "-test.skip"
+                    | "-test.bench"
+                    | "-test.short"
+                    | "-failfast"
+            )
+            && !requested
+        {
+            return true;
+        }
+
+        if matches!(
+            flag_name,
+            "--lib"
+                | "--doc"
+                | "--bins"
+                | "--tests"
+                | "--examples"
+                | "--benches"
+                | "--bin"
+                | "--example"
+                | "--bench"
+        ) {
+            let kind = flag_name.trim_start_matches("--");
+            let allowed_by_kind = !after_sep && matcher.target_kind.as_deref() == Some(kind);
+            if !requested && !allowed_by_kind {
+                return true;
+            }
+            if matches!(flag_name, "--bin" | "--example" | "--bench") && !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if flag_name == "--test" {
+            let node_mode = !after_sep && is_node;
+            let allowed_by_kind = !after_sep && matcher.target_kind.as_deref() == Some("test");
+            if !node_mode && !requested && !allowed_by_kind {
+                return true;
+            }
+            if !node_mode && !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if !after_sep
+            && (flag_name == "--package"
+                || token == "-p"
+                || (token.starts_with("-p") && !token.starts_with("--")))
+        {
+            if !requested && matcher.package.is_none() {
+                return true;
+            }
+            if (flag_name == "--package" || token == "-p") && !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_cargo
+            && !after_sep
+            && matches!(
+                flag_name,
+                "--features"
+                    | "-F"
+                    | "--target"
+                    | "--target-dir"
+                    | "--manifest-path"
+                    | "--config"
+                    | "--config-path"
+                    | "--message-format"
+                    | "--profile"
+                    | "--jobs"
+                    | "-j"
+                    | "-Z"
+                    | "--config-file"
+                    | "--tool-config-file"
+                    | "--retries"
+                    | "--failure-output"
+                    | "--success-output"
+                    | "--status-level"
+                    | "--final-status-level"
+                    | "--capture"
+                    | "--edition"
+                    | "--style-edition"
+                    | "--emit"
+                    | "--file-lines"
+                    | "--print-config"
+                    | "--log-file"
+                    | "--baseline"
+            )
+        {
+            if !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_cargo && after_sep && matches!(flag_name, "--logfile" | "--skip") {
+            if !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_node
+            && !after_sep
+            && matches!(
+                flag_name,
+                "-r" | "--require"
+                    | "--import"
+                    | "-C"
+                    | "--conditions"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "--input-type"
+                    | "--env-file"
+                    | "--title"
+                    | "--test-reporter"
+                    | "--test-timeout"
+                    | "--test-concurrency"
+            )
+        {
+            if !token.contains('=') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Reject unrequested positional test filters for test runners.
+        if !token.starts_with('-') && (cargo_is_test || is_pytest || is_node) && !requested {
+            return true;
+        }
+
+        i += 1;
+    }
+    false
+}
+
 impl CheckMatcher {
     fn matches(&self, run: &CheckInvocation) -> bool {
         [
             (&self.spec_id, &run.spec_id),
+            (&self.runner, &run.runner),
+            (&self.subcommand, &run.subcommand),
+            (&self.target_kind, &run.target_kind),
             (&self.package, &run.package),
             (&self.target, &run.target),
             (&self.cwd_rel, &run.cwd_rel),
@@ -613,6 +1016,7 @@ impl CheckMatcher {
         .iter()
         .all(|(want, got)| want.is_none() || want == got)
             && self.required_args.iter().all(|arg| run.args.contains(arg))
+            && !has_unrequested_narrowing_arg(self, run)
     }
 }
 
@@ -661,11 +1065,19 @@ pub fn validate_contract(
                 }
                 if let Some(m) = matcher {
                     if m == &CheckMatcher::default()
-                        || [&m.spec_id, &m.package, &m.target, &m.cwd_rel]
-                            .into_iter()
-                            .flatten()
-                            .chain(&m.required_args)
-                            .any(|s| s.trim().is_empty())
+                        || [
+                            &m.spec_id,
+                            &m.runner,
+                            &m.subcommand,
+                            &m.target_kind,
+                            &m.package,
+                            &m.target,
+                            &m.cwd_rel,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .chain(&m.required_args)
+                        .any(|s| s.trim().is_empty())
                     {
                         return Err("empty check matcher");
                     }

@@ -3090,7 +3090,7 @@ export function createCheckRuntime(options = {}) {
       if (typeof onStart === "function") {
         startedCheck = true;
         try {
-          await onStart(checkId, rawArgs, exec);
+          await onStart(checkId, rawArgs, exec, invocationInput);
         } catch {
           // A start observer must not break check execution.
         }

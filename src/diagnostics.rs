@@ -337,11 +337,19 @@ impl Input {
             if let Some(check) = e.check.as_mut() {
                 let i = &check.invocation;
                 if i.args.len() > 128
-                    || [&i.spec_id, &i.package, &i.target, &i.cwd_rel]
-                        .into_iter()
-                        .flatten()
-                        .chain(&i.args)
-                        .any(|s| s.len() > 512 || scrub(s) != *s)
+                    || [
+                        &i.spec_id,
+                        &i.runner,
+                        &i.subcommand,
+                        &i.target_kind,
+                        &i.package,
+                        &i.target,
+                        &i.cwd_rel,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .chain(&i.args)
+                    .any(|s| s.len() > 512 || scrub(s) != *s)
                 {
                     // Ignore unsafe shadow selectors without rejecting legacy evidence.
                     check.invocation = Default::default();

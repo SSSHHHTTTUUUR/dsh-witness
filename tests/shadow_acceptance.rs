@@ -450,6 +450,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     let client = Client::new();
     let base = format!("http://{addr}");
 
+    let inv = json!({"runner": "cargo", "subcommand": "test", "cwd_rel": ".", "args": ["test"]});
     let diagnose_body = json!({
         "kind": "acceptance",
         "diagnostic_id": "diag-shadow-1",
@@ -488,7 +489,8 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
                     "check_seq": 1,
                     "start_revision": 1,
                     "end_revision": 1,
-                    "workspace_revision": 1
+                    "workspace_revision": 1,
+                    "invocation": inv
                 }
             }
         ]
@@ -511,7 +513,8 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     for event in [
         json!({"type":"task_started","event_id":"begin","task_id":"task-shadow-1"}),
         json!({"type":"mutation_observed","event_id":"edit","task_id":"task-shadow-1","source":"edit","paths":[]}),
-        json!({"type":"check_started","event_id":"start","task_id":"task-shadow-1","check_id":"chk-1"}),
+        json!({"type":"check_started","event_id":"start","task_id":"task-shadow-1","check_id":"chk-1",
+            "program":"cargo","argv":["cargo","test"],"cwd_rel":"."}),
         json!({"type":"check_finished","event_id":"finish","task_id":"task-shadow-1","check_id":"chk-1",
         "check":diagnose_body["evidence"][0]["check"],"output_tail":diagnose_body["evidence"][0]["output_tail"]}),
     ] {
@@ -673,11 +676,15 @@ async fn ledger_history_duplicate_and_overlap() {
                 .unwrap()
         }
     };
-    let start = |id: &str| json!({"task_id":"t","event_id":format!("s-{id}"),"type":"check_started","check_id":id});
+    let start = |id: &str| {
+        json!({"task_id":"t","event_id":format!("s-{id}"),"type":"check_started","check_id":id,
+        "program":"cargo","argv":["cargo","check"],"cwd_rel":"."})
+    };
     let finish = |id: &str| {
         json!({"task_id":"t","event_id":format!("f-{id}"),"type":"check_finished","check_id":id,"check":{
         "verifier_kind":"compile","verification_scope":"compile","proof_eligible":true,"authorization":"allowed",
-        "cleanup_incomplete":false,"exit_code":0,"workspace_revision":900,"start_revision":900,"end_revision":900}})
+        "cleanup_incomplete":false,"exit_code":0,"workspace_revision":900,"start_revision":900,"end_revision":900,
+        "invocation":{"runner":"cargo","subcommand":"check","cwd_rel":".","args":["check"]}}})
     };
     let edit = |id: &str| json!({"task_id":"t","event_id":id,"type":"mutation_observed","source":"edit","paths":["a"]});
     let evaluate = || {
@@ -815,7 +822,10 @@ async fn goals_projection_history_lost_and_error_telemetry() {
                 "event_id": "cs",
                 "type": "check_started",
                 "check_id": "chk-1",
-                "may_write": false
+                "may_write": false,
+                "program": "cargo",
+                "argv": ["cargo", "check"],
+                "cwd_rel": "."
             }))
             .send()
             .await
@@ -837,7 +847,8 @@ async fn goals_projection_history_lost_and_error_telemetry() {
                     "proof_eligible": true,
                     "authorization": "allowed",
                     "cleanup_incomplete": false,
-                    "exit_code": 0
+                    "exit_code": 0,
+                    "invocation": {"runner": "cargo", "subcommand": "check", "cwd_rel": ".", "args": ["check"]}
                 }
             }))
             .send()

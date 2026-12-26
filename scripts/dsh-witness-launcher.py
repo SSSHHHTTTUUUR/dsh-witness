@@ -105,8 +105,11 @@ def endpoint(process, port_file, log):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            log.seek(0)
-            raise RuntimeError(log.read().strip() or "witness-proxy exited before startup")
+            detail = ""
+            if log is not None:
+                log.seek(0)
+                detail = log.read().strip()
+            raise RuntimeError(detail or "witness-proxy exited before startup")
         if port_file.is_file():
             address = port_file.read_text().strip()
             host, _, port = address.rpartition(":")
