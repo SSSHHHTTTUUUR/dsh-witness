@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkInvocationMetadata, shadowTestOutcome,
   hasBundledShortFlag,
   classifyCheckInvocation,
   createTestOutcomeTracker,
@@ -1173,4 +1174,16 @@ test("tracker: separate stdout and stderr decoders keep partial lines isolated",
     tests_failed: 0,
     reason: null,
   });
+});
+
+test("shadow outcomes require parsed counts and preserve structured cargo selectors", () => {
+  const cargo = classify("cargo", ["test"]);
+  assert.equal(shadowTestOutcome(cargo, { zero_tests: false }), "unknown");
+  assert.equal(shadowTestOutcome(cargo, { zero_tests: true }), "zero");
+  assert.equal(shadowTestOutcome(cargo, { zero_tests: false, tests_passed: 2 }), "non_zero");
+  assert.equal(shadowTestOutcome(classify("npm", ["test"]), { zero_tests: false, tests_passed: 2 }), "unknown");
+  assert.equal(shadowTestOutcome(classify("cargo", ["check"]), {}), "not_applicable");
+  const args = ["test", "-p", "a", "--test=unit", "--", "--nocapture", "-p", "b"];
+  assert.deepEqual(checkInvocationMetadata({ program: "cargo", args, workdir: "/repo/sub" }, "/repo"),
+    { args, package: "a", target: "unit", cwd_rel: "sub" });
 });

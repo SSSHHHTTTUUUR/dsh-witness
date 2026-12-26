@@ -142,6 +142,13 @@ pub(crate) fn evaluate_no_mutation(
     workspace: &WorkspaceSnapshot,
     edits: &[EditSummaryRecord],
 ) -> EvalOutcome {
+    if !workspace.changed_files_complete {
+        return EvalOutcome::err(
+            obligation,
+            UnresolvedReason::MissingEvidence,
+            "incomplete changed file list".into(),
+        );
+    }
     if workspace_mutated(workspace, edits) {
         let mut conflicts = Vec::new();
         if contract.task_mode == TaskMode::DiagnoseReadOnly {
@@ -195,6 +202,15 @@ pub(crate) fn evaluate_diff_scope(
     workspace: &WorkspaceSnapshot,
     edits: &[EditSummaryRecord],
 ) -> EvalOutcome {
+    if !workspace.changed_files_complete
+        || (!forbidden_diff_patterns.is_empty() && !workspace.diff_scan_complete)
+    {
+        return EvalOutcome::err(
+            obligation,
+            UnresolvedReason::MissingEvidence,
+            "incomplete workspace scan".into(),
+        );
+    }
     let digest_state = digest_pair_state(workspace);
     if !workspace.has_git && !matches!(digest_state, DigestPair::Equal | DigestPair::Changed) {
         return EvalOutcome::err(
@@ -218,8 +234,13 @@ pub(crate) fn evaluate_diff_scope(
     for d in &workspace.diff_excerpts {
         raw_paths.insert(d.path.clone());
     }
+    // Older summaries can describe superseded paths. The complete current
+    // snapshot is authoritative for diff scope, unlike a no-mutation policy.
+    let current_edits = edits
+        .iter()
+        .filter(|e| e.revision.is_none_or(|r| r >= workspace.current_revision));
     let mut orphan_excerpts = Vec::new();
-    for e in edits {
+    for e in current_edits.clone() {
         if e.changed_files.is_empty() && !e.excerpt.trim().is_empty() {
             orphan_excerpts.push(e.excerpt.as_str());
         }
@@ -263,7 +284,7 @@ pub(crate) fn evaluate_diff_scope(
     }
 
     let mut evidence_ids: BTreeSet<String> = BTreeSet::new();
-    for e in edits {
+    for e in current_edits {
         if !e.evidence_id.trim().is_empty() {
             evidence_ids.insert(e.evidence_id.clone());
         }
@@ -318,25 +339,10 @@ pub(crate) fn evaluate_diff_scope(
             }
         }
 
-        // Scan both current workspace diff excerpts and historical edit summaries.
-        let mut all_excerpts_by_path = ws_excerpts_by_path;
-        for e in edits {
-            if !e.excerpt.trim().is_empty() {
-                for p in &e.changed_files {
-                    if let Some(norm) = normalize_path(p) {
-                        all_excerpts_by_path
-                            .entry(norm)
-                            .or_default()
-                            .push(e.excerpt.as_str());
-                    }
-                }
-            }
-        }
-
         for (pattern, re) in &compiled_patterns {
-            for (path, texts) in &all_excerpts_by_path {
+            for (path, texts) in &ws_excerpts_by_path {
                 for text in texts {
-                    if re.is_match(text) {
+                    if added_lines(text).any(|line| re.is_match(line)) {
                         return EvalOutcome::err(
                             obligation,
                             UnresolvedReason::PolicyViolation,
@@ -356,4 +362,25 @@ pub(crate) fn evaluate_diff_scope(
             normalized_paths.join(", ")
         ),
     )
+}
+
+/// Unified hunks contribute additions only. For raw excerpts without hunks,
+/// conservatively scan all lines except explicit deletions and file headers.
+fn added_lines(text: &str) -> impl Iterator<Item = &str> {
+    let unified = text.lines().any(|line| line.starts_with("@@ "));
+    let mut in_hunk = false;
+    text.lines().filter_map(move |line| {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if line.starts_with("diff --git ") {
+            in_hunk = false;
+        }
+        if (!in_hunk && line.starts_with("+++ ")) || line.starts_with('-') {
+            None
+        } else if let Some(added) = line.strip_prefix('+') {
+            Some(added)
+        } else {
+            (!unified).then_some(line)
+        }
+    })
 }

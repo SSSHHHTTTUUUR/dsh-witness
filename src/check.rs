@@ -20,6 +20,12 @@ pub struct CheckClassification {
     pub test_runner: Option<&'static str>,
 }
 
+impl CheckClassification {
+    pub fn scope(&self) -> witness_core::VerificationScope {
+        witness_core::VerificationScope::parse_wire(self.verification_scope)
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for CheckClassification {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

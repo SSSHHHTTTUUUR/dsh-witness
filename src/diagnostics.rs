@@ -10,6 +10,11 @@ use std::sync::LazyLock;
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CheckEvidence {
+    // Shadow-only metadata must not change the legacy judge prompt.
+    #[serde(default, skip_serializing)]
+    pub(crate) invocation: witness_core::CheckInvocation,
+    #[serde(default, skip_serializing)]
+    pub(crate) test_outcome: Option<witness_core::TestOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) check_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +198,11 @@ impl Input {
         self.evidence.len()
     }
 
+    pub(crate) fn report_text(&self) -> Option<String> {
+        (self.kind == "acceptance" && !self.context.trim().is_empty())
+            .then(|| clip_utf8(&self.context, 4000))
+    }
+
     pub(crate) fn goal(&self) -> &str {
         &self.goal
     }
@@ -329,6 +339,17 @@ impl Input {
                 }
             }
             if let Some(check) = e.check.as_mut() {
+                let i = &check.invocation;
+                if i.args.len() > 128
+                    || [&i.spec_id, &i.package, &i.target, &i.cwd_rel]
+                        .into_iter()
+                        .flatten()
+                        .chain(&i.args)
+                        .any(|s| s.len() > 512 || scrub(s) != *s)
+                {
+                    // Ignore unsafe shadow selectors without rejecting legacy evidence.
+                    check.invocation = Default::default();
+                }
                 for field in [
                     &mut check.check_id,
                     &mut check.verifier_kind,
@@ -1078,7 +1099,16 @@ mod tests {
     fn stage1_wire_contract_deserializes_and_enforces_fail_closed_and_scrubbing() {
         let raw = include_str!("../bridge/tests/fixtures/stage1-wire-contract.json");
         let parsed: Value = serde_json::from_str(raw).unwrap();
+        let mut with_shadow = parsed.clone();
+        with_shadow["evidence"][0]["check"]["invocation"] = json!({"args":["MY_TOKEN=example"]});
+        with_shadow["evidence"][0]["check"]["test_outcome"] = json!("non_zero");
+        let shadow = Input::parse(with_shadow).unwrap();
+        assert_eq!(
+            shadow.evidence[0].check.as_ref().unwrap().invocation,
+            Default::default()
+        );
         let input = Input::parse(parsed).unwrap();
+        assert_eq!(json!(input), json!(shadow));
         assert_eq!(input.observations(), 6);
         let state = json!(input);
         // S1-B run_check retains structured check metadata and scrubbed output_tail.

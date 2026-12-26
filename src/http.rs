@@ -1325,6 +1325,7 @@ async fn witness_diagnose(
     let count = input.observations();
     let shadow_ctx = if kind == "acceptance" {
         Some(crate::goals::ShadowContext::capture(
+            &lock(&inner.goals),
             &inner.session_id,
             &inner.agent_id,
             &input,
@@ -2961,7 +2962,7 @@ fn check_scoped_control(
 async fn witness_contracts(
     app: ProxyApp,
     headers: HeaderMap,
-    Json(req): Json<crate::goals::ContractRequest>,
+    body: Result<Json<crate::goals::ContractRequest>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
@@ -2978,6 +2979,13 @@ async fn witness_contracts(
         )
             .into_response();
     }
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
+            return (StatusCode::BAD_REQUEST, "invalid contract fields").into_response()
+        }
+        Err(err) => return err.into_response(),
+    };
     let mut store = lock(&app.inner.goals);
     match store.upsert_explicit_contract(&app.inner.session_id, req) {
         Ok(resp) => Json(resp).into_response(),

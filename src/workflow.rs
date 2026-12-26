@@ -614,8 +614,12 @@ pub fn note_check_post(
         && (class.test_runner.is_none() || meta.zero_tests == Some(false))
         && effective_eligible
         && matches!(
-            class.verification_scope,
-            "full" | "compile_only" | "format" | "lint" | "diff"
+            class.scope(),
+            witness_core::VerificationScope::Full
+                | witness_core::VerificationScope::CompileOnly
+                | witness_core::VerificationScope::Format
+                | witness_core::VerificationScope::Lint
+                | witness_core::VerificationScope::Diff
         )
         && meta.check_scope != Some("filtered")
         && !out_of_order

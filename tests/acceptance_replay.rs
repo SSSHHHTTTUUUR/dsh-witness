@@ -259,6 +259,17 @@ fn adversarial_negative_replays_fail_closed() {
         .iter()
         .any(|u| u.reason == UnresolvedReason::ZeroTests));
 
+    // A missing summary also sets the legacy zero flag but has no parsed count.
+    let mut missing_summary = zero.clone_fixture();
+    let check = &mut missing_summary.wire_evidence.last_mut().unwrap()["check"];
+    check["test_outcome"] = "unknown".into();
+    let v_missing = eval_fixture(&missing_summary);
+    assert_eq!(v_missing.status, AcceptanceStatus::Incomplete);
+    assert_eq!(
+        v_missing.unresolved[0].reason,
+        UnresolvedReason::UnknownOutcome
+    );
+
     // 3. Filtered test run against full obligation -> Incomplete.
     let mut filtered = base_s3.clone_fixture();
     for item in &mut filtered.wire_evidence {
@@ -317,11 +328,23 @@ fn adversarial_negative_replays_fail_closed() {
     let mut override_fail = base_s3.clone_fixture();
     for item in &mut override_fail.wire_evidence {
         if item["check"]["check_id"] == "check-s3b-t1-3" {
+            item["status"] = "failed".into();
+            item["ok"] = false.into();
             item["check"]["exit_code"] = Value::from(101);
         }
     }
     override_fail.reviews.push(ReviewRecord {
         obligation_id: "s3-post-test".into(),
+        contract_revision: override_fail.contract.revision,
+        claim_digest: witness_core::claim_digest(
+            &override_fail
+                .contract
+                .obligations
+                .iter()
+                .find(|o| o.id.as_str() == "s3-post-test")
+                .unwrap()
+                .kind,
+        ),
         task_id: override_fail.contract.task_id.clone(),
         session_id: override_fail.contract.session_id.clone(),
         reviewer_kind: ReviewerKind::Jev,
@@ -336,6 +359,18 @@ fn adversarial_negative_replays_fail_closed() {
         .contradictions
         .iter()
         .any(|c| c.kind == ConflictKind::ReviewPassOverFailedCheck));
+
+    let mut stale_pass = override_fail.clone_fixture();
+    stale_pass.reviews.last_mut().unwrap().contract_revision = 0;
+    let failed = eval_fixture(&stale_pass);
+    assert_eq!(failed.status, AcceptanceStatus::Rejected);
+    assert!(failed.contradictions.is_empty());
+    stale_pass
+        .wire_evidence
+        .retain(|e| e["check"]["check_id"] != "check-s3b-t1-3");
+    let missing = eval_fixture(&stale_pass);
+    assert_eq!(missing.status, AcceptanceStatus::Incomplete);
+    assert!(missing.contradictions.is_empty());
 
     // 8. Stale ReviewRecord(Pass) from rev 0 after edit at rev 1 -> Incomplete.
     let mut stale_rev = base_s3.clone_fixture();
@@ -473,4 +508,115 @@ impl FixtureClone for ReplayFixture {
             assumptions: self.assumptions.clone(),
         }
     }
+}
+
+#[test]
+fn structural_matchers_and_log_facts_select_one_run() {
+    use witness_core::{CheckMatcher, ObligationKind};
+    let mut f = load_fixture(include_str!("fixtures/acceptance-replay/s1b.json"));
+    f.contract.obligations.truncate(1);
+    for package in ["a", "b"] {
+        let mut goal = f.contract.obligations[0].clone();
+        goal.id = package.into();
+        let ObligationKind::CheckPass { matcher, .. } = &mut goal.kind else {
+            panic!()
+        };
+        *matcher = Some(CheckMatcher {
+            package: Some(package.into()),
+            required_args: vec!["--locked".into()],
+            ..Default::default()
+        });
+        f.contract.obligations.push(goal);
+    }
+    f.contract.obligations.remove(0);
+    f.wire_evidence[0]["check"]["invocation"] =
+        serde_json::json!({"package":"a","args":["test","--locked","-p","a","--","--nocapture"]});
+    let v = eval_fixture(&f);
+    assert_eq!(v.status, AcceptanceStatus::Incomplete);
+    assert_eq!(v.satisfied[0].obligation_id.as_str(), "a");
+    assert_eq!(v.unresolved[0].obligation_id.as_str(), "b");
+    let mut second = f.wire_evidence[0].clone();
+    second["id"] = "second".into();
+    second["check"]["check_id"] = "run-b".into();
+    second["check"]["invocation"] =
+        serde_json::json!({"package":"b","args":["test","--locked","-p","b"]});
+    f.wire_evidence.push(second);
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Accepted);
+
+    let mut f = load_fixture(include_str!("fixtures/acceptance-replay/s2b.json"));
+    let mut mismatched_log = f.clone_fixture();
+    mismatched_log.wire_evidence[1]["scope"]["target"] = "different".into();
+    assert_eq!(
+        eval_fixture(&mismatched_log).status,
+        AcceptanceStatus::Incomplete
+    );
+    let ObligationKind::CheckExpectFail { matcher, .. } = &mut f.contract.obligations[0].kind
+    else {
+        panic!()
+    };
+    *matcher = Some(CheckMatcher {
+        spec_id: Some("wanted".into()),
+        ..Default::default()
+    });
+    let mut wanted = f.wire_evidence[0].clone();
+    wanted["id"] = "wanted".into();
+    wanted["check"]["check_id"] = "wanted".into();
+    wanted["check"]["invocation"] = serde_json::json!({"spec_id":"wanted"});
+    f.wire_evidence.push(wanted);
+    f.wire_evidence[0]["output_tail"] = "E_S2_8412".into();
+    let v = eval_fixture(&f);
+    assert_eq!(v.status, AcceptanceStatus::Incomplete);
+    assert_eq!(v.unresolved[0].obligation_id.as_str(), "s2-fail-code");
+    f.wire_evidence[2]["output_tail"] = "E_S2_8412".into();
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Accepted);
+}
+
+#[test]
+fn amended_reviews_and_incomplete_workspace_fail_closed() {
+    let base = load_fixture(include_str!("fixtures/acceptance-replay/s3b_t1.json"));
+    for change_claim in [false, true] {
+        let mut f = base.clone_fixture();
+        if change_claim {
+            f.contract.obligations.last_mut().unwrap().kind =
+                witness_core::ObligationKind::SemanticReview {
+                    claim: "different claim".into(),
+                };
+        } else {
+            f.contract.revision += 1;
+        }
+        let v = eval_fixture(&f);
+        assert_eq!(v.status, AcceptanceStatus::Incomplete);
+        assert_eq!(v.unresolved[0].reason, UnresolvedReason::ReviewStale);
+    }
+    let mut f = base;
+    let edit = f
+        .wire_evidence
+        .iter_mut()
+        .find(|e| e.get("changed_files").is_some())
+        .unwrap();
+    edit["excerpt"] = "+#[allow(clippy::all)]".into();
+    let mut superseded = edit.clone();
+    superseded["id"] = "old-edit".into();
+    superseded["revision"] = "0".into();
+    superseded["changed_files"] = serde_json::json!(["old.rs"]);
+    f.wire_evidence.push(superseded);
+    f.workspace.diff_excerpts[0].excerpt="--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1 @@\n-#[allow(clippy::all)]\n #[allow(clippy::all)]\n+ok".into();
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Accepted);
+    f.workspace.diff_excerpts[0]
+        .excerpt
+        .push_str("\n+#[allow(clippy::all)]");
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Rejected);
+    f.workspace.diff_excerpts[0].excerpt = "+++ b/#[allow
+@@ -1 +1 @@
++++ #[allow(clippy::all)]"
+        .into();
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Rejected);
+    f.workspace.diff_scan_complete = false;
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Incomplete);
+    f.workspace.diff_scan_complete = true;
+    f.workspace.changed_files_complete = false;
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Incomplete);
+    let mut f = load_fixture(include_str!("fixtures/acceptance-replay/s2b.json"));
+    f.workspace.changed_files_complete = false;
+    assert_eq!(eval_fixture(&f).status, AcceptanceStatus::Incomplete);
 }

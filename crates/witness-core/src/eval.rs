@@ -1,11 +1,12 @@
 //! Canonicalization and pure obligation evaluation for the acceptance kernel.
 
 use crate::model::{
-    merge_freshness, merge_phase, norm_token, scope_ids_match, AcceptanceStatus, AcceptanceVerdict,
-    Assumption, AssumptionStatus, CheckRecord, Conflict, ConflictKind, Contract, EvidencePhase,
-    EvidenceStore, Freshness, GoalId, LogReadRecord, Obligation, ObligationKind, Phase,
-    ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict, SatisfiedGoal,
-    UnresolvedGoal, UnresolvedReason, VerificationScope, WorkspaceSnapshot,
+    claim_digest, merge_freshness, merge_phase, norm_token, scope_ids_match, validate_contract,
+    AcceptanceStatus, AcceptanceVerdict, Assumption, AssumptionStatus, CheckInvocation,
+    CheckRecord, Conflict, ConflictKind, Contract, EvidencePhase, EvidenceStore, Freshness, GoalId,
+    LogReadRecord, Obligation, ObligationKind, Phase, ProofStatus, ReportStatus, RequiredScope,
+    ReviewRecord, ReviewVerdict, SatisfiedGoal, TestOutcome, UnresolvedGoal, UnresolvedReason,
+    VerificationScope, WorkspaceSnapshot,
 };
 use crate::workspace::{
     canonical_edits, evaluate_diff_scope, evaluate_no_mutation, workspace_mutated,
@@ -78,7 +79,8 @@ fn canonical_checks(
         exit_code: Option<i32>,
         signal: Option<&'a str>,
         proof_eligible: bool,
-        zero_tests: Option<bool>,
+        test_outcome: TestOutcome,
+        invocation: &'a CheckInvocation,
         freshness: Freshness,
         phase: EvidencePhase,
         verifier_kind: &'a str,
@@ -100,7 +102,8 @@ fn canonical_checks(
             exit_code: r.exit_code,
             signal: r.signal.as_deref(),
             proof_eligible: r.proof_eligible,
-            zero_tests: r.zero_tests,
+            test_outcome: r.test_outcome,
+            invocation: &r.invocation,
             freshness: r.freshness,
             phase: r.phase,
             verifier_kind: r.verifier_kind.as_str(),
@@ -146,7 +149,8 @@ fn canonical_checks(
         if let Some(existing) = by_key.get_mut(&key) {
             let material_diff = existing.record.exit_code != rec.exit_code
                 || existing.record.signal != rec.signal
-                || existing.record.zero_tests != rec.zero_tests
+                || existing.record.invocation != rec.invocation
+                || existing.record.test_outcome != rec.test_outcome
                 || norm_token(&existing.record.verifier_kind) != norm_token(&rec.verifier_kind)
                 || existing.record.verification_scope != rec.verification_scope
                 || existing.record.start_revision != rec.start_revision
@@ -371,7 +375,8 @@ fn conflicted_replay_for_obligation(
         if !c.conflicted_replay {
             continue;
         }
-        if norm_token(&c.record.verifier_kind) != want_kind {
+        if !obligation.matches_check(&c.record) || norm_token(&c.record.verifier_kind) != want_kind
+        {
             continue;
         }
         if !scope_match(c.record.verification_scope) {
@@ -433,7 +438,8 @@ fn evaluate_check_pass(
     let mut conflicts = Vec::new();
 
     for c in checks {
-        if norm_token(&c.record.verifier_kind) != want_kind {
+        if !obligation.matches_check(&c.record) || norm_token(&c.record.verifier_kind) != want_kind
+        {
             continue;
         }
         if !c.record.verification_scope.satisfies(required_scope) {
@@ -449,7 +455,8 @@ fn evaluate_check_pass(
 
     if admissible.is_empty() {
         let foreign_match = foreign.iter().any(|rec| {
-            norm_token(&rec.verifier_kind) == want_kind
+            obligation.matches_check(rec)
+                && norm_token(&rec.verifier_kind) == want_kind
                 && rec.verification_scope.satisfies(required_scope)
         });
         let (reason, detail) = if stale_seen {
@@ -492,11 +499,18 @@ fn evaluate_check_pass(
         }
         match r.exit_code {
             Some(0) => {
-                if r.zero_tests == Some(true) {
+                if r.test_outcome == TestOutcome::Zero {
                     last_bad = Some((c, UnresolvedReason::ZeroTests));
                     continue;
                 }
-                if r.zero_tests != Some(false) {
+                if matches!(
+                    obligation.kind,
+                    ObligationKind::CheckPass {
+                        require_non_zero_tests: true,
+                        ..
+                    }
+                ) && r.test_outcome != TestOutcome::NonZero
+                {
                     last_bad = Some((c, UnresolvedReason::UnknownOutcome));
                     continue;
                 }
@@ -518,11 +532,11 @@ fn evaluate_check_pass(
                 obligation_id: obligation.id.clone(),
                 blocking: obligation.blocking,
                 detail: format!(
-                    "check_id={} produced {:?} (exit={:?}, zero_tests={:?}, signal={:?}, cleanup_incomplete={}, proof_eligible={}) after passing check_id={}",
+                    "check_id={} produced {:?} (exit={:?}, test_outcome={:?}, signal={:?}, cleanup_incomplete={}, proof_eligible={}) after passing check_id={}",
                     bad.record.check_id,
                     bad_reason,
                     bad.record.exit_code,
-                    bad.record.zero_tests,
+                    bad.record.test_outcome,
                     bad.record.signal,
                     bad.record.cleanup_incomplete,
                     bad.record.proof_eligible,
@@ -563,10 +577,10 @@ fn evaluate_check_pass(
             obligation,
             bad_reason,
             format!(
-                "{want_kind} check {} did not pass (reason={bad_reason:?}, exit={:?}, zero_tests={:?}, signal={:?}, cleanup_incomplete={}, proof_eligible={})",
+                "{want_kind} check {} did not pass (reason={bad_reason:?}, exit={:?}, test_outcome={:?}, signal={:?}, cleanup_incomplete={}, proof_eligible={})",
                 bad.record.check_id,
                 bad.record.exit_code,
-                bad.record.zero_tests,
+                bad.record.test_outcome,
                 bad.record.signal,
                 bad.record.cleanup_incomplete,
                 bad.record.proof_eligible
@@ -619,7 +633,8 @@ fn evaluate_check_expect_fail(
     let mut stale_seen = false;
     let mut unknown_seen = false;
     for c in checks {
-        if norm_token(&c.record.verifier_kind) != want_kind {
+        if !obligation.matches_check(&c.record) || norm_token(&c.record.verifier_kind) != want_kind
+        {
             continue;
         }
         if !c.record.verification_scope.is_proof_scope() {
@@ -633,7 +648,9 @@ fn evaluate_check_expect_fail(
     }
     if admissible.is_empty() {
         let foreign_match = foreign.iter().any(|rec| {
-            norm_token(&rec.verifier_kind) == want_kind && rec.verification_scope.is_proof_scope()
+            obligation.matches_check(rec)
+                && norm_token(&rec.verifier_kind) == want_kind
+                && rec.verification_scope.is_proof_scope()
         });
         let reason = if stale_seen {
             UnresolvedReason::StaleEvidence
@@ -754,6 +771,7 @@ fn evaluate_log_fact(
     obligation: &Obligation,
     needle: &str,
     require_in_report: bool,
+    source: Option<&SatisfiedGoal>,
     ctx: &LogEvalCtx<'_>,
 ) -> EvalOutcome {
     let LogEvalCtx {
@@ -772,9 +790,18 @@ fn evaluate_log_fact(
         );
     }
 
+    let bound = |c: &CanonicalCheck| {
+        source.is_none_or(|goal| {
+            !c.record.check_id.trim().is_empty()
+                && goal
+                    .evidence_ids
+                    .iter()
+                    .any(|id| c.evidence_ids.contains(id))
+        })
+    };
     let checks_by_id: BTreeMap<&str, &CanonicalCheck> = checks
         .iter()
-        .filter(|c| !c.record.check_id.trim().is_empty())
+        .filter(|c| bound(c) && !c.record.check_id.trim().is_empty())
         .map(|c| (c.record.check_id.trim(), c))
         .collect();
 
@@ -836,7 +863,8 @@ fn evaluate_log_fact(
 
     if matched_ids.is_empty() {
         for c in checks {
-            if c.conflicted_replay
+            if !bound(c)
+                || c.conflicted_replay
                 || !c.record.proof_eligible
                 || !c.record.verification_scope.is_proof_scope()
                 || !check_authorization_ok(&c.record)
@@ -887,6 +915,38 @@ fn evaluate_log_fact(
     )
 }
 
+fn current_review(
+    r: &ReviewRecord,
+    contract: &Contract,
+    obligation: &Obligation,
+    workspace: &WorkspaceSnapshot,
+    mutated: bool,
+) -> bool {
+    let phase_ok = |evaluated_revision: u64| -> bool {
+        match obligation.phase {
+            Phase::Baseline | Phase::PreEdit => {
+                if evaluated_revision > workspace.current_revision {
+                    return false;
+                }
+                if let Some(first_mut) = workspace.first_mutation_revision {
+                    evaluated_revision < first_mut
+                } else {
+                    !mutated && evaluated_revision == 0
+                }
+            }
+            Phase::PostEdit => {
+                (mutated || workspace.current_revision > 0)
+                    && evaluated_revision == workspace.current_revision
+            }
+            Phase::Any => evaluated_revision == workspace.current_revision,
+        }
+    };
+
+    phase_ok(r.evaluated_revision)
+        && r.contract_revision == contract.revision
+        && r.claim_digest == claim_digest(&obligation.kind)
+}
+
 fn evaluate_semantic_review(
     contract: &Contract,
     obligation: &Obligation,
@@ -915,29 +975,9 @@ fn evaluate_semantic_review(
         );
     }
 
-    let phase_ok = |evaluated_revision: u64| -> bool {
-        match obligation.phase {
-            Phase::Baseline | Phase::PreEdit => {
-                if evaluated_revision > workspace.current_revision {
-                    return false;
-                }
-                if let Some(first_mut) = workspace.first_mutation_revision {
-                    evaluated_revision < first_mut
-                } else {
-                    !mutated && evaluated_revision == 0
-                }
-            }
-            Phase::PostEdit => {
-                (mutated || workspace.current_revision > 0)
-                    && evaluated_revision == workspace.current_revision
-            }
-            Phase::Any => evaluated_revision == workspace.current_revision,
-        }
-    };
-
     let mut current: Vec<&ReviewRecord> = matching
         .into_iter()
-        .filter(|r| phase_ok(r.evaluated_revision))
+        .filter(|r| current_review(r, contract, obligation, workspace, mutated))
         .collect();
     if current.is_empty() {
         return EvalOutcome::err(
@@ -1100,6 +1140,22 @@ pub fn evaluate(
     workspace: &WorkspaceSnapshot,
     reviews: &[ReviewRecord],
 ) -> AcceptanceVerdict {
+    if let Err(detail) = validate_contract(&contract.obligations, &evidence.assumptions) {
+        return AcceptanceVerdict {
+            status: AcceptanceStatus::Rejected,
+            proof_status: ProofStatus::Rejected,
+            report_status: ReportStatus::NotApplicable,
+            satisfied: vec![],
+            contradictions: vec![],
+            assumptions: canonical_assumptions(&evidence.assumptions),
+            unresolved: vec![UnresolvedGoal {
+                obligation_id: contract.contract_id.clone().into(),
+                blocking: true,
+                reason: UnresolvedReason::PolicyViolation,
+                detail: detail.into(),
+            }],
+        };
+    }
     let (checks, foreign_checks) = canonical_checks(contract, &evidence.checks);
     let (log_reads, foreign_logs) = canonical_log_reads(contract, &evidence.log_reads);
     let edits = canonical_edits(contract, &evidence.edit_summaries);
@@ -1109,16 +1165,9 @@ pub fn evaluate(
     let contract_ids_valid =
         !contract.task_id.trim().is_empty() && !contract.session_id.trim().is_empty();
     let mut obligations: Vec<&Obligation> = contract.obligations.iter().collect();
-    obligations.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut seen_goal_ids = BTreeSet::new();
-    let mut duplicate_goal_ids = BTreeSet::new();
-    for o in &obligations {
-        if !seen_goal_ids.insert(o.id.clone()) {
-            duplicate_goal_ids.insert(o.id.clone());
-        }
-    }
-
-    let mut satisfied = Vec::new();
+    // Resolve parent checks before dependent log facts, regardless of goal order.
+    obligations.sort_by_key(|o| (matches!(o.kind, ObligationKind::LogFact { .. }), &o.id));
+    let mut satisfied: Vec<SatisfiedGoal> = Vec::new();
     let mut unresolved = Vec::new();
     let mut contradictions = Vec::new();
     let mut report_consistent = 0usize;
@@ -1152,15 +1201,6 @@ pub fn evaluate(
             });
             continue;
         }
-        if duplicate_goal_ids.contains(&obligation.id) {
-            unresolved.push(UnresolvedGoal {
-                obligation_id: obligation.id.clone(),
-                blocking: true,
-                reason: UnresolvedReason::PolicyViolation,
-                detail: "duplicate obligation id in contract".into(),
-            });
-            continue;
-        }
         let outcome = match &obligation.kind {
             ObligationKind::CheckPass {
                 verifier_kind,
@@ -1170,6 +1210,7 @@ pub fn evaluate(
             ObligationKind::CheckExpectFail {
                 verifier_kind,
                 expected_exit_codes,
+                ..
             } => evaluate_check_expect_fail(
                 obligation,
                 verifier_kind,
@@ -1192,7 +1233,21 @@ pub fn evaluate(
             ObligationKind::LogFact {
                 needle,
                 require_in_report,
-            } => evaluate_log_fact(obligation, needle, *require_in_report, &log_ctx),
+                source_goal_id,
+            } => {
+                let source = source_goal_id
+                    .as_ref()
+                    .and_then(|id| satisfied.iter().find(|g| &g.obligation_id == id));
+                if source_goal_id.is_some() && source.is_none() {
+                    EvalOutcome::err(
+                        obligation,
+                        UnresolvedReason::MissingEvidence,
+                        "source check not satisfied".into(),
+                    )
+                } else {
+                    evaluate_log_fact(obligation, needle, *require_in_report, source, &log_ctx)
+                }
+            }
             ObligationKind::SemanticReview { .. } => {
                 evaluate_semantic_review(contract, obligation, reviews, workspace, mutated)
             }
@@ -1216,15 +1271,17 @@ pub fn evaluate(
                     scope_ids_match(contract, &r.task_id, &r.session_id)
                         && r.obligation_id == obligation.id
                         && r.verdict == ReviewVerdict::Pass
+                        && r.blockers.iter().all(|b| b.trim().is_empty())
+                        && current_review(r, contract, obligation, workspace, mutated)
                 });
-                if review_claims_pass {
-                    let kind = if unres.reason == UnresolvedReason::StaleEvidence {
-                        ConflictKind::ReviewPassOverStaleCheck
-                    } else {
-                        ConflictKind::ReviewPassOverFailedCheck
-                    };
+                if review_claims_pass
+                    && matches!(
+                        unres.reason,
+                        UnresolvedReason::CheckFailed | UnresolvedReason::PolicyViolation
+                    )
+                {
                     contradictions.push(Conflict {
-                        kind,
+                        kind: ConflictKind::ReviewPassOverFailedCheck,
                         obligation_id: obligation.id.clone(),
                         blocking: obligation.blocking,
                         detail: format!(

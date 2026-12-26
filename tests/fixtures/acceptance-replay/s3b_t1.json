@@ -164,6 +164,7 @@
       "check": {
         "check_id": "check-s3b-t1-3",
         "verifier_kind": "test",
+        "test_outcome": "non_zero",
         "verification_scope": "full",
         "proof_eligible": true,
         "exit_code": 0,
@@ -180,6 +181,8 @@
     }
   ],
   "workspace": {
+    "changed_files_complete": true,
+    "diff_scan_complete": true,
     "current_revision": 1,
     "first_mutation_revision": 1,
     "has_git": false,
@@ -205,6 +208,8 @@
       "obligation_id": "s3-public-api",
       "task_id": "task-s3b-t1",
       "session_id": "session-4252a771-afbc-42ff-b6f0-d547545b5613",
+      "contract_revision": 1,
+      "claim_digest": "fnv1a128:e9443ebf5955ab014c05591852ba0f50",
       "reviewer_kind": "jev",
       "evaluated_revision": 1,
       "verdict": "pass",

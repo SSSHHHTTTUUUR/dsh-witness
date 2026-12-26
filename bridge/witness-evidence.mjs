@@ -1712,6 +1712,22 @@ function wireCheckMetadata(check, scrub) {
   str("signal", WIRE_LIMITS.checkTokenBytes);
   str("freshness", WIRE_LIMITS.checkTokenBytes);
   if (typeof check.zero_tests === "boolean") out.zero_tests = check.zero_tests;
+  str("test_outcome", WIRE_LIMITS.checkTokenBytes);
+  const invocation = check.invocation;
+  if (invocation && Array.isArray(invocation.args) && invocation.args.length <= 128) {
+    const fields = ["spec_id", "package", "target", "cwd_rel"];
+    const metadata = { args: invocation.args };
+    for (const key of fields) {
+      if (typeof invocation[key] === "string") metadata[key] = invocation[key];
+    }
+    // Never truncate selectors or turn redacted arguments into a different match.
+    const values = [...metadata.args, ...fields.map(key => metadata[key] ?? "")];
+    const sensitive = /(?:api[_-]?key|token|password|passwd|secret|authorization|cookie)\b/i;
+    if (values.every(v => typeof v === "string" && !sensitive.test(v) && Buffer.byteLength(v) <= 512 && scrub(v) === v) &&
+        scrub(values.join(" ")) === values.join(" ") && Buffer.byteLength(JSON.stringify(metadata)) <= 4096) {
+      out.invocation = metadata;
+    }
+  }
   str("log_status", WIRE_LIMITS.checkTokenBytes);
   nonNegInt("check_seq");
   nonNegInt("start_revision");

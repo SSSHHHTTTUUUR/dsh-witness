@@ -984,3 +984,15 @@ test("review regression: lone read_check_log stays insufficient_evidence and com
   assert.doesNotMatch(anchorText, /TAIL_ONLY_MARKER_9911/);
   assert.doesNotMatch(anchorText, /LOG_ONLY_MARKER_8822|read_check_log/);
 });
+
+test("shadow selectors are disposable and cannot displace legacy proof", () => {
+  const legacy = { evidence: [{ id: "c", check: { check_id: "c" }, output_tail: "marker" }] };
+  const body = structuredClone(legacy);
+  Object.assign(body.evidence[0].check, { invocation: { args: ["test"] }, test_outcome: "non_zero" });
+  enforceBodyByteCap(body, 1, Buffer.byteLength(JSON.stringify(legacy)));
+  assert.deepEqual(body, legacy);
+  const [entry] = wireEvidence([{ id: "c", tool: "run_check", text: "test", check: {
+    check_id: "c", invocation: { args: ["MY_TOKEN=example"] },
+  } }]);
+  assert.equal(entry.check.invocation, undefined);
+});

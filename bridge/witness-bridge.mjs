@@ -36,7 +36,7 @@ import {
 } from "./witness-evidence.mjs";
 import { createProgressDetector } from "./witness-progress.mjs";
 import { createCheckRuntime } from "./witness-check.mjs";
-import { classifyCheckInvocation, createTestOutcomeTracker } from "./witness-verifier.mjs";
+import { checkInvocationMetadata, classifyCheckInvocation, createTestOutcomeTracker, shadowTestOutcome } from "./witness-verifier.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -5262,6 +5262,14 @@ export function enforceBodyByteCap(body, keepCount = 0, maxBytes = WIRE_LIMITS.m
   if (!body || !Array.isArray(body.evidence)) return body;
   const fits = () => Buffer.byteLength(JSON.stringify(body)) <= maxBytes;
   if (fits()) return body;
+  // Shadow metadata must never displace legacy evidence.
+  for (const entry of body.evidence) {
+    if (entry?.check) {
+      delete entry.check.invocation;
+      delete entry.check.test_outcome;
+    }
+  }
+  if (fits()) return body;
   const shedFields = (start, end, fields) => {
     for (const field of fields) {
       for (let i = end - 1; i >= start; i -= 1) {
@@ -6034,6 +6042,8 @@ function taskDiagnostics(registration) {
       agent_id: task.headers?.["x-witness-agent"] || "",
       verifier_kind: classification.verifier_kind || value.verifier_kind || "unknown",
       normalized_invocation: normalizedInvocation,
+      invocation: checkInvocationMetadata(invocation, workspaceOf()),
+      test_outcome: shadowTestOutcome(classification, value),
       workdir: typeof value.workdir === "string" && value.workdir
         ? value.workdir : invocation.workdir,
       verification_scope: effectiveScope,

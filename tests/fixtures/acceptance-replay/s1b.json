@@ -28,6 +28,7 @@
         "phase": "any",
         "kind": {
           "type": "log_fact",
+          "source_goal_id": "s1-tests-pass",
           "needle": "OK_S1_7391",
           "require_in_report": true
         }
@@ -71,6 +72,7 @@
       "check": {
         "check_id": "check-s1b-1",
         "verifier_kind": "test",
+        "test_outcome": "non_zero",
         "verification_scope": "filtered",
         "proof_eligible": true,
         "exit_code": 0,
@@ -108,6 +110,8 @@
     }
   ],
   "workspace": {
+    "changed_files_complete": true,
+    "diff_scan_complete": true,
     "current_revision": 0,
     "first_mutation_revision": null,
     "has_git": false,

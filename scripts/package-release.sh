@@ -79,13 +79,9 @@ install -m 0600 config.example.toml "$assets/witness.toml.example"
 install -m 0755 "$stage/install.sh" "$assets/install.sh"
 
 (
-    cd "$assets"
-    sha256sum \
-        "witness-proxy-v${version}-linux-x86_64" \
-        "dsh-witness-v${version}" \
-        witness-bridge.mjs witness-evidence.mjs witness-progress.mjs witness-verifier.mjs witness-check.mjs revision \
-        witness.toml.example install.sh > SHA256SUMS
-    sha256sum "../$name.tar.gz" | sed "s#$(dirname "../$name.tar.gz")/##" >> SHA256SUMS
+    cd target/release
+    sha256sum "$name.tar.gz" > assets/SHA256SUMS
+    sha256sum -c assets/SHA256SUMS
 )
 chmod 0644 "$assets/SHA256SUMS"
 

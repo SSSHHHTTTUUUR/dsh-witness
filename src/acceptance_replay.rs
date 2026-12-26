@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use witness_core::{
     Assumption, CheckRecord, EditSummaryRecord, EvidencePhase, EvidenceStore, Freshness,
-    LogReadRecord, UnstructuredRecord, VerificationScope,
+    LogReadRecord, TestOutcome, UnstructuredRecord, VerificationScope,
 };
 
 fn is_edit_tool(tool_lower: &str) -> bool {
@@ -175,7 +175,12 @@ pub(crate) fn evidence_store_from_diagnostics(
                     Some("stale") => true,
                     _ => false,
                 };
+                // Legacy runners also set zero_tests for truncated or missing
+                // summaries. Preserve explicit Unknown and deny pass credit.
+                let missing_summary = check.zero_tests == Some(true)
+                    && check.test_outcome == Some(TestOutcome::Unknown);
                 let proof_eligible = check.proof_eligible == Some(true)
+                    && !missing_summary
                     && !scope_mutation
                     && status_admissible
                     && authorization
@@ -200,7 +205,22 @@ pub(crate) fn evidence_store_from_diagnostics(
                     exit_code: check.exit_code,
                     signal: check.signal.clone(),
                     freshness,
-                    zero_tests: check.zero_tests,
+                    invocation: check.invocation.clone(),
+                    test_outcome: match (check.zero_tests, check.test_outcome) {
+                        (_, Some(TestOutcome::Unknown)) => TestOutcome::Unknown,
+                        (Some(true), _) | (_, Some(TestOutcome::Zero)) => TestOutcome::Zero,
+                        (Some(false), Some(TestOutcome::NonZero))
+                            if check.verifier_kind.as_deref() == Some("test")
+                                && matches!(
+                                    check.verification_scope.as_deref(),
+                                    Some("full" | "filtered")
+                                ) =>
+                        {
+                            TestOutcome::NonZero
+                        }
+                        (_, Some(TestOutcome::NotApplicable)) => TestOutcome::NotApplicable,
+                        _ => TestOutcome::Unknown,
+                    },
                     phase,
                     start_revision: check.start_revision,
                     end_revision: check.end_revision,
@@ -223,23 +243,22 @@ pub(crate) fn evidence_store_from_diagnostics(
             continue;
         }
 
-        if tool_lower == "read_check_log" || scope_kind == Some("check_log_read") {
+        if tool_lower == "read_check_log" {
             let log_ok =
                 log_status_admissible(entry.check.as_ref().and_then(|c| c.log_status.as_deref()));
+            let target = entry
+                .scope
+                .as_ref()
+                .and_then(|v| v.get("target"))
+                .and_then(Value::as_str);
             let check_id = entry
                 .check
                 .as_ref()
-                .and_then(|c| c.check_id.clone())
-                .or_else(|| {
-                    entry
-                        .scope
-                        .as_ref()
-                        .and_then(|v| v.get("target"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
+                .and_then(|c| c.check_id.as_deref())
+                .or(target)
                 .unwrap_or_default();
-            let freshness = if !log_ok || scope_mutation {
+            let freshness = if !log_ok || scope_mutation || target.is_some_and(|id| id != check_id)
+            {
                 Freshness::Unknown
             } else {
                 log_read_freshness(entry)
@@ -247,7 +266,7 @@ pub(crate) fn evidence_store_from_diagnostics(
             let revision = parse_revision(entry.revision.as_deref());
             store.log_reads.push(LogReadRecord {
                 evidence_id: entry.id.clone(),
-                check_id,
+                check_id: check_id.to_string(),
                 task_id: task_id.to_string(),
                 session_id: session_id.to_string(),
                 excerpt: entry.excerpt.clone().unwrap_or_default(),

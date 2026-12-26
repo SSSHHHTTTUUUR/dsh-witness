@@ -29,6 +29,7 @@
         "phase": "any",
         "kind": {
           "type": "log_fact",
+          "source_goal_id": "s2-expect-fail",
           "needle": "E_S2_8412",
           "require_in_report": true
         }
@@ -73,6 +74,7 @@
       "check": {
         "check_id": "check-s2b-1",
         "verifier_kind": "test",
+        "test_outcome": "non_zero",
         "verification_scope": "filtered",
         "proof_eligible": true,
         "exit_code": 1,
@@ -110,6 +112,8 @@
     }
   ],
   "workspace": {
+    "changed_files_complete": true,
+    "diff_scan_complete": true,
     "current_revision": 0,
     "first_mutation_revision": null,
     "has_git": false,

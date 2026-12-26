@@ -83,8 +83,11 @@ pub enum VerificationScope {
     Filtered,
     Lint,
     Build,
+    Format,
+    Diff,
     Compile,
     Typecheck,
+    CompileOnly,
     NonProof,
     Unknown,
 }
@@ -96,6 +99,9 @@ impl VerificationScope {
             "filtered" => Self::Filtered,
             "lint" => Self::Lint,
             "build" => Self::Build,
+            "compile_only" => Self::CompileOnly,
+            "format" => Self::Format,
+            "diff" => Self::Diff,
             "compile" => Self::Compile,
             "typecheck" => Self::Typecheck,
             "non_proof" => Self::NonProof,
@@ -116,7 +122,9 @@ impl VerificationScope {
             RequiredScope::Filtered => matches!(self, Self::Filtered | Self::Full),
             RequiredScope::Lint => self == Self::Lint,
             RequiredScope::Build => self == Self::Build,
-            RequiredScope::Compile => self == Self::Compile,
+            RequiredScope::Compile => matches!(self, Self::Compile | Self::CompileOnly),
+            RequiredScope::Format => self == Self::Format,
+            RequiredScope::Diff => self == Self::Diff,
             RequiredScope::Typecheck => self == Self::Typecheck,
             RequiredScope::Any => true,
         }
@@ -130,6 +138,8 @@ pub enum RequiredScope {
     Filtered,
     Lint,
     Build,
+    Format,
+    Diff,
     Compile,
     Typecheck,
     Any,
@@ -138,16 +148,17 @@ pub enum RequiredScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObligationKind {
-    /// Fail-closed check pass gate. Consistent with Stage 1 wire rules,
-    /// `zero_tests` must always be `Some(false)` for proof-eligible passes
-    /// regardless of `require_non_zero_tests` (retained for contract clarity).
     CheckPass {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matcher: Option<CheckMatcher>,
         verifier_kind: String,
         required_scope: RequiredScope,
         #[serde(default)]
         require_non_zero_tests: bool,
     },
     CheckExpectFail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matcher: Option<CheckMatcher>,
         verifier_kind: String,
         #[serde(default)]
         expected_exit_codes: Option<Vec<i32>>,
@@ -160,6 +171,8 @@ pub enum ObligationKind {
         forbidden_diff_patterns: Vec<String>,
     },
     LogFact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_goal_id: Option<GoalId>,
         needle: String,
         #[serde(default)]
         require_in_report: bool,
@@ -178,7 +191,6 @@ pub enum ObligationKind {
 pub struct Obligation {
     pub id: GoalId,
     pub origin: ObligationOrigin,
-    #[serde(default)]
     pub blocking: bool,
     pub phase: Phase,
     pub kind: ObligationKind,
@@ -251,7 +263,9 @@ pub struct CheckRecord {
     pub signal: Option<String>,
     pub freshness: Freshness,
     #[serde(default)]
-    pub zero_tests: Option<bool>,
+    pub test_outcome: TestOutcome,
+    #[serde(default)]
+    pub invocation: CheckInvocation,
     pub phase: EvidencePhase,
     #[serde(default)]
     pub start_revision: Option<u64>,
@@ -353,6 +367,10 @@ pub struct FileDiffExcerpt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshot {
+    #[serde(default)]
+    pub changed_files_complete: bool,
+    #[serde(default)]
+    pub diff_scan_complete: bool,
     pub current_revision: u64,
     #[serde(default)]
     pub first_mutation_revision: Option<u64>,
@@ -388,6 +406,8 @@ pub struct ReviewRecord {
     pub obligation_id: GoalId,
     pub task_id: String,
     pub session_id: String,
+    pub contract_revision: u64,
+    pub claim_digest: String,
     pub reviewer_kind: ReviewerKind,
     pub evaluated_revision: u64,
     pub verdict: ReviewVerdict,
@@ -527,4 +547,158 @@ pub(crate) fn merge_phase(a: EvidencePhase, b: EvidencePhase) -> EvidencePhase {
     } else {
         EvidencePhase::Current
     }
+}
+
+/// Deterministic 128-bit FNV-1a hex digest (no external crate, stable across versions).
+pub fn fnv1a128_hex(input: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in input {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b.wrapping_add(0x9e));
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a128:{h1:016x}{h2:016x}")
+}
+
+/// Stable identity of the reviewed claim or deterministic check specification.
+pub fn claim_digest(kind: &ObligationKind) -> String {
+    match kind {
+        ObligationKind::SemanticReview { claim } => fnv1a128_hex(claim.trim().as_bytes()),
+        _ => fnv1a128_hex(&serde_json::to_vec(kind).expect("serializable obligation kind")),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    NonZero,
+    Zero,
+    #[default]
+    Unknown,
+    NotApplicable,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckInvocation {
+    pub spec_id: Option<String>,
+    pub package: Option<String>,
+    pub target: Option<String>,
+    pub cwd_rel: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckMatcher {
+    pub spec_id: Option<String>,
+    pub package: Option<String>,
+    pub target: Option<String>,
+    pub cwd_rel: Option<String>,
+    #[serde(default)]
+    pub required_args: Vec<String>,
+}
+
+impl CheckMatcher {
+    fn matches(&self, run: &CheckInvocation) -> bool {
+        [
+            (&self.spec_id, &run.spec_id),
+            (&self.package, &run.package),
+            (&self.target, &run.target),
+            (&self.cwd_rel, &run.cwd_rel),
+        ]
+        .iter()
+        .all(|(want, got)| want.is_none() || want == got)
+            && self.required_args.iter().all(|arg| run.args.contains(arg))
+    }
+}
+
+impl Obligation {
+    pub(crate) fn matches_check(&self, check: &CheckRecord) -> bool {
+        match &self.kind {
+            ObligationKind::CheckPass { matcher, .. }
+            | ObligationKind::CheckExpectFail { matcher, .. } => matcher
+                .as_ref()
+                .is_none_or(|m| m.matches(&check.invocation)),
+            _ => false,
+        }
+    }
+}
+
+/// Shared admission rules for HTTP contracts and direct kernel callers.
+pub fn validate_contract(
+    obligations: &[Obligation],
+    assumptions: &[Assumption],
+) -> Result<(), &'static str> {
+    use ObligationKind::*;
+    let mut ids = std::collections::BTreeSet::new();
+    if !obligations
+        .iter()
+        .any(|o| o.blocking && !matches!(o.kind, ReportConsistency { .. }))
+    {
+        return Err("missing blocking engineering obligation");
+    }
+    for o in obligations {
+        if o.id.as_str().trim().is_empty() || !ids.insert(&o.id) {
+            return Err("empty or duplicate obligation id");
+        }
+        match &o.kind {
+            CheckPass {
+                verifier_kind,
+                matcher,
+                ..
+            }
+            | CheckExpectFail {
+                verifier_kind,
+                matcher,
+                ..
+            } => {
+                if verifier_kind.trim().is_empty() || norm_token(verifier_kind) == "unknown" {
+                    return Err("invalid verifier kind");
+                }
+                if let Some(m) = matcher {
+                    if m == &CheckMatcher::default()
+                        || [&m.spec_id, &m.package, &m.target, &m.cwd_rel]
+                            .into_iter()
+                            .flatten()
+                            .chain(&m.required_args)
+                            .any(|s| s.trim().is_empty())
+                    {
+                        return Err("empty check matcher");
+                    }
+                }
+            }
+            LogFact {
+                needle,
+                source_goal_id,
+                ..
+            } => {
+                if needle.trim().is_empty()
+                    || source_goal_id.as_ref().is_some_and(|id| {
+                        !obligations.iter().any(|p| {
+                            p.id == *id
+                                && matches!(p.kind, CheckPass { .. } | CheckExpectFail { .. })
+                        })
+                    })
+                {
+                    return Err("invalid log fact or source goal");
+                }
+            }
+            SemanticReview { claim } if claim.trim().is_empty() => {
+                return Err("empty review claim")
+            }
+            _ => {}
+        }
+    }
+    if assumptions
+        .iter()
+        .flat_map(|a| &a.affects_obligations)
+        .any(|id| !ids.contains(id))
+    {
+        return Err("dangling assumption reference");
+    }
+    Ok(())
 }

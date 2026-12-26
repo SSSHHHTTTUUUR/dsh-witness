@@ -522,6 +522,8 @@ test("diagnostics deduplicates check ids and keeps wire schema strict", async (t
   assert.equal(checkEntry.ok, true);
   assert.ok(checkEntry.check);
   assert.equal(checkEntry.check.check_id, "dup-1");
+  assert.equal(checkEntry.check.test_outcome, "non_zero");
+  assert.deepEqual(checkEntry.check.invocation.args, ["test"]);
   assert.equal(checkEntry.check.proof_eligible, true);
   assert.equal(checkEntry.check.freshness, "fresh");
   assert.equal(checkEntry.check.exit_code, 0);
@@ -530,7 +532,7 @@ test("diagnostics deduplicates check ids and keeps wire schema strict", async (t
     assert.ok([
       "check_id", "verifier_kind", "verification_scope", "proof_eligible",
       "authorization", "cleanup_incomplete", "exit_code", "signal", "freshness",
-      "zero_tests", "log_status",
+      "zero_tests", "test_outcome", "invocation", "log_status",
       "check_seq", "start_revision", "end_revision", "workspace_revision",
     ].includes(key), `unexpected check key ${key}`);
   }

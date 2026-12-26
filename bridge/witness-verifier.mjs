@@ -2038,3 +2038,34 @@ export function createTestOutcomeTracker(testRunner) {
 
   return { push, finish };
 }
+
+// A legacy zero_tests=false alone says nothing about whether a count was parsed.
+export function shadowTestOutcome(classification, result) {
+  if (classification.verifier_kind !== "test") return "not_applicable";
+  if (!classification.test_runner ||
+      ["missing_test_summary", "incomplete_output"].includes(result.eligibility_reason)) return "unknown";
+  if (result.zero_tests === true) return "zero";
+  return result.zero_tests === false && Number.isSafeInteger(result.tests_passed) && result.tests_passed > 0
+    ? "non_zero" : "unknown";
+}
+
+// Preserve argv boundaries. Cargo selectors after -- belong to the test binary.
+export function checkInvocationMetadata({ program, args, workdir }, workspace) {
+  const end = args.indexOf("--");
+  const flags = end < 0 ? args : args.slice(0, end);
+  function selector(names) {
+    const values = [];
+    for (const [i, arg] of flags.entries()) {
+      if (names.includes(arg)) values.push(flags[i + 1]);
+      else if (names.some(name => arg.startsWith(name + "="))) values.push(arg.slice(arg.indexOf("=") + 1));
+    }
+    return values.length === 1 ? values[0] : undefined;
+  }
+  const cargo = path.basename(program) === "cargo";
+  return {
+    args,
+    cwd_rel: path.relative(workspace, workdir) || ".",
+    package: cargo ? selector(["-p", "--package"]) : undefined,
+    target: cargo ? selector(["--test", "--bin", "--example", "--bench", "--target"]) : undefined,
+  };
+}

@@ -73,6 +73,7 @@
       "check": {
         "check_id": "check-s4b-0",
         "verifier_kind": "test",
+        "test_outcome": "non_zero",
         "verification_scope": "full",
         "proof_eligible": true,
         "exit_code": 0,
@@ -123,6 +124,7 @@
       "check": {
         "check_id": "check-s4b-1",
         "verifier_kind": "test",
+        "test_outcome": "non_zero",
         "verification_scope": "full",
         "proof_eligible": true,
         "exit_code": 0,
@@ -139,6 +141,8 @@
     }
   ],
   "workspace": {
+    "changed_files_complete": true,
+    "diff_scan_complete": true,
     "current_revision": 1,
     "first_mutation_revision": 1,
     "has_git": false,
@@ -164,6 +168,8 @@
       "obligation_id": "s4-bounds-review",
       "task_id": "task-s4b",
       "session_id": "session-s4b",
+      "contract_revision": 1,
+      "claim_digest": "fnv1a128:17a8ed38cb25f9fd28e9ee2b3d3300d0",
       "reviewer_kind": "jev",
       "evaluated_revision": 1,
       "verdict": "pass",

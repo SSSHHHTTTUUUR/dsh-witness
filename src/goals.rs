@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use witness_core::{
-    evaluate, validate_forbidden_pattern, AcceptanceStatus, AcceptanceVerdict, Assumption,
-    Contract, EvidenceStore, FileDiffExcerpt, GoalId, Obligation, ObligationKind, ObligationOrigin,
-    Phase, ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind,
-    TaskMode, WorkspaceSnapshot, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS,
+    evaluate, fnv1a128_hex, validate_forbidden_pattern, AcceptanceStatus, AcceptanceVerdict,
+    Assumption, Contract, EvidenceStore, FileDiffExcerpt, GoalId, Obligation, ObligationKind,
+    ObligationOrigin, Phase, ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict,
+    ReviewerKind, TaskMode, WorkspaceSnapshot, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS,
 };
 
 use crate::acceptance_replay::evidence_store_from_diagnostics;
@@ -153,19 +153,6 @@ pub(crate) struct GoalStore {
     latest_task_id: Option<String>,
 }
 
-/// Deterministic 128-bit FNV-1a hex digest (no external crate, stable across versions).
-pub(crate) fn fnv1a128_hex(input: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for &b in input {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 ^= u64::from(b.wrapping_add(0x9e));
-        h2 = h2.wrapping_mul(0x100000001b3);
-    }
-    format!("fnv1a128:{h1:016x}{h2:016x}")
-}
-
 fn contract_hash(contract: &Contract) -> String {
     let payload = serde_json::json!({
         "version": contract.version,
@@ -192,9 +179,11 @@ fn scrub_obligation(o: &Obligation) -> Obligation {
             claim: scrub(claim),
         },
         ObligationKind::LogFact {
+            source_goal_id,
             needle,
             require_in_report,
         } => ObligationKind::LogFact {
+            source_goal_id: source_goal_id.clone(),
             needle: scrub(needle),
             require_in_report: *require_in_report,
         },
@@ -228,6 +217,8 @@ fn scrub_assumption(a: &Assumption) -> Assumption {
 
 fn default_workspace() -> WorkspaceSnapshot {
     WorkspaceSnapshot {
+        changed_files_complete: false,
+        diff_scan_complete: false,
         current_revision: 0,
         first_mutation_revision: None,
         has_git: false,
@@ -274,6 +265,22 @@ fn validate_obligations(obligations: &[Obligation]) -> Result<(), (u16, String)>
                 }
                 for pat in forbidden_diff_patterns {
                     validate_forbidden_pattern(pat).map_err(|msg| (400, msg))?;
+                }
+            }
+            ObligationKind::CheckPass {
+                matcher: Some(m), ..
+            }
+            | ObligationKind::CheckExpectFail {
+                matcher: Some(m), ..
+            } => {
+                if m.required_args.len() > 128
+                    || [&m.spec_id, &m.package, &m.target, &m.cwd_rel]
+                        .into_iter()
+                        .flatten()
+                        .chain(&m.required_args)
+                        .any(|s| s.len() > 512 || scrub(s) != *s)
+                {
+                    return Err((400, "invalid check matcher".into()));
                 }
             }
             ObligationKind::LogFact { needle, .. } if needle.len() > MAX_TEXT_BYTES => {
@@ -371,6 +378,7 @@ fn recompute(state: &mut TaskGoalState, reviews: Vec<ReviewRecord>) {
 }
 
 pub(crate) struct ShadowContext {
+    contract_at_capture: Option<(u64, String)>,
     task_id: String,
     goal: String,
     requirements: Vec<String>,
@@ -379,13 +387,18 @@ pub(crate) struct ShadowContext {
 }
 
 impl ShadowContext {
-    pub(crate) fn capture(session_id: &str, agent_id: &str, input: &diagnostics::Input) -> Self {
+    pub(crate) fn capture(
+        goals: &GoalStore,
+        session_id: &str,
+        agent_id: &str,
+        input: &diagnostics::Input,
+    ) -> Self {
         let task_id = derive_task_id(session_id, agent_id, input);
         let store = evidence_store_from_diagnostics(
             input.evidence(),
             &task_id,
             session_id,
-            None,
+            input.report_text(),
             Vec::new(),
         );
         let requirement_specs = input
@@ -394,6 +407,7 @@ impl ShadowContext {
             .map(|r| (r.id.clone(), r.text.clone()))
             .collect();
         Self {
+            contract_at_capture: goals.contract_identity(&task_id),
             task_id,
             goal: input.goal().to_string(),
             requirements: input.requirements().to_vec(),
@@ -444,66 +458,83 @@ impl GoalStore {
         let obligations: Vec<Obligation> = req.obligations.iter().map(scrub_obligation).collect();
         let assumptions: Vec<Assumption> = req.assumptions.iter().map(scrub_assumption).collect();
 
-        let (revision, prev_evidence, prev_workspace, prev_reviews, mut invalidated_by) =
-            if let Some(existing) = self.tasks.get(task_id) {
-                if existing.contract_source == ContractSource::Explicit && !req.allow_weaken {
-                    if existing.contract.task_mode == TaskMode::DiagnoseReadOnly
-                        && req.task_mode != TaskMode::DiagnoseReadOnly
+        witness_core::validate_contract(&obligations, &assumptions)
+            .map_err(|msg| (400, msg.to_string()))?;
+        let (revision, prev_evidence, prev_workspace, mut invalidated_by) = if let Some(existing) =
+            self.tasks.get(task_id)
+        {
+            if existing.contract_source == ContractSource::Explicit && !req.allow_weaken {
+                if existing.contract.task_mode == TaskMode::DiagnoseReadOnly
+                    && req.task_mode != TaskMode::DiagnoseReadOnly
+                {
+                    return Err((
+                        409,
+                        "cannot downgrade task_mode from diagnose_read_only without allow_weaken"
+                            .into(),
+                    ));
+                }
+                let next_by_id: BTreeMap<&str, &Obligation> =
+                    obligations.iter().map(|o| (o.id.as_str(), o)).collect();
+                for prev_o in &existing.contract.obligations {
+                    let required_source = existing.contract.obligations.iter().any(|o|
+                        o.blocking && matches!(&o.kind,ObligationKind::LogFact{source_goal_id:Some(id),..} if *id==prev_o.id));
+                    if !prev_o.blocking && !required_source {
+                        continue;
+                    }
+                    for old in existing
+                        .assumptions
+                        .iter()
+                        .filter(|a| a.affects_obligations.contains(&prev_o.id))
                     {
+                        if !assumptions.iter().any(|a| {
+                            a.id == old.id
+                                && a.claim == old.claim
+                                && a.status == old.status
+                                && a.affects_obligations.contains(&prev_o.id)
+                        }) {
+                            return Err((409, format!("cannot weaken assumption '{}'", old.id)));
+                        }
+                    }
+                    let Some(next_o) = next_by_id.get(prev_o.id.as_str()) else {
                         return Err((
                             409,
-                            "cannot downgrade task_mode from diagnose_read_only without allow_weaken"
-                                .into(),
+                            format!("cannot remove blocking obligation '{}'", prev_o.id),
+                        ));
+                    };
+                    if obligation_weakened(prev_o, next_o) {
+                        return Err((
+                            409,
+                            format!("cannot weaken blocking obligation '{}'", prev_o.id),
                         ));
                     }
-                    let next_by_id: BTreeMap<&str, &Obligation> =
-                        obligations.iter().map(|o| (o.id.as_str(), o)).collect();
-                    for prev_o in &existing.contract.obligations {
-                        if !prev_o.blocking {
-                            continue;
-                        }
-                        let Some(next_o) = next_by_id.get(prev_o.id.as_str()) else {
-                            return Err((
-                                409,
-                                format!("cannot remove blocking obligation '{}'", prev_o.id),
-                            ));
-                        };
-                        if obligation_weakened(prev_o, next_o) {
-                            return Err((
-                                409,
-                                format!("cannot weaken blocking obligation '{}'", prev_o.id),
-                            ));
-                        }
-                    }
                 }
-                let mut inv = existing.invalidated_by.clone();
-                let prev_by_id: BTreeMap<&str, &Obligation> = existing
-                    .contract
-                    .obligations
-                    .iter()
-                    .map(|o| (o.id.as_str(), o))
-                    .collect();
-                for o in &obligations {
-                    if prev_by_id.get(o.id.as_str()).is_some_and(|p| *p != o) {
-                        inv.insert(o.id.0.clone(), "contract_amended".into());
-                    }
+            }
+            let mut inv = existing.invalidated_by.clone();
+            let prev_by_id: BTreeMap<&str, &Obligation> = existing
+                .contract
+                .obligations
+                .iter()
+                .map(|o| (o.id.as_str(), o))
+                .collect();
+            for o in &obligations {
+                if prev_by_id.get(o.id.as_str()).is_some_and(|p| *p != o) {
+                    inv.insert(o.id.0.clone(), "contract_amended".into());
                 }
-                (
-                    existing.contract.revision.saturating_add(1),
-                    existing.last_evidence.clone(),
-                    existing.last_workspace.clone(),
-                    existing.last_reviews.clone(),
-                    inv,
-                )
-            } else {
-                (
-                    1,
-                    EvidenceStore::default(),
-                    default_workspace(),
-                    Vec::new(),
-                    BTreeMap::new(),
-                )
-            };
+            }
+            (
+                existing.contract.revision.saturating_add(1),
+                existing.last_evidence.clone(),
+                existing.last_workspace.clone(),
+                inv,
+            )
+        } else {
+            (
+                1,
+                EvidenceStore::default(),
+                default_workspace(),
+                BTreeMap::new(),
+            )
+        };
 
         let contract_id = req
             .contract_id
@@ -543,7 +574,8 @@ impl GoalStore {
             invalidated_by,
             last_cursor: None,
         };
-        recompute(&mut state, prev_reviews);
+        // Reviews are scoped to a single contract revision.
+        recompute(&mut state, Vec::new());
         let resp = build_goals_response(&mut state, true, None, None);
         self.tasks.insert(task_id.to_string(), state);
         self.touch_task(task_id);
@@ -571,6 +603,12 @@ impl GoalStore {
         )
     }
 
+    fn contract_identity(&self, task_id: &str) -> Option<(u64, String)> {
+        self.tasks
+            .get(task_id)
+            .map(|s| (s.contract.revision, s.contract.hash.clone()))
+    }
+
     pub(crate) fn record_shadow_acceptance(
         &mut self,
         session_id: &str,
@@ -578,6 +616,9 @@ impl GoalStore {
         legacy_result: &Value,
     ) -> Result<ShadowAcceptanceLog, String> {
         let task_id = ctx.task_id;
+        if ctx.contract_at_capture != self.contract_identity(&task_id) {
+            return Err("contract changed during diagnosis".into());
+        }
         let store = ctx.store?;
         let workspace = derive_workspace_snapshot(&store);
 
@@ -851,6 +892,8 @@ fn derive_workspace_snapshot(store: &EvidenceStore) -> WorkspaceSnapshot {
         }
     }
     WorkspaceSnapshot {
+        changed_files_complete: false,
+        diff_scan_complete: false,
         current_revision,
         first_mutation_revision,
         has_git: false,
@@ -955,6 +998,10 @@ fn classify_shadow_requirement(idx: usize, raw: &str, mode: TaskMode) -> Obligat
                     RequiredScope::Full
                 },
             ))
+        } else if lower.contains("cargo fmt") && lower.contains("--check") {
+            Some(("format", RequiredScope::Format))
+        } else if lower.contains("git diff --check") {
+            Some(("diff", RequiredScope::Diff))
         } else if lower.contains("cargo check") {
             Some(("compile", RequiredScope::Compile))
         } else {
@@ -968,11 +1015,13 @@ fn classify_shadow_requirement(idx: usize, raw: &str, mode: TaskMode) -> Obligat
             };
             let kind = if expects_fail {
                 ObligationKind::CheckExpectFail {
+                    matcher: None,
                     verifier_kind: kind_str.into(),
                     expected_exit_codes: None,
                 }
             } else {
                 ObligationKind::CheckPass {
+                    matcher: None,
                     verifier_kind: kind_str.into(),
                     required_scope: scope,
                     require_non_zero_tests: kind_str == "test",
@@ -1069,18 +1118,17 @@ fn map_legacy_reviews(
         let ObligationKind::SemanticReview { ref claim } = obligation.kind else {
             continue;
         };
-        let claim_norm = claim.trim().to_ascii_lowercase();
+        let claim_norm = claim.trim();
         let matched = items.iter().find(|item| {
             let rid = item["requirement_id"].as_str().unwrap_or("");
-            if !rid.is_empty() && rid == obligation.id.as_str() {
-                return true;
+            if !rid.is_empty() && rid != obligation.id.as_str() {
+                return false;
             }
             let text = item["item"]
                 .as_str()
                 .or_else(|| item["requirement"].as_str())
                 .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+                .trim();
             !text.is_empty() && text == claim_norm
         });
         let Some(item) = matched else {
@@ -1095,6 +1143,8 @@ fn map_legacy_reviews(
             obligation_id: obligation.id.clone(),
             task_id: task_id.to_string(),
             session_id: session_id.to_string(),
+            contract_revision: contract.revision,
+            claim_digest: witness_core::claim_digest(&obligation.kind),
             reviewer_kind: ReviewerKind::Jev,
             evaluated_revision,
             verdict,
@@ -1122,6 +1172,7 @@ mod tests {
                 blocking: true,
                 phase: Phase::PostEdit,
                 kind: ObligationKind::CheckPass {
+                    matcher: None,
                     verifier_kind: "test".into(),
                     required_scope: RequiredScope::Full,
                     require_non_zero_tests: true,
@@ -1155,7 +1206,7 @@ mod tests {
 
         // Removing blocking obligation fails with 409 unless allow_weaken=true.
         let mut weakened = req.clone();
-        weakened.obligations.clear();
+        weakened.obligations[0].id = "replacement".into();
         assert_eq!(
             store
                 .upsert_explicit_contract("s1", weakened)
@@ -1264,6 +1315,7 @@ mod tests {
 
         // "unavailable" legacy verdict omits agreement (does not inflate metrics).
         let ctx = ShadowContext {
+            contract_at_capture: None,
             task_id: "t-unavail".into(),
             goal: "Run cargo test".into(),
             requirements: vec!["Run cargo test".into()],
@@ -1275,5 +1327,42 @@ mod tests {
             .unwrap();
         assert_eq!(log.legacy_verdict, "unavailable");
         assert!(log.agreement.is_none());
+    }
+    #[test]
+    fn amendment_protects_log_parent_and_discards_inflight_reviews() {
+        let mut store = GoalStore::default();
+        let mut req:ContractRequest=serde_json::from_value(serde_json::json!({
+            "task_id":"task", "task_mode":"fix",
+            "obligations":[
+                {"id":"source","origin":"user","blocking":false,"phase":"any","kind":{"type":"check_pass","verifier_kind":"test","required_scope":"full"}},
+                {"id":"fact","origin":"user","blocking":true,"phase":"any","kind":{"type":"log_fact","needle":"marker","source_goal_id":"source"}},
+                {"id":"review","origin":"user","blocking":true,"phase":"any","kind":{"type":"semantic_review","claim":"API unchanged"}}
+            ]
+        })).unwrap();
+        store.upsert_explicit_contract("s", req.clone()).unwrap();
+        let input=diagnostics::Input::parse(serde_json::json!({"kind":"acceptance","metadata":{"task_id":"task"},"goal":"fix","requirements":["API unchanged"]})).unwrap();
+        let review = serde_json::json!({"status":"verified","items":[{"item":"API unchanged","status":"verified"}]});
+        let ctx = ShadowContext::capture(&store, "s", "a", &input);
+        let log = store.record_shadow_acceptance("s", ctx, &review).unwrap();
+        assert_eq!(log.satisfied_semantic, 1);
+        let pending = ShadowContext::capture(&store, "s", "a", &input);
+        let ObligationKind::CheckPass { required_scope, .. } = &mut req.obligations[0].kind else {
+            panic!()
+        };
+        *required_scope = RequiredScope::Filtered;
+        assert_eq!(
+            store
+                .upsert_explicit_contract("s", req.clone())
+                .unwrap_err()
+                .0,
+            409
+        );
+        req.allow_weaken = true;
+        let amended = store.upsert_explicit_contract("s", req).unwrap();
+        assert_eq!(amended.satisfied, 0);
+        assert!(store
+            .record_shadow_acceptance("s", pending, &review)
+            .is_err());
+        assert!(store.tasks["task"].last_reviews.is_empty());
     }
 }

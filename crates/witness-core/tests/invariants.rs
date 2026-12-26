@@ -5,11 +5,11 @@
 //! xorshift64 PRNG and runs >= 1,000 generated cases per invariant family.
 
 use witness_core::{
-    evaluate, AcceptanceStatus, Assumption, AssumptionStatus, CheckRecord, ConflictKind, Contract,
-    EditSummaryRecord, EvidencePhase, EvidenceStore, FileDiffExcerpt, Freshness, GoalId,
-    LogReadRecord, Obligation, ObligationKind, ObligationOrigin, Phase, ProofStatus, ReportStatus,
-    RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind, TaskMode, UnresolvedReason,
-    VerificationScope, WorkspaceSnapshot, MAX_FORBIDDEN_PATTERNS,
+    claim_digest, evaluate, AcceptanceStatus, Assumption, AssumptionStatus, CheckRecord,
+    ConflictKind, Contract, EditSummaryRecord, EvidencePhase, EvidenceStore, FileDiffExcerpt,
+    Freshness, GoalId, LogReadRecord, Obligation, ObligationKind, ObligationOrigin, Phase,
+    ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind, TaskMode,
+    TestOutcome, UnresolvedReason, VerificationScope, WorkspaceSnapshot, MAX_FORBIDDEN_PATTERNS,
 };
 
 struct Rng(u64);
@@ -56,7 +56,7 @@ fn base_contract(task_mode: TaskMode, obligations: Vec<Obligation>) -> Contract 
 }
 
 fn rand_scope(rng: &mut Rng) -> VerificationScope {
-    match rng.range(8) {
+    match rng.range(11) {
         0 => VerificationScope::Full,
         1 => VerificationScope::Filtered,
         2 => VerificationScope::Lint,
@@ -64,18 +64,23 @@ fn rand_scope(rng: &mut Rng) -> VerificationScope {
         4 => VerificationScope::Compile,
         5 => VerificationScope::Typecheck,
         6 => VerificationScope::NonProof,
+        7 => VerificationScope::CompileOnly,
+        8 => VerificationScope::Format,
+        9 => VerificationScope::Diff,
         _ => VerificationScope::Unknown,
     }
 }
 
 fn rand_required_scope(rng: &mut Rng) -> RequiredScope {
-    match rng.range(7) {
+    match rng.range(9) {
         0 => RequiredScope::Full,
         1 => RequiredScope::Filtered,
         2 => RequiredScope::Lint,
         3 => RequiredScope::Build,
         4 => RequiredScope::Compile,
         5 => RequiredScope::Typecheck,
+        6 => RequiredScope::Format,
+        7 => RequiredScope::Diff,
         _ => RequiredScope::Any,
     }
 }
@@ -125,10 +130,11 @@ fn rand_check(rng: &mut Rng, idx: usize, max_rev: u64) -> CheckRecord {
         1 => Freshness::Stale,
         _ => Freshness::Unknown,
     };
-    let zero_tests = match rng.range(3) {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
+    let test_outcome = match rng.range(4) {
+        0 => TestOutcome::NonZero,
+        1 => TestOutcome::Zero,
+        2 => TestOutcome::NotApplicable,
+        _ => TestOutcome::Unknown,
     };
     let task_id = if rng.range(5) == 0 {
         "task-foreign"
@@ -151,7 +157,8 @@ fn rand_check(rng: &mut Rng, idx: usize, max_rev: u64) -> CheckRecord {
         exit_code,
         signal,
         freshness,
-        zero_tests,
+        invocation: Default::default(),
+        test_outcome,
         phase: if rng.bool() {
             EvidencePhase::Current
         } else {
@@ -217,6 +224,8 @@ fn rand_workspace(rng: &mut Rng) -> WorkspaceSnapshot {
         Some("sha256:curr".into())
     };
     WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision,
         first_mutation_revision,
         has_git,
@@ -238,11 +247,13 @@ fn rand_contract(rng: &mut Rng) -> Contract {
     for i in 0..count {
         let kind = match rng.range(7) {
             0 => ObligationKind::CheckPass {
+                matcher: None,
                 verifier_kind: rand_kind(rng).into(),
                 required_scope: rand_required_scope(rng),
                 require_non_zero_tests: rng.bool(),
             },
             1 => ObligationKind::CheckExpectFail {
+                matcher: None,
                 verifier_kind: rand_kind(rng).into(),
                 expected_exit_codes: if rng.bool() { Some(vec![1, 101]) } else { None },
             },
@@ -252,6 +263,7 @@ fn rand_contract(rng: &mut Rng) -> Contract {
                 forbidden_diff_patterns: vec![r"#!?\[allow".into()],
             },
             4 => ObligationKind::LogFact {
+                source_goal_id: None,
                 needle: "EARLY_MARKER=OK".into(),
                 require_in_report: rng.bool(),
             },
@@ -281,6 +293,8 @@ fn rand_reviews(rng: &mut Rng, contract: &Contract, max_rev: u64) -> Vec<ReviewR
         if rng.bool() {
             out.push(ReviewRecord {
                 obligation_id: o.id.clone(),
+                contract_revision: 1,
+                claim_digest: claim_digest(&o.kind),
                 task_id: contract.task_id.clone(),
                 session_id: contract.session_id.clone(),
                 reviewer_kind: if rng.bool() {
@@ -442,6 +456,8 @@ fn prop_inv3_freshness_and_phase_isolation() {
         let current_rev = 1 + rng.range(4) as u64;
         let first_mut = 1 + rng.range(current_rev as usize) as u64;
         let ws = WorkspaceSnapshot {
+            changed_files_complete: true,
+            diff_scan_complete: true,
             current_revision: current_rev,
             first_mutation_revision: Some(first_mut),
             has_git: true,
@@ -459,6 +475,7 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     blocking: true,
                     phase: Phase::PostEdit,
                     kind: ObligationKind::CheckPass {
+                        matcher: None,
                         verifier_kind: "test".into(),
                         required_scope: RequiredScope::Full,
                         require_non_zero_tests: true,
@@ -470,6 +487,7 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     blocking: true,
                     phase: Phase::PreEdit,
                     kind: ObligationKind::CheckExpectFail {
+                        matcher: None,
                         verifier_kind: "lint".into(),
                         expected_exit_codes: Some(vec![101]),
                     },
@@ -496,7 +514,8 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     } else {
                         Freshness::Fresh
                     },
-                    zero_tests: Some(false),
+                    invocation: Default::default(),
+                    test_outcome: TestOutcome::NonZero,
                     phase: if rng.bool() {
                         EvidencePhase::PreEdit
                     } else {
@@ -521,7 +540,8 @@ fn prop_inv3_freshness_and_phase_isolation() {
                     exit_code: Some(101),
                     signal: None,
                     freshness: Freshness::Fresh,
-                    zero_tests: Some(false),
+                    invocation: Default::default(),
+                    test_outcome: TestOutcome::NonZero,
                     phase: EvidencePhase::PreEdit,
                     start_revision: Some(pre_rev),
                     end_revision: Some(pre_rev),
@@ -556,6 +576,8 @@ fn prop_inv4_fail_closed_check_outcomes_and_scopes() {
     let mut rng = Rng(0xA11E_57C0_DE04_0004);
     for case in 0..CASES {
         let ws = WorkspaceSnapshot {
+            changed_files_complete: true,
+            diff_scan_complete: true,
             current_revision: 1,
             first_mutation_revision: Some(1),
             has_git: true,
@@ -572,6 +594,7 @@ fn prop_inv4_fail_closed_check_outcomes_and_scopes() {
                 blocking: true,
                 phase: Phase::PostEdit,
                 kind: ObligationKind::CheckPass {
+                    matcher: None,
                     verifier_kind: "test".into(),
                     required_scope: RequiredScope::Full,
                     require_non_zero_tests: true,
@@ -592,7 +615,7 @@ fn prop_inv4_fail_closed_check_outcomes_and_scopes() {
             && chk.verification_scope == VerificationScope::Full
             && chk.exit_code == Some(0)
             && chk.signal.is_none()
-            && chk.zero_tests == Some(false)
+            && chk.test_outcome == TestOutcome::NonZero
             && !chk.cleanup_incomplete;
         let v = evaluate(
             &contract,
@@ -618,6 +641,7 @@ fn prop_inv4_fail_closed_check_outcomes_and_scopes() {
                 blocking: true,
                 phase: Phase::Any,
                 kind: ObligationKind::CheckExpectFail {
+                    matcher: None,
                     verifier_kind: "test".into(),
                     expected_exit_codes: None,
                 },
@@ -639,6 +663,8 @@ fn prop_inv4_fail_closed_check_outcomes_and_scopes() {
             && bad_fail.signal.is_none()
             && matches!(bad_fail.exit_code, Some(c) if c > 0 && c < 128 && c != 124);
         let exp_ws = WorkspaceSnapshot {
+            changed_files_complete: true,
+            diff_scan_complete: true,
             current_revision: 0,
             first_mutation_revision: None,
             has_git: true,
@@ -670,6 +696,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
     for case in 0..CASES {
         let rev = 1 + rng.range(3) as u64;
         let ws = WorkspaceSnapshot {
+            changed_files_complete: true,
+            diff_scan_complete: true,
             current_revision: rev,
             first_mutation_revision: Some(1),
             has_git: true,
@@ -690,6 +718,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
                 blocking: true,
                 phase: Phase::PostEdit,
                 kind: ObligationKind::CheckPass {
+                    matcher: None,
                     verifier_kind: "test".into(),
                     required_scope: RequiredScope::Full,
                     require_non_zero_tests: true,
@@ -698,6 +727,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
         );
         let review_pass = vec![ReviewRecord {
             obligation_id: "chk".into(),
+            contract_revision: 1,
+            claim_digest: claim_digest(&det_contract.obligations[0].kind),
             task_id: "task-1".into(),
             session_id: "sess-1".into(),
             reviewer_kind: if rng.bool() {
@@ -725,7 +756,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             } else {
                 Freshness::Fresh
             },
-            zero_tests: Some(false),
+            invocation: Default::default(),
+            test_outcome: TestOutcome::NonZero,
             phase: EvidencePhase::Current,
             start_revision: Some(if rng.bool() { rev - 1 } else { rev }),
             end_revision: Some(if rng.bool() { rev - 1 } else { rev }),
@@ -745,11 +777,12 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             &ws,
             &review_pass,
         );
-        assert_eq!(v5.status, AcceptanceStatus::Rejected, "case {case}");
-        assert!(v5.contradictions.iter().any(|c| matches!(
-            c.kind,
-            ConflictKind::ReviewPassOverFailedCheck | ConflictKind::ReviewPassOverStaleCheck
-        )));
+        assert_eq!(v5.status, AcceptanceStatus::Incomplete, "case {case}");
+        assert!(v5.contradictions.is_empty());
+        assert!(matches!(
+            v5.unresolved[0].reason,
+            UnresolvedReason::StaleEvidence | UnresolvedReason::UnknownOutcome
+        ));
 
         // Invariant 6: Stale SemanticReview cannot accept.
         let sem_contract = base_contract(
@@ -774,6 +807,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             &ws,
             &[ReviewRecord {
                 obligation_id: "sem".into(),
+                contract_revision: 1,
+                claim_digest: claim_digest(&sem_contract.obligations[0].kind),
                 task_id: "task-1".into(),
                 session_id: "sess-1".into(),
                 reviewer_kind: ReviewerKind::Jev,
@@ -799,6 +834,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
                     blocking: true,
                     phase: Phase::Any,
                     kind: ObligationKind::CheckPass {
+                        matcher: None,
                         verifier_kind: "test".into(),
                         required_scope: RequiredScope::Filtered,
                         require_non_zero_tests: true,
@@ -810,6 +846,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
                     blocking: true,
                     phase: Phase::Any,
                     kind: ObligationKind::LogFact {
+                        source_goal_id: None,
                         needle: "SECRET_MARKER".into(),
                         require_in_report: true,
                     },
@@ -823,6 +860,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
                 ..Default::default()
             },
             &WorkspaceSnapshot {
+                changed_files_complete: true,
+                diff_scan_complete: true,
                 current_revision: 0,
                 first_mutation_revision: None,
                 has_git: false,
@@ -845,6 +884,7 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
                     blocking: true,
                     phase: Phase::PostEdit,
                     kind: ObligationKind::CheckPass {
+                        matcher: None,
                         verifier_kind: "test".into(),
                         required_scope: RequiredScope::Full,
                         require_non_zero_tests: true,
@@ -868,7 +908,8 @@ fn prop_inv5_inv6_inv7_inv8_inv10_reviews_report_assumptions_and_decoupling() {
             exit_code: Some(0),
             signal: None,
             freshness: Freshness::Fresh,
-            zero_tests: Some(false),
+            invocation: Default::default(),
+            test_outcome: TestOutcome::NonZero,
             phase: EvidencePhase::Current,
             start_revision: Some(rev),
             end_revision: Some(rev),
@@ -925,6 +966,7 @@ fn unit_foreign_evidence_and_non_git_no_mutation() {
                 blocking: true,
                 phase: Phase::Any,
                 kind: ObligationKind::CheckPass {
+                    matcher: None,
                     verifier_kind: "test".into(),
                     required_scope: RequiredScope::Filtered,
                     require_non_zero_tests: true,
@@ -950,7 +992,8 @@ fn unit_foreign_evidence_and_non_git_no_mutation() {
         exit_code: Some(0),
         signal: None,
         freshness: Freshness::Fresh,
-        zero_tests: Some(false),
+        invocation: Default::default(),
+        test_outcome: TestOutcome::NonZero,
         phase: EvidencePhase::Current,
         start_revision: Some(0),
         end_revision: Some(0),
@@ -961,6 +1004,8 @@ fn unit_foreign_evidence_and_non_git_no_mutation() {
         authorization: Some("allowed".into()),
     };
     let ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 0,
         first_mutation_revision: None,
         has_git: false,
@@ -992,6 +1037,8 @@ fn unit_foreign_evidence_and_non_git_no_mutation() {
 #[test]
 fn review_regressions_blocking_and_major_bypasses_fail_closed() {
     let ws_rev1 = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 1,
         first_mutation_revision: Some(1),
         has_git: false,
@@ -1014,7 +1061,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
         exit_code: Some(0),
         signal: None,
         freshness: Freshness::Fresh,
-        zero_tests: Some(false),
+        invocation: Default::default(),
+        test_outcome: TestOutcome::NonZero,
         phase: EvidencePhase::Current,
         start_revision: Some(1),
         end_revision: Some(1),
@@ -1032,6 +1080,7 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
             blocking: true,
             phase: Phase::PostEdit,
             kind: ObligationKind::CheckPass {
+                matcher: None,
                 verifier_kind: "test".into(),
                 required_scope: RequiredScope::Full,
                 require_non_zero_tests: true,
@@ -1089,7 +1138,7 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
     later_zero.evidence_id = "e2".into();
     later_zero.check_id = "c2".into();
     later_zero.check_seq = Some(2);
-    later_zero.zero_tests = Some(true);
+    later_zero.test_outcome = TestOutcome::Zero;
     let v3 = evaluate(
         &post_test_contract,
         &EvidenceStore {
@@ -1188,12 +1237,15 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
             blocking: true,
             phase: Phase::Any,
             kind: ObligationKind::CheckExpectFail {
+                matcher: None,
                 verifier_kind: "lint".into(),
                 expected_exit_codes: Some(vec![101]),
             },
         }],
     );
     let exp_ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 0,
         first_mutation_revision: None,
         has_git: false,
@@ -1244,6 +1296,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
     );
     let blocked_review = vec![ReviewRecord {
         obligation_id: "sem".into(),
+        contract_revision: 1,
+        claim_digest: claim_digest(&sem_contract.obligations[0].kind),
         task_id: "task-1".into(),
         session_id: "sess-1".into(),
         reviewer_kind: ReviewerKind::Jev,
@@ -1265,6 +1319,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
     let mixed_reviews = vec![
         ReviewRecord {
             obligation_id: "sem".into(),
+            contract_revision: 1,
+            claim_digest: claim_digest(&sem_contract.obligations[0].kind),
             task_id: "task-1".into(),
             session_id: "sess-1".into(),
             reviewer_kind: ReviewerKind::Jev,
@@ -1275,6 +1331,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
         },
         ReviewRecord {
             obligation_id: "sem".into(),
+            contract_revision: 1,
+            claim_digest: claim_digest(&sem_contract.obligations[0].kind),
             task_id: "task-1".into(),
             session_id: "sess-1".into(),
             reviewer_kind: ReviewerKind::IndependentSubagent,
@@ -1298,6 +1356,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
     // Major #9: foreign ReviewRecord and unlinked LogReadRecord fail closed.
     let foreign_review = vec![ReviewRecord {
         obligation_id: "sem".into(),
+        contract_revision: 1,
+        claim_digest: claim_digest(&sem_contract.obligations[0].kind),
         task_id: "other-task".into(),
         session_id: "sess-1".into(),
         reviewer_kind: ReviewerKind::Jev,
@@ -1326,6 +1386,7 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
             blocking: true,
             phase: Phase::PostEdit,
             kind: ObligationKind::LogFact {
+                source_goal_id: None,
                 needle: "MARKER".into(),
                 require_in_report: false,
             },
@@ -1412,6 +1473,8 @@ fn review_regressions_blocking_and_major_bypasses_fail_closed() {
 fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
     // 1. Oversized / invalid / DFA-explosive forbidden_diff_patterns fail closed.
     let ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 1,
         first_mutation_revision: Some(1),
         has_git: true,
@@ -1464,6 +1527,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
     );
     let rev1_review = vec![ReviewRecord {
         obligation_id: "sem-pre".into(),
+        contract_revision: 1,
+        claim_digest: claim_digest(&pre_sem_contract.obligations[0].kind),
         task_id: "task-1".into(),
         session_id: "sess-1".into(),
         reviewer_kind: ReviewerKind::Jev,
@@ -1509,6 +1574,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         }],
     );
     let unmut_ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 0,
         first_mutation_revision: None,
         has_git: true,
@@ -1519,6 +1586,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
     };
     let post_rev0 = vec![ReviewRecord {
         obligation_id: "sem-post".into(),
+        contract_revision: 1,
+        claim_digest: claim_digest(&post_sem_contract.obligations[0].kind),
         task_id: "task-1".into(),
         session_id: "sess-1".into(),
         reviewer_kind: ReviewerKind::Jev,
@@ -1547,12 +1616,15 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
             blocking: true,
             phase: Phase::PreEdit,
             kind: ObligationKind::LogFact {
+                source_goal_id: None,
                 needle: "EARLY_CODE".into(),
                 require_in_report: false,
             },
         }],
     );
     let ws_rev2 = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 2,
         first_mutation_revision: Some(2),
         has_git: true,
@@ -1572,7 +1644,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         exit_code: Some(1),
         signal: None,
         freshness: Freshness::Fresh,
-        zero_tests: Some(false),
+        invocation: Default::default(),
+        test_outcome: TestOutcome::NonZero,
         phase: EvidencePhase::Current,
         start_revision: Some(0),
         end_revision: Some(0),
@@ -1640,7 +1713,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         exit_code: Some(0),
         signal: None,
         freshness: Freshness::Fresh,
-        zero_tests: Some(false),
+        invocation: Default::default(),
+        test_outcome: TestOutcome::NonZero,
         phase: EvidencePhase::Current,
         start_revision: Some(0),
         end_revision: Some(0),
@@ -1701,7 +1775,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
         exit_code: Some(1),
         signal: None,
         freshness: Freshness::Fresh,
-        zero_tests: Some(false),
+        invocation: Default::default(),
+        test_outcome: TestOutcome::NonZero,
         phase: EvidencePhase::PreEdit,
         start_revision: Some(0),
         end_revision: Some(0),
@@ -1728,6 +1803,8 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
     // Review regression (MAJOR #4): invalid or excess forbidden_diff_patterns fail closed
     // even when changed_files is empty.
     let empty_ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        diff_scan_complete: true,
         current_revision: 0,
         first_mutation_revision: None,
         has_git: false,
@@ -1784,6 +1861,50 @@ fn stage2b_hardening_regex_semantic_phase_and_log_fact_parent_rev() {
             &[]
         )
         .status,
+        AcceptanceStatus::Rejected
+    );
+}
+
+#[test]
+fn invalid_contracts_cannot_accept_even_with_a_clean_workspace() {
+    let ws: WorkspaceSnapshot =
+        serde_json::from_str(r#"{"current_revision":0,"has_git":true}"#).unwrap();
+    assert!(!ws.changed_files_complete && !ws.diff_scan_complete);
+    let mut c = base_contract(TaskMode::Fix, vec![]);
+    let mut e = EvidenceStore::default();
+    assert_eq!(
+        evaluate(&c, &e, &ws, &[]).status,
+        AcceptanceStatus::Rejected
+    );
+    c.obligations.push(Obligation {
+        id: "clean".into(),
+        origin: ObligationOrigin::User,
+        blocking: false,
+        phase: Phase::Any,
+        kind: ObligationKind::WorkspaceNoMutation,
+    });
+    let ws = WorkspaceSnapshot {
+        changed_files_complete: true,
+        ..ws
+    };
+    assert_eq!(
+        evaluate(&c, &e, &ws, &[]).status,
+        AcceptanceStatus::Rejected
+    );
+    c.obligations[0].blocking = true;
+    assert_eq!(
+        evaluate(&c, &e, &ws, &[]).status,
+        AcceptanceStatus::Accepted
+    );
+    e.assumptions.push(Assumption {
+        id: "a".into(),
+        claim: "assumption".into(),
+        affects_obligations: vec!["missing".into()],
+        status: AssumptionStatus::Unverified,
+        reason: "pending".into(),
+    });
+    assert_eq!(
+        evaluate(&c, &e, &ws, &[]).status,
         AcceptanceStatus::Rejected
     );
 }

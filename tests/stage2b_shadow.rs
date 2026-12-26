@@ -144,6 +144,34 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         .unwrap();
     assert_eq!(worker_try.status(), 403);
 
+    for invalid in ["empty", "omitted", "optional", "dangling"] {
+        let mut body = contract_body.clone();
+        match invalid {
+            "empty" => {
+                body["obligations"] = json!([]);
+                body["assumptions"] = json!([]);
+            }
+            "omitted" => {
+                body["obligations"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("blocking");
+            }
+            "optional" => body["obligations"][0]["blocking"] = false.into(),
+            _ => body["assumptions"][0]["affects_obligations"] = json!(["missing"]),
+        }
+        let response = client
+            .post(format!("{base}/witness/contracts"))
+            .header("x-witness-control-token", "stage2b-secret-token")
+            .header("x-witness-session", "sess-a")
+            .header("x-witness-agent", "agent-1")
+            .header("x-witness-contract-role", "orchestrator")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{invalid}");
+    }
     // Orchestrator registers explicit contract -> rev 1.
     let reg: Value = client
         .post(format!("{base}/witness/contracts"))
@@ -188,12 +216,9 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         .unwrap();
     assert_eq!(dup_role.status(), 403);
 
-    // Weakening / removing blocking obligation fails with 409.
-    let weaken_body = json!({
-        "task_id": "task-1",
-        "task_mode": "fix",
-        "obligations": []
-    });
+    // Removing an assumption that affects a blocking obligation fails with 409.
+    let mut weaken_body = contract_body.clone();
+    weaken_body["assumptions"] = json!([]);
     let weaken_res = client
         .post(format!("{base}/witness/contracts"))
         .header("x-witness-control-token", "stage2b-secret-token")
@@ -355,6 +380,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     let diagnose_body = json!({
         "kind": "acceptance",
         "diagnostic_id": "diag-shadow-1",
+        "context": "Tests passed. API preserved.",
         "goal": "Fix src/lib.rs, preserve public API, and run cargo test",
         "requirements": [
             "Run cargo test",
@@ -384,6 +410,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
                     "exit_code": 0,
                     "freshness": "fresh",
                     "zero_tests": false,
+                    "test_outcome":"non_zero",
                     "log_status": "complete",
                     "check_seq": 1,
                     "start_revision": 1,
@@ -419,6 +446,7 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert_eq!(shadow["contract_source"], "shadow_heuristic");
     assert_eq!(shadow["contract_revision"], 1);
     assert_eq!(shadow["total_obligations"], 3);
+    assert_eq!(shadow["report_status"], "consistent");
     assert_eq!(shadow["satisfied_deterministic"], 1);
     assert_eq!(shadow["legacy_verdict"], "verified");
     assert!(shadow["agreement"].is_boolean());
@@ -441,6 +469,47 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert_eq!(goals["contract_source"], "shadow_heuristic");
     assert_eq!(goals["total"], 3);
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+
+    // A real report can confirm a log fact but cannot replace a missing format run.
+    let scoped = |path: &str| {
+        client
+            .post(format!("{base}/witness/{path}"))
+            .header("x-witness-control-token", "stage2b-secret-token")
+            .header("x-witness-session", "sess-shadow")
+            .header("x-witness-agent", "agent-1")
+    };
+    let registered=scoped("contracts").header("x-witness-contract-role","orchestrator").json(&json!({
+        "task_id":"task-shadow-1","task_mode":"fix","obligations":[
+            {"id":"tests","origin":"user","blocking":true,"phase":"any","kind":{"type":"check_pass","verifier_kind":"test","required_scope":"full","require_non_zero_tests":true}},
+            {"id":"format","origin":"user","blocking":true,"phase":"any","kind":{"type":"check_pass","verifier_kind":"format","required_scope":"format"}},
+            {"id":"log","origin":"user","blocking":true,"phase":"any","kind":{"type":"log_fact","needle":"3 passed","source_goal_id":"tests","require_in_report":true}},
+            {"id":"report","origin":"user","blocking":false,"phase":"any","kind":{"type":"report_consistency","required_facts":["3 passed"]}}
+        ]
+    })).send().await.unwrap();
+    assert_eq!(registered.status(), 200);
+    let mut reported = diagnose_body.clone();
+    reported["context"] = "3 passed. cargo fmt --check passed.".into();
+    let legacy: Value = scoped("diagnose")
+        .json(&reported)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy, resp);
+    let snapshot: Value = scoped("goals")
+        .json(&json!({"task_id":"task-shadow-1","full":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["report_status"], "consistent");
+    assert_eq!(snapshot["proof_status"], "incomplete");
+    assert_eq!(snapshot["satisfied"], 3);
+    assert_eq!(snapshot["remaining"][0]["id"], "format");
 
     // Non-acceptance diagnose calls omit shadow_acceptance* fields completely.
     let triage_resp: Value = client
