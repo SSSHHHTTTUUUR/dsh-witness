@@ -514,16 +514,14 @@ fn validate_obligations(obligations: &[Obligation]) -> Result<(), (u16, String)>
             }
             | ObligationKind::CheckExpectFail {
                 matcher: Some(m), ..
-            } => {
-                if m.required_args.len() > 128
-                    || [&m.spec_id, &m.package, &m.target, &m.cwd_rel]
-                        .into_iter()
-                        .flatten()
-                        .chain(&m.required_args)
-                        .any(|s| s.len() > 512 || scrub(s) != *s)
-                {
-                    return Err((400, "invalid check matcher".into()));
-                }
+            } if m.required_args.len() > 128
+                || [&m.spec_id, &m.package, &m.target, &m.cwd_rel]
+                    .into_iter()
+                    .flatten()
+                    .chain(&m.required_args)
+                    .any(|s| s.len() > 512 || scrub(s) != *s) =>
+            {
+                return Err((400, "invalid check matcher".into()));
             }
             ObligationKind::LogFact { needle, .. } if needle.len() > MAX_TEXT_BYTES => {
                 return Err((400, "log_fact needle too long".into()));

@@ -675,17 +675,14 @@ pub fn validate_contract(
                 needle,
                 source_goal_id,
                 ..
-            } => {
-                if needle.trim().is_empty()
-                    || source_goal_id.as_ref().is_some_and(|id| {
-                        !obligations.iter().any(|p| {
-                            p.id == *id
-                                && matches!(p.kind, CheckPass { .. } | CheckExpectFail { .. })
-                        })
+            } if needle.trim().is_empty()
+                || source_goal_id.as_ref().is_some_and(|id| {
+                    !obligations.iter().any(|p| {
+                        p.id == *id && matches!(p.kind, CheckPass { .. } | CheckExpectFail { .. })
                     })
-                {
-                    return Err("invalid log fact or source goal");
-                }
+                }) =>
+            {
+                return Err("invalid log fact or source goal");
             }
             SemanticReview { claim } if claim.trim().is_empty() => {
                 return Err("empty review claim")
