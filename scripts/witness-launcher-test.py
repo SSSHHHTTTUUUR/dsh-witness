@@ -701,6 +701,7 @@ const tools = new Map();
 const services = {{
   sandboxPolicy: {{ resolve: () => ({{ mode: "workspace-write", workspaceRoot: process.cwd() }}) }},
   sandbox: {{ confine: (argv) => argv }},
+  shellEnv: {{ collect: () => ({{ PATH: process.env.PATH || "" }}) }},
   subprocess: {{
     spawn(opts) {{
       const child = spawn(opts.argv[0], opts.argv.slice(1), {{ cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] }});
