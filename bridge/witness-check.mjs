@@ -2027,6 +2027,8 @@ export function createCheckRuntime(options = {}) {
     verifier,
     authorize,
     getRevision,
+    onStart,
+    onAbort,
     onResult,
     logRoot: logRootOption,
     limits: rawLimits,
@@ -2378,6 +2380,7 @@ export function createCheckRuntime(options = {}) {
     let externalAbortHandler = null;
     let cleanupIncomplete = false;
     let processSpawned = false;
+    let startedCheck = false;
     let logIncomplete = false;
     let finished = false;
     let timeoutMs = Math.max(1, normalizeLogLimit(limits.timeoutMs, DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
@@ -2572,6 +2575,21 @@ export function createCheckRuntime(options = {}) {
       record._active = false;
       state.activeChecks = Math.max(0, state.activeChecks - 1);
       pruneChecks(state);
+      if (
+        startedCheck &&
+        typeof onAbort === "function" &&
+        (!processSpawned ||
+          status === "spawn_error" ||
+          status === "infrastructure_error" ||
+          status === "cancelled" ||
+          status === "timeout")
+      ) {
+        try {
+          await onAbort(checkId, value, exec);
+        } catch {
+          // An abort observer must not break check completion.
+        }
+      }
       if (typeof onResult === "function") {
         try {
           await onResult(value, exec);
@@ -3067,6 +3085,24 @@ export function createCheckRuntime(options = {}) {
         testTracker = tracker && typeof tracker.then === "function" ? await tracker : tracker;
       } catch {
         testTracker = null;
+      }
+
+      if (typeof onStart === "function") {
+        startedCheck = true;
+        try {
+          await onStart(checkId, rawArgs, exec);
+        } catch {
+          // A start observer must not break check execution.
+        }
+        if (firstCause) {
+          return await complete({
+            status: firstCause,
+            exit_code: null,
+            signal: null,
+            authorization: "allowed",
+            authorization_reason: null,
+          });
+        }
       }
 
       let handle;

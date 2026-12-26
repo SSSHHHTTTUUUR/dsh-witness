@@ -244,6 +244,8 @@ export function apply(ctx, config) {
       );
     },
     getRevision: (agent) => epochOf(agent),
+    onStart: diagnostics.checkStarted,
+    onAbort: diagnostics.checkAborted,
   });
 
   // Bridge-local denial audit trail (design A5): fire-and-forget, bounded
@@ -333,10 +335,10 @@ export function apply(ctx, config) {
 
   ctx.on("tools/execute", (exec, next) => {
     dispatchEpochs.set(exec, epochOf(exec?.agent));
-    diagnostics.dispatch(exec);
+    const before = diagnostics.dispatch(exec);
     awaitingDispatch.delete(exec);
     forgetPendingCall(registration, exec);
-    return next();
+    return before ? before.then(() => next()) : next();
   });
 
   // DSH publishes the final immutable result here after any other plugin
@@ -5315,6 +5317,95 @@ function taskDiagnostics(registration) {
   const key = (agent) => agent?.session || agent;
   const unavailable = { status: "unavailable", summary: "Jev diagnostic unavailable" };
 
+  const SNAPSHOT_EVENTS = new Set(["task_started", "check_started", "check_finished"]);
+  const SNAPSHOT_EVENT_TIMEOUT_MS = 5000;
+  const LIGHT_EVENT_TIMEOUT_MS = 1500;
+  const EVALUATE_MAX_BYTES = 60 * 1024;
+  const EVALUATE_KINDS = new Set([
+    "required", "alternative", "sequence", "conditional", "prohibition", "verifiable_outcome",
+  ]);
+
+  function taskIdentity(task) {
+    return task.taskId ||= createHash("sha256")
+      .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
+      .digest("hex").slice(0, 16);
+  }
+
+  function emit(task, type, fields = {}) {
+    if (!task || task.cancelled || !registration.controlToken) return;
+    const event = { type, task_id: taskIdentity(task), event_id: randomUUID(), ...fields };
+    const timeoutMs = SNAPSHOT_EVENTS.has(type) ? SNAPSHOT_EVENT_TIMEOUT_MS : LIGHT_EVENT_TIMEOUT_MS;
+    // Preserve host dispatch order, including callbacks that DSH does not await.
+    return task.delivery = Promise.resolve(task.delivery).then(async () => {
+      if (task.historyLostSent) return;
+      if (task.deliveryFailed) event.history_lost = true;
+      const res = await postJsonResult(registration.base, "/witness/events", event, timeoutMs, task.headers);
+      if (res.ok) {
+        if (event.history_lost) task.historyLostSent = true;
+      } else {
+        task.deliveryFailed = true;
+        if (res.status === 507) task.historyLostSent = true;
+      }
+    });
+  }
+
+  function boundedEvaluatePayload(task, source) {
+    const payload = {
+      task_id: taskIdentity(task),
+      evaluation_source: source,
+      goal: diagnosticText(task.goal || "", 8000) || "Task",
+      requirements: [],
+      requirement_specs: [],
+    };
+    const seenReq = new Set();
+    for (const raw of Array.isArray(task.requirements) ? task.requirements : []) {
+      if (payload.requirements.length >= 24) break;
+      const text = diagnosticText(raw, 1600);
+      if (!text || seenReq.has(text)) continue;
+      seenReq.add(text);
+      payload.requirements.push(text);
+    }
+    const seenSpec = new Set();
+    const specs = normalizeRequirements(Array.isArray(task.requirementSpecs) ? task.requirementSpecs : []);
+    for (const [idx, spec] of specs.entries()) {
+      if (payload.requirement_specs.length >= 24) break;
+      const text = diagnosticText(spec?.text || "", 1600);
+      if (!text) continue;
+      const id = diagnosticText(spec?.id || `r${idx + 1}`, 128) || `r${idx + 1}`;
+      if (seenSpec.has(id)) continue;
+      seenSpec.add(id);
+      const kind = EVALUATE_KINDS.has(spec?.kind) ? spec.kind : "required";
+      const condition = diagnosticText(spec?.condition || "", 1600);
+      const members = (Array.isArray(spec?.members) ? spec.members : [])
+        .slice(0, 24)
+        .map((m) => diagnosticText(m, 1600))
+        .filter(Boolean);
+      payload.requirement_specs.push({
+        id,
+        kind,
+        text,
+        ...(members.length ? { members } : {}),
+        ...(condition ? { condition } : {}),
+      });
+    }
+    const fits = () => Buffer.byteLength(JSON.stringify(payload), "utf8") <= EVALUATE_MAX_BYTES;
+    while (!fits() && payload.requirement_specs.length > 0) {
+      const last = payload.requirement_specs[payload.requirement_specs.length - 1];
+      if (last.members?.length) last.members.pop();
+      else if (last.condition) delete last.condition;
+      else payload.requirement_specs.pop();
+    }
+    while (!fits() && payload.requirements.length > 0) payload.requirements.pop();
+    if (!fits()) payload.goal = clipUtf8(payload.goal, 2000) || "Task";
+    return payload;
+  }
+
+  async function evaluate(task, source) {
+    if (!registration.controlToken || task.cancelled) return;
+    await task.delivery;
+    await postJson(registration.base, "/witness/evaluate", boundedEvaluatePayload(task, source), 3000, task.headers);
+  }
+
   function sessionMetadata() {
     const base = registration.metadata || {};
     const flags = registration.config || {};
@@ -5489,6 +5580,7 @@ function taskDiagnostics(registration) {
       check,
     }, 0, Date.now());
     if (!entry) return;
+    if (checkId) emit(task, "log_read", { check_id: checkId, log_status: logStatus, excerpt, matched: !result?.isError });
     task.logReads.push(entry);
     if (task.logReads.length > 16) task.logReads.shift();
   }
@@ -5699,9 +5791,7 @@ function taskDiagnostics(registration) {
     });
     const metaObj = sessionMetadata();
     if (task.taskId || task.goal) {
-      metaObj.task_id = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
-        .digest("hex").slice(0, 16));
+      metaObj.task_id = taskIdentity(task);
     }
     const body = {
       kind, goal: task.goal, partial_goal: task.partial,
@@ -5718,6 +5808,7 @@ function taskDiagnostics(registration) {
       if (specs.length) body.requirement_specs = specs;
     }
     enforceBodyByteCap(body, wireSelected.length);
+    if (kind === "acceptance") await emit(task, "report_submitted", { report_text: body.context });
     const snapshot = kind === "acceptance" ? acceptanceSnapshot(task, selected.length) : null;
     function reportFunnel(verdict) {
       if (!snapshot) return;
@@ -5736,6 +5827,7 @@ function taskDiagnostics(registration) {
         verdict.diagnostic_id = id;
         task.lastDiagnosticId = id;
         if (kind === "acceptance") {
+          await evaluate(task, verdict.cache_hit ? "turn_stop" : "local_precheck");
           trace(task, "local_acceptance", { diagnosticId: id, kind, trigger, reason: verdict.status });
         }
         trace(task, "precheck", {
@@ -5750,6 +5842,7 @@ function taskDiagnostics(registration) {
       }
     }
     const response = await postJson(registration.base, "/witness/diagnose", body, MODEL_TIMEOUT_MS, task.headers);
+    if (!response && kind === "acceptance") await evaluate(task, "fallback");
     const raw = response?.status ? response : { ...unavailable, diagnostic_id: id };
     const verdict = normalizeResponse(raw, kind);
     reportFunnel(verdict);
@@ -5879,6 +5972,11 @@ function taskDiagnostics(registration) {
     };
     tasks.set(key(agent), task);
     checkpoint(task);
+    emit(task, "task_started", { workspace_root: workspaceOf() });
+    for (const job of task.jobs.values()) {
+      job.writerId = randomUUID();
+      emit(task, "writer_started", { writer_id: job.writerId, tool: "background" });
+    }
     task.ready = prepare(task);
   }
 
@@ -6029,9 +6127,7 @@ function taskDiagnostics(registration) {
     const checkId = typeof value.check_id === "string" && value.check_id
       ? value.check_id : (exec?.callId != null ? String(exec.callId) : "");
     const normalizedInvocation = normalizedCheckInvocation(value.normalized_invocation, invocation);
-    const taskId = task.taskId || (task.taskId = createHash("sha256")
-      .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
-      .digest("hex").slice(0, 16));
+    const taskId = taskIdentity(task);
     const eligibilityReason = !effectiveEligible
       ? (classification.eligibility_reason || value.eligibility_reason || "not_proof_eligible")
       : (value.eligibility_reason ?? classification.eligibility_reason ?? null);
@@ -6102,6 +6198,13 @@ function taskDiagnostics(registration) {
       path: "",
       check: provenance,
     }, 0, Date.now());
+    const wasStarted = Boolean(checkId && task.openChecks?.delete(checkId));
+    const [host] = wireEvidence([entry]);
+    if (mutating) emit(task, "mutation_observed", { paths: [], source: "run_check" });
+    if (host?.check && wasStarted) emit(task, "check_finished", {
+      check_id: checkId, status: pendingWriter ? "pending_writer" : statusRaw,
+      check: host.check, output_tail: scrubbedTail,
+    });
     recordEvidence(task, entry, commandText);
     const applied = task.evidence.includes(entry);
     if (applied) {
@@ -6168,12 +6271,16 @@ function taskDiagnostics(registration) {
     if (priorWriters.some(job => !Array.from(task.jobs.values()).includes(job))) task.unknownWriter = true;
     if (!body) return;
     if (name === "job_output" && (!origin || body.tool !== "bash")) return;
+    const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
+    let trackedBackgroundWriter = false;
     if (isShell(name) && body.exit_code == null) {
       const job = task.jobs.get(result?.value?.jobId || backgroundLaunch(resultText(result)));
       if (job) {
+        job.writerId = start?.writerId;
         job.revision = start?.revision;
         job.inherited = !!late;
         job.mayWrite = workspaceWrite(name, body);
+        trackedBackgroundWriter = !failed && !!job.writerId;
       }
     }
     if (name === "todo_write" || name === "exit_plan_mode") {
@@ -6210,10 +6317,19 @@ function taskDiagnostics(registration) {
       }
       return;
     }
-    const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
     const concurrentWrite = origin && origin.revision !== task.revision;
     // Restored jobs retain the writer flag but no command text.
     let write = (origin?.inherited && origin.mayWrite) || workspaceWrite(body.tool, body);
+    const untrackedBackgroundShell = isShell(name) && body.exit_code == null && !failed && !trackedBackgroundWriter;
+    if (origin?.writerId && !late && !trackedBackgroundWriter) {
+      emit(task, "writer_finished", {
+        writer_id: origin.writerId,
+        mutated: !!write || untrackedBackgroundShell,
+        paths: fsOperands(exec).slice(0, 32),
+      });
+    } else if (write && (!origin?.writerId || late)) {
+      emit(task, "mutation_observed", { paths: fsOperands(exec).slice(0, 32), source: name });
+    }
     const shell = isShell(body.tool);
     if (shell && scratchCleanup(body.command)) {
       checkpoint(task);
@@ -6432,11 +6548,17 @@ function taskDiagnostics(registration) {
     const task = tasks.get(key(agent));
     if (!task || task.finished || task.restored) return;
     await task.ready;
-    if (task.cancelled || !task.requirements.length) return;
+    if (task.cancelled) return;
+    if (!task.requirements.length) {
+      await emit(task, "report_submitted", { report_text: task.claim || "" });
+      return evaluate(task, "fallback");
+    }
     const experimental = experimentalMode(registration.config);
     const activeEvidence = (task.evidence || []).filter(entry => entry?.status !== "stale");
     if (task.resumed && activeEvidence.length === 0 && (!experimental || !task.revision || task.unknownWriter ||
         Array.from(task.jobs.values()).some(job => job.mayWrite))) {
+      await emit(task, "report_submitted", { report_text: task.claim || "" });
+      await evaluate(task, "turn_stop");
       task.phase = "monitor";
       setNotice(task, "Resume needs a fresh observation or check before acceptance.", {
         diagnosticId: task.lastDiagnosticId, kind: "resume", reason: "resume_without_evidence",
@@ -6571,6 +6693,10 @@ function taskDiagnostics(registration) {
       if (!task) return { verdict: "unavailable", summary: "No active owner task.", findings: [] };
       await task.ready;
       if (task.resumed && task.evidence.length === 0) {
+        if (kind === "acceptance") {
+          await emit(task, "report_submitted", { report_text: task.claim || "" });
+          await evaluate(task, "fallback");
+        }
         return { verdict: "unavailable", summary: "Resume needs a fresh observation or check.", findings: [] };
       }
       const items = kind === "acceptance" ? [] : (args?.items || []).map((item) => diagnosticText(item, 1600));
@@ -6642,7 +6768,55 @@ function taskDiagnostics(registration) {
     experimental: () => experimentalMode(registration.config),
     dispatch(exec) {
       const task = tasks.get(key(exec.agent));
-      if (task) starts.set(exec, { task, revision: task.revision });
+      if (!task) return;
+      const start = { task, revision: task.revision };
+      starts.set(exec, start);
+      if (!exec.name.startsWith("witness_") && !["run_check", "read_check_log", "job_output", "todo_write", "exit_plan_mode"].includes(exec.name)
+          && workspaceWrite(exec.name, { command: commandOf(exec) })) {
+        start.writerId = randomUUID();
+        return emit(task, "writer_started", { writer_id: start.writerId, tool: exec.name });
+      }
+    },
+    checkStarted(check_id, args, exec) {
+      const task = tasks.get(key(exec?.agent));
+      if (!task || task.cancelled || !registration.controlToken) return;
+      let spec;
+      try {
+        spec = classifyCheckInvocation({ ...args, workspace: workspaceOf() });
+      } catch {
+        spec = { may_mutate: true };
+      }
+      task.openChecks = task.openChecks instanceof Set ? task.openChecks : new Set();
+      task.openChecks.add(check_id);
+      return emit(task, "check_started", {
+        may_write: spec.may_mutate !== false,
+        check_id, command: diagnosticText(args?.program || "", 256), workspace_root: workspaceOf(),
+      });
+    },
+    checkAborted(check_id, value, exec) {
+      const task = tasks.get(key(exec?.agent));
+      if (!task || task.cancelled || !task.openChecks?.delete(check_id)) return;
+      const statusRaw = typeof value?.status === "string" && value.status ? value.status : "infrastructure_error";
+      const exitCode = Number.isInteger(value?.exit_code) ? value.exit_code : null;
+      const rawTail = typeof value?.output_tail === "string" ? value.output_tail : "";
+      const scrubbedTail = rawTail
+        ? clipUtf8Tail(redactDiagnostic(rawTail).text, WIRE_LIMITS.outputTailBytes)
+        : "";
+      return emit(task, "check_finished", {
+        check_id,
+        status: statusRaw,
+        check: {
+          check_id,
+          verifier_kind: typeof value?.verifier_kind === "string" ? value.verifier_kind : "unknown",
+          verification_scope: "non_proof",
+          proof_eligible: false,
+          authorization: typeof value?.authorization === "string" ? value.authorization : "allowed",
+          cleanup_incomplete: value?.cleanup_incomplete === true,
+          exit_code: exitCode,
+          freshness: "unknown",
+        },
+        output_tail: scrubbedTail,
+      });
     },
     claim(session, message) {
       const task = tasks.get(session);
@@ -6701,17 +6875,13 @@ function taskDiagnostics(registration) {
     goalsRequestContext(subject) {
       const task = tasks.get(key(subject));
       if (!task || task.cancelled) return null;
-      const taskId = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
-        .digest("hex").slice(0, 16));
+      const taskId = taskIdentity(task);
       return { taskRef: task, taskId, headers: task.headers || null };
     },
     taskIdOf(agent) {
       const task = tasks.get(key(agent));
       if (!task || task.cancelled) return "";
-      return task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
-        .digest("hex").slice(0, 16));
+      return taskIdentity(task);
     },
     cacheGoals(agent, snapshot, expected = {}) {
       const task = tasks.get(key(agent));
@@ -6728,9 +6898,7 @@ function taskDiagnostics(registration) {
       const task = tasks.get(key(agent));
       if (!task || task.cancelled || !registration.base) return;
       const headers = { ...(task.headers || {}), "x-witness-contract-role": "worker" };
-      const taskId = task.taskId || (task.taskId = createHash("sha256")
-        .update(`${task.headers?.["x-witness-session"] || ""}\0${task.headers?.["x-witness-agent"] || ""}\0${task.goal || ""}\0${task.turn ?? ""}`)
-        .digest("hex").slice(0, 16));
+      const taskId = taskIdentity(task);
       postJsonResult(registration.base, "/witness/goals", { task_id: taskId, full: false }, 500, headers)
         .then((res) => {
           if (!res.ok || !res.data || task.cancelled || tasks.get(key(agent)) !== task) return;
@@ -7055,6 +7223,7 @@ export function buildCompactionAnchor({ compactionId = "", task = null, local = 
     "Open checks:",
     ...(openLines.length ? openLines : ["- (none recorded)"]),
   ];
+  if (rawRemaining.length > 10 || rawAssumptions.length > 5) lines.push("[goals truncated]");
   let text = lines.join("\n");
   if (Buffer.byteLength(text, "utf8") > 3500) {
     const marker = "\n[anchor truncated]";

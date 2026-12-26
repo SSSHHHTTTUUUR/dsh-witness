@@ -346,6 +346,9 @@ def scratch_root():
 
 
 def main(args):
+    # A parent harness may supply a capability it retains outside the worker.
+    authority_token = os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN", "").strip()
+    os.environ.pop("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE", None)
     profile = "headless"
     if args[:2] in (["--profile", "tui"], ["--profile", "dsh-tui"]):
         profile, args = "dsh-tui", args[2:]
@@ -412,6 +415,11 @@ def main(args):
         token = secrets.token_hex(32)
         control = temp / "control"
         control.write_text(token)
+        private = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="witness-authority-"))
+        authority = Path(private) / "orchestrator"
+        with os.fdopen(os.open(authority, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as output:
+            output.write(authority_token or secrets.token_hex(32))
+        proxy_env["DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE"] = str(authority)
         port = temp / "port"
         patch = temp / "patch.yml"
         loader = loader_path()
@@ -434,6 +442,7 @@ def main(args):
             info = checks_dir.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise ValueError("check log root must be a private directory owned by the current user")
+            proxy_env["DSH_WITNESS_CHECK_LOG_DIR"] = str(checks_dir)
             dsh_env["DSH_WITNESS_CHECK_LOG_DIR"] = str(checks_dir)
             run = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=scratch_base))
             scratch = Path(run) / "scratch"
@@ -446,6 +455,7 @@ def main(args):
             try:
                 base_url, config = endpoint(proxy, port, log)
                 control.unlink()
+                authority.unlink()
                 if args == ["--check"]:
                     proxy_rev = config.get("proxy_revision", "unknown")
                     bridge_rev = repo_revision()

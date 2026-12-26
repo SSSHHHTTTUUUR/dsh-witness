@@ -78,7 +78,10 @@ async fn spawn_proxy(tag: &str) -> (SocketAddr, PathBuf, PathBuf, Arc<AtomicUsiz
         port_file: None,
         control_token_file: Some(token_path),
     };
-    let settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
+    let mut settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
+    settings.orchestrator_token = Some("authority".into());
+    settings.workspace_root = dir.join("workspace");
+    fs::create_dir(&settings.workspace_root).unwrap();
     let app = ProxyApp::new(settings).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -105,7 +108,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(res.status(), 403);
 
     // Worker role cannot register contract -> 403.
-    let contract_body = json!({
+    let contract_body = json!({"expected_revision":0, "idempotency_key":"first",
         "task_id": "task-1",
         "task_mode": "fix",
         "obligations": [
@@ -162,7 +165,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         }
         let response = client
             .post(format!("{base}/witness/contracts"))
-            .header("x-witness-control-token", "stage2b-secret-token")
+            .header("x-witness-control-token", "authority")
             .header("x-witness-session", "sess-a")
             .header("x-witness-agent", "agent-1")
             .header("x-witness-contract-role", "orchestrator")
@@ -175,7 +178,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     // Orchestrator registers explicit contract -> rev 1.
     let reg: Value = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "authority")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("x-witness-contract-role", "orchestrator")
@@ -192,7 +195,45 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(reg["remaining"].as_array().unwrap().len(), 1);
     assert_eq!(reg["assumptions"].as_array().unwrap().len(), 1);
 
-    // Missing or duplicate x-witness-contract-role headers fail closed -> 403.
+    for (token, payload, status) in [
+        ("authority", contract_body.clone(), 200),
+        ("worker", contract_body.clone(), 403),
+        ("stage2b-secret-token", contract_body.clone(), 403),
+        (
+            "authority",
+            {
+                let mut v = contract_body.clone();
+                v["allow_weaken"] = true.into();
+                v
+            },
+            409,
+        ),
+        (
+            "authority",
+            {
+                let mut v = contract_body.clone();
+                v["idempotency_key"] = Value::Null;
+                v
+            },
+            409,
+        ),
+    ] {
+        let res = client
+            .post(format!("{base}/witness/contracts"))
+            .header("x-witness-control-token", token)
+            .header("x-witness-session", "sess-a")
+            .header("x-witness-agent", "agent-1")
+            .header("x-witness-contract-role", "orchestrator")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+        if status == 200 {
+            assert_eq!(res.json::<Value>().await.unwrap()["contract_revision"], 1);
+        }
+    }
+    // The worker credential fails regardless of role headers.
     let missing_role = client
         .post(format!("{base}/witness/contracts"))
         .header("x-witness-control-token", "stage2b-secret-token")
@@ -218,10 +259,12 @@ async fn contracts_immutability_goals_delta_and_isolation() {
 
     // Removing an assumption that affects a blocking obligation fails with 409.
     let mut weaken_body = contract_body.clone();
+    weaken_body["expected_revision"] = 1.into();
+    weaken_body["idempotency_key"] = Value::Null;
     weaken_body["assumptions"] = json!([]);
     let weaken_res = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "authority")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("x-witness-contract-role", "orchestrator")
@@ -232,7 +275,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     assert_eq!(weaken_res.status(), 409);
 
     // Explicit allow_weaken=true bumps contract revision to 2.
-    let amend_body = json!({
+    let amend_body = json!({"expected_revision":1,
         "task_id": "task-1",
         "task_mode": "fix",
         "allow_weaken": true,
@@ -253,7 +296,7 @@ async fn contracts_immutability_goals_delta_and_isolation() {
     });
     let amended: Value = client
         .post(format!("{base}/witness/contracts"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "authority")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .header("x-witness-contract-role", "orchestrator")
@@ -345,10 +388,39 @@ async fn contracts_immutability_goals_delta_and_isolation() {
         .unwrap();
     assert_eq!(huge_goals.status(), 413);
 
-    // Reset clears goal store.
+    // A worker reset only resets workflow and heuristic state.
+    let scoped = |path: &str| {
+        client
+            .post(format!("{base}/witness/{path}"))
+            .header("x-witness-session", "sess-a")
+            .header("x-witness-agent", "agent-1")
+            .header("x-witness-control-token", "stage2b-secret-token")
+    };
+    assert_eq!(
+        scoped("control")
+            .json(&json!({"command":"reset"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for i in 0..70 {
+        assert_eq!(scoped("evaluate").json(&json!({"task_id":format!("h{i}"),"goal":"inspect","evaluation_source":"fallback"})).send().await.unwrap().status(),200);
+    }
+    let pinned = scoped("goals")
+        .json(&json!({"task_id":"task-1","full":true}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(pinned["contract_revision"], 2);
+    // Orchestrator reset clears goal store.
     let _ = client
         .post(format!("{base}/witness/control"))
-        .header("x-witness-control-token", "stage2b-secret-token")
+        .header("x-witness-control-token", "authority")
         .header("x-witness-session", "sess-a")
         .header("x-witness-agent", "agent-1")
         .json(&json!({ "command": "reset" }))
@@ -421,6 +493,32 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
         ]
     });
 
+    let scoped = |path: &str| {
+        client
+            .post(format!("{base}/witness/{path}"))
+            .header(
+                "x-witness-control-token",
+                if path == "contracts" {
+                    "authority"
+                } else {
+                    "stage2b-secret-token"
+                },
+            )
+            .header("x-witness-session", "sess-shadow")
+            .header("x-witness-agent", "agent-1")
+    };
+    for event in [
+        json!({"type":"task_started","event_id":"begin","task_id":"task-shadow-1"}),
+        json!({"type":"mutation_observed","event_id":"edit","task_id":"task-shadow-1","source":"edit","paths":[]}),
+        json!({"type":"check_started","event_id":"start","task_id":"task-shadow-1","check_id":"chk-1"}),
+        json!({"type":"check_finished","event_id":"finish","task_id":"task-shadow-1","check_id":"chk-1",
+        "check":diagnose_body["evidence"][0]["check"],"output_tail":diagnose_body["evidence"][0]["output_tail"]}),
+    ] {
+        assert_eq!(
+            scoped("events").json(&event).send().await.unwrap().status(),
+            200
+        );
+    }
     let resp: Value = client
         .post(format!("{base}/witness/diagnose"))
         .header("x-witness-control-token", "stage2b-secret-token")
@@ -471,15 +569,8 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
 
     // A real report can confirm a log fact but cannot replace a missing format run.
-    let scoped = |path: &str| {
-        client
-            .post(format!("{base}/witness/{path}"))
-            .header("x-witness-control-token", "stage2b-secret-token")
-            .header("x-witness-session", "sess-shadow")
-            .header("x-witness-agent", "agent-1")
-    };
     let registered=scoped("contracts").header("x-witness-contract-role","orchestrator").json(&json!({
-        "task_id":"task-shadow-1","task_mode":"fix","obligations":[
+        "expected_revision":1,"task_id":"task-shadow-1","task_mode":"fix","obligations":[
             {"id":"tests","origin":"user","blocking":true,"phase":"any","kind":{"type":"check_pass","verifier_kind":"test","required_scope":"full","require_non_zero_tests":true}},
             {"id":"format","origin":"user","blocking":true,"phase":"any","kind":{"type":"check_pass","verifier_kind":"format","required_scope":"format"}},
             {"id":"log","origin":"user","blocking":true,"phase":"any","kind":{"type":"log_fact","needle":"3 passed","source_goal_id":"tests","require_in_report":true}},
@@ -535,4 +626,374 @@ async fn diagnose_shadow_preserves_legacy_response_and_logs_verdicts() {
     assert!(last_line.get("shadow_acceptance_error").is_none());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ledger_history_duplicate_and_overlap() {
+    let (addr, logs, dir, calls) = spawn_proxy("timeline").await;
+    let client = Client::new();
+    let post = |path: &str| {
+        client
+            .post(format!("http://{addr}/witness/{path}"))
+            .header("x-witness-session", "s")
+            .header("x-witness-agent", "a")
+            .header(
+                "x-witness-control-token",
+                if path == "contracts" {
+                    "authority"
+                } else {
+                    "stage2b-secret-token"
+                },
+            )
+    };
+    let contract = json!({"task_id":"t","expected_revision":0,"task_mode":"fix","obligations":[
+        {"id":"before","origin":"user","blocking":true,"phase":"baseline","kind":{"type":"check_pass","verifier_kind":"compile","required_scope":"compile"}},
+        {"id":"after","origin":"user","blocking":true,"phase":"post_edit","kind":{"type":"check_pass","verifier_kind":"compile","required_scope":"compile"}}]});
+    assert_eq!(
+        post("contracts")
+            .json(&contract)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let send = |event: Value| {
+        let request = post("events").json(&event);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let start = |id: &str| json!({"task_id":"t","event_id":format!("s-{id}"),"type":"check_started","check_id":id});
+    let finish = |id: &str| {
+        json!({"task_id":"t","event_id":format!("f-{id}"),"type":"check_finished","check_id":id,"check":{
+        "verifier_kind":"compile","verification_scope":"compile","proof_eligible":true,"authorization":"allowed",
+        "cleanup_incomplete":false,"exit_code":0,"workspace_revision":900,"start_revision":900,"end_revision":900}})
+    };
+    let edit = |id: &str| json!({"task_id":"t","event_id":id,"type":"mutation_observed","source":"edit","paths":["a"]});
+    let evaluate = || {
+        let request =
+            post("evaluate").json(&json!({"task_id":"t","evaluation_source":"turn_stop"}));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    for (i, id) in ["a", "b", "c"].iter().enumerate() {
+        if i > 0 {
+            fs::write(dir.join("workspace/a"), id).unwrap();
+            let first = send(edit(id)).await;
+            assert_eq!(first, send(edit(id)).await);
+            assert_eq!(first["workspace_generation"], i);
+            assert_eq!(first["first_mutation_generation"], 1);
+            assert_eq!(evaluate().await["satisfied_deterministic"], 1);
+        }
+        send(start(id)).await;
+        send(finish(id)).await;
+    }
+    let shadow = evaluate().await;
+    assert_eq!(shadow["status"], "accepted", "{shadow}");
+    assert_eq!(shadow["ledger_events_count"], 8);
+    assert_eq!(shadow["workspace_generation"], 2);
+    assert_eq!(shadow["diff_scan_complete"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let result=post("diagnose").json(&json!({"kind":"acceptance","metadata":{"task_id":"t"},"goal":"compile","requirements":["Compile"],"evidence":[]})).send().await.unwrap();
+    assert_eq!(result.status(), 200);
+    let log: Value =
+        serde_json::from_str(fs::read_to_string(logs).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(log["shadow_acceptance"]["satisfied_deterministic"], 2);
+    assert_eq!(send(edit("b")).await["workspace_generation"], 1);
+    let collision=post("events").json(&json!({"type":"mutation_observed","task_id":"t","event_id":"b","paths":[],"source":"other"})).send().await.unwrap();
+    assert_eq!(collision.status(), 409);
+    send(start("d")).await;
+    send(edit("during")).await;
+    send(finish("d")).await;
+    assert_eq!(evaluate().await["satisfied_deterministic"], 1);
+    send(start("e")).await;
+    send(json!({"task_id":"t","event_id":"ws","type":"writer_started","writer_id":"w","tool":"edit"})).await;
+    send(json!({"task_id":"t","event_id":"wf","type":"writer_finished","writer_id":"w","mutated":false,"paths":[]})).await;
+    send(finish("e")).await;
+    assert_eq!(evaluate().await["satisfied_deterministic"], 1);
+    send(start("f")).await;
+    fs::write(dir.join("workspace/a"), "z").unwrap();
+    assert_eq!(send(finish("f")).await["workspace_generation"], 4);
+    assert_eq!(evaluate().await["satisfied_deterministic"], 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stage3b_goals_projection_history_lost_and_error_telemetry() {
+    let (addr, logs, dir, calls) = spawn_proxy("stage3b").await;
+    let client = Client::new();
+    let other_dir = dir.join("other");
+    fs::create_dir(&other_dir).unwrap();
+    let post = |session: &str, path: &str| {
+        client
+            .post(format!("http://{addr}/witness/{path}"))
+            .header("x-witness-session", session)
+            .header("x-witness-agent", "a")
+            .header(
+                "x-witness-control-token",
+                if path == "contracts" {
+                    "authority"
+                } else {
+                    "stage2b-secret-token"
+                },
+            )
+    };
+
+    // 1. Register contract -> check_started + passing check_finished ->
+    // POST /witness/goals immediately reports satisfied (0 remaining) WITHOUT
+    // calling /witness/diagnose or /witness/evaluate.
+    let contract = json!({
+        "task_id": "t-proj",
+        "expected_revision": 0,
+        "task_mode": "fix",
+        "obligations": [{
+            "id": "compile",
+            "origin": "user",
+            "blocking": true,
+            "phase": "any",
+            "kind": {"type": "check_pass", "verifier_kind": "compile", "required_scope": "compile"}
+        }]
+    });
+    assert_eq!(
+        post("s-proj", "contracts")
+            .json(&contract)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let spoofed = post("s-proj", "events")
+        .json(&json!({
+            "task_id": "t-proj",
+            "event_id": "spoof",
+            "type": "task_started",
+            "workspace_root": other_dir
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), 409);
+
+    assert_eq!(
+        post("s-proj", "events")
+            .json(&json!({
+                "task_id": "t-proj",
+                "event_id": "ts",
+                "type": "task_started",
+                "workspace_root": dir.join("workspace")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        post("s-proj", "events")
+            .json(&json!({
+                "task_id": "t-proj",
+                "event_id": "cs",
+                "type": "check_started",
+                "check_id": "chk-1",
+                "may_write": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        post("s-proj", "events")
+            .json(&json!({
+                "task_id": "t-proj",
+                "event_id": "cf",
+                "type": "check_finished",
+                "check_id": "chk-1",
+                "status": "passed",
+                "check": {
+                    "verifier_kind": "compile",
+                    "verification_scope": "compile",
+                    "proof_eligible": true,
+                    "authorization": "allowed",
+                    "cleanup_incomplete": false,
+                    "exit_code": 0
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let goals: Value = post("s-proj", "goals")
+        .json(&json!({"task_id": "t-proj", "full": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(goals["satisfied"], 1, "{goals}");
+    assert_eq!(goals["remaining"].as_array().unwrap().len(), 0, "{goals}");
+    assert_eq!(goals["status"], "accepted", "{goals}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. history_lost on a non-report_submitted event fails closed immediately
+    // and rejects subsequent events with 507.
+    assert_eq!(
+        post("s-proj", "events")
+            .json(&json!({
+                "task_id": "t-proj",
+                "event_id": "lost",
+                "type": "mutation_observed",
+                "source": "edit",
+                "paths": [],
+                "history_lost": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        post("s-proj", "events")
+            .json(&json!({
+                "task_id": "t-proj",
+                "event_id": "after-lost",
+                "type": "mutation_observed",
+                "source": "edit",
+                "paths": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        507
+    );
+    let lost_goals: Value = post("s-proj", "goals")
+        .json(&json!({"task_id": "t-proj", "full": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(lost_goals["status"], "accepted", "{lost_goals}");
+    let lost_eval: Value = post("s-proj", "evaluate")
+        .json(&json!({"task_id": "t-proj", "evaluation_source": "turn_stop"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(lost_eval["status"], "accepted", "{lost_eval}");
+    assert_eq!(lost_eval["changed_files_complete"], false);
+    assert_eq!(lost_eval["diff_scan_complete"], false);
+
+    // 3. history_lost on a check_finished whose check_started was dropped (409)
+    // still persists overflow fail-closed.
+    assert_eq!(
+        post("s-orphan", "events")
+            .json(&json!({
+                "task_id": "t-orphan",
+                "event_id": "cf-orphan",
+                "type": "check_finished",
+                "check_id": "missing",
+                "history_lost": true,
+                "check": {"exit_code": 0}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        post("s-orphan", "events")
+            .json(&json!({
+                "task_id": "t-orphan",
+                "event_id": "after-orphan",
+                "type": "task_started"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        507
+    );
+
+    // 4. Whitespace-padded task_id rejected with 400 on /witness/evaluate.
+    assert_eq!(
+        post("s-proj", "evaluate")
+            .json(&json!({"task_id": " t-proj ", "evaluation_source": "turn_stop"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // 5. Exhaust explicit contract capacity (64) on a scope and confirm
+    // /witness/evaluate returns 429 and logs scrubbed shadow_acceptance_error.
+    for i in 0..64 {
+        let req = json!({
+            "task_id": format!("cap-{i}"),
+            "expected_revision": 0,
+            "task_mode": "fix",
+            "obligations": [{
+                "id": "c",
+                "origin": "user",
+                "blocking": true,
+                "phase": "any",
+                "kind": {"type": "check_pass", "verifier_kind": "compile", "required_scope": "compile"}
+            }]
+        });
+        assert_eq!(
+            post("s-cap", "contracts")
+                .json(&req)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let cap_res = post("s-cap", "evaluate")
+        .json(&json!({"task_id": "cap-overflow", "evaluation_source": "turn_stop"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_res.status(), 429);
+    let last_line: Value =
+        serde_json::from_str(fs::read_to_string(&logs).unwrap().lines().last().unwrap()).unwrap();
+    assert!(
+        last_line["shadow_acceptance_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{last_line}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
 }

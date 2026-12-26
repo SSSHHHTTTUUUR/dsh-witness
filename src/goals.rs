@@ -10,13 +10,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use witness_core::{
     evaluate, fnv1a128_hex, validate_forbidden_pattern, AcceptanceStatus, AcceptanceVerdict,
-    Assumption, Contract, EvidenceStore, FileDiffExcerpt, GoalId, Obligation, ObligationKind,
-    ObligationOrigin, Phase, ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict,
-    ReviewerKind, TaskMode, WorkspaceSnapshot, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS,
+    Assumption, Contract, EvidenceStore, GoalId, Obligation, ObligationKind, ObligationOrigin,
+    Phase, ProofStatus, ReportStatus, RequiredScope, ReviewRecord, ReviewVerdict, ReviewerKind,
+    TaskMode, WorkspaceSnapshot, MAX_ALLOWED_PATHS, MAX_FORBIDDEN_PATTERNS,
 };
 
-use crate::acceptance_replay::evidence_store_from_diagnostics;
 use crate::diagnostics::{self, scrub};
+use crate::{
+    ledger::{workspace_root_matches, Event, Ledger, StateKey},
+    sha256::digest,
+};
+use std::{path::PathBuf, time::Instant};
 
 const MAX_TASKS_PER_SCOPE: usize = 64;
 const MAX_OBLIGATIONS: usize = 64;
@@ -39,8 +43,7 @@ fn clip_utf8_bytes(text: &str, max: usize) -> String {
 }
 
 fn valid_clean_id(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty() && trimmed.len() <= MAX_ID_BYTES && scrub(trimmed) == trimmed
+    !raw.is_empty() && raw.trim() == raw && raw.len() <= MAX_ID_BYTES && scrub(raw) == raw
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,9 +62,11 @@ impl ContractSource {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContractRequest {
+    expected_revision: u64,
+    idempotency_key: Option<String>,
     pub(crate) task_id: String,
     #[serde(default)]
     pub(crate) contract_id: Option<String>,
@@ -115,6 +120,15 @@ pub(crate) struct GoalsResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ShadowAcceptanceLog {
+    evaluation_source: String,
+    workspace_generation: u64,
+    ledger_events_count: usize,
+    snapshot_complete: bool,
+    changed_files_complete: bool,
+    diff_scan_complete: bool,
+    unresolved_by_reason: BTreeMap<String, usize>,
+    evaluation_ms: u64,
+    snapshot_ms: u64,
     pub(crate) contract_revision: u64,
     pub(crate) contract_source: &'static str,
     pub(crate) status: String,
@@ -148,6 +162,10 @@ struct TaskGoalState {
 
 #[derive(Debug, Default)]
 pub(crate) struct GoalStore {
+    root: PathBuf,
+    ledgers: BTreeMap<String, Ledger>,
+    retries: BTreeMap<(String, String), (String, GoalsResponse)>,
+    pending: BTreeMap<String, std::sync::Weak<()>>,
     tasks: BTreeMap<String, TaskGoalState>,
     order: VecDeque<String>,
     latest_task_id: Option<String>,
@@ -378,61 +396,151 @@ fn recompute(state: &mut TaskGoalState, reviews: Vec<ReviewRecord>) {
 }
 
 pub(crate) struct ShadowContext {
-    contract_at_capture: Option<(u64, String)>,
+    ticket: std::sync::Arc<()>,
+    key: Option<StateKey>,
+    version: u64,
     task_id: String,
     goal: String,
     requirements: Vec<String>,
     requirement_specs: Vec<(String, String)>,
-    store: Result<EvidenceStore, String>,
+    report: Option<String>,
+    pub source: String,
 }
 
 impl ShadowContext {
     pub(crate) fn capture(
-        goals: &GoalStore,
+        goals: &mut GoalStore,
         session_id: &str,
         agent_id: &str,
         input: &diagnostics::Input,
     ) -> Self {
         let task_id = derive_task_id(session_id, agent_id, input);
-        let store = evidence_store_from_diagnostics(
-            input.evidence(),
-            &task_id,
-            session_id,
-            input.report_text(),
-            Vec::new(),
-        );
+        let ticket = std::sync::Arc::new(());
+        goals.pending.retain(|_, v| v.strong_count() > 0);
+        let report = input.report_text();
+        let key = goals.state_key(&task_id, report.as_deref());
+        let version = goals.ledgers.get(&task_id).map_or(0, |l| l.version);
+        if goals.pending.len() < MAX_TASKS_PER_SCOPE || goals.pending.contains_key(&task_id) {
+            goals
+                .pending
+                .insert(task_id.clone(), std::sync::Arc::downgrade(&ticket));
+        }
         let requirement_specs = input
             .requirement_specs()
             .iter()
             .map(|r| (r.id.clone(), r.text.clone()))
             .collect();
         Self {
-            contract_at_capture: goals.contract_identity(&task_id),
+            ticket,
+            key,
+            version,
             task_id,
             goal: input.goal().to_string(),
             requirements: input.requirements().to_vec(),
             requirement_specs,
-            store,
+            report,
+            source: "diagnose".into(),
         }
     }
 }
 
 impl GoalStore {
-    pub(crate) fn clear(&mut self) {
-        self.tasks.clear();
-        self.order.clear();
-        self.latest_task_id = None;
-    }
-
-    fn touch_task(&mut self, task_id: &str) {
-        self.order.retain(|id| id != task_id);
-        self.order.push_back(task_id.to_string());
-        self.latest_task_id = Some(task_id.to_string());
-        while self.order.len() > MAX_TASKS_PER_SCOPE {
-            if let Some(evicted) = self.order.pop_front() {
-                self.tasks.remove(&evicted);
-            }
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            ..Default::default()
         }
+    }
+    fn pinned(&self, id: &str) -> bool {
+        self.tasks
+            .get(id)
+            .is_some_and(|s| s.contract_source == ContractSource::Explicit)
+    }
+    pub fn has_pins(&self) -> bool {
+        self.tasks.keys().any(|id| self.pinned(id))
+    }
+    pub fn clear(&mut self, explicit: bool) {
+        self.pending.clear();
+        let remove = self
+            .order
+            .iter()
+            .filter(|id| explicit || !self.pinned(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in remove {
+            self.remove(&id);
+        }
+        self.latest_task_id = self.order.back().cloned();
+    }
+    fn remove(&mut self, id: &str) {
+        self.tasks.remove(id);
+        self.ledgers.remove(id);
+        self.pending.remove(id);
+        self.retries.retain(|(task, _), _| task != id);
+        self.order.retain(|key| key != id);
+    }
+    fn touch_task(&mut self, id: &str) {
+        self.order.retain(|key| key != id);
+        self.order.push_back(id.into());
+        self.latest_task_id = Some(id.into());
+    }
+    fn ensure(&mut self, id: &str, trusted: bool) -> Result<(), (u16, String)> {
+        if self.ledgers.contains_key(id) {
+            return Ok(());
+        }
+        if self.order.len() >= MAX_TASKS_PER_SCOPE {
+            let evict = self
+                .order
+                .iter()
+                .find(|k| !self.pinned(k))
+                .cloned()
+                .ok_or((429, "explicit contract capacity exhausted".into()))?;
+            self.remove(&evict);
+        }
+        self.ledgers
+            .insert(id.into(), Ledger::new(&self.root, trusted)?);
+        self.touch_task(id);
+        Ok(())
+    }
+    pub fn ingest(&mut self, session: &str, e: Event, size: usize) -> Result<Value, (u16, String)> {
+        let id = e.task_id.clone();
+        if !valid_clean_id(&id) || !valid_clean_id(&e.event_id) {
+            return Err((400, "invalid identifiers".into()));
+        }
+        if e.workspace_root
+            .as_ref()
+            .is_some_and(|p| !workspace_root_matches(&self.root, p))
+        {
+            return Err((409, "workspace root mismatch".into()));
+        }
+        let created = !self.ledgers.contains_key(&id);
+        self.ensure(&id, e.establishes_baseline())?;
+        let l = self.ledgers.get_mut(&id).unwrap();
+        let before = l.version;
+        let result = l.ingest(session, e, size);
+        let overflowed = l.is_overflow();
+        if before != l.version {
+            let (ev, ws) = l.projected();
+            if let Some(state) = self.tasks.get_mut(&id) {
+                state.last_evidence = ev;
+                state.last_workspace = ws;
+                recompute(state, vec![]);
+            }
+            self.touch_task(&id);
+        }
+        if created && result.is_err() && !overflowed {
+            self.remove(&id);
+            self.latest_task_id = self.order.back().cloned();
+        }
+        result
+    }
+    fn state_key(&self, id: &str, report: Option<&str>) -> Option<StateKey> {
+        self.ledgers.get(id).map(|l| {
+            l.key(
+                self.tasks.get(id).map_or(0, |s| s.contract.revision),
+                report,
+            )
+        })
     }
 
     pub(crate) fn upsert_explicit_contract(
@@ -440,7 +548,7 @@ impl GoalStore {
         session_id: &str,
         req: ContractRequest,
     ) -> Result<GoalsResponse, (u16, String)> {
-        let task_id = req.task_id.trim();
+        let task_id = req.task_id.as_str();
         if !valid_clean_id(task_id) {
             return Err((400, "invalid task_id".into()));
         }
@@ -454,6 +562,37 @@ impl GoalStore {
         }
         validate_obligations(&req.obligations)?;
         validate_assumptions(&req.assumptions)?;
+
+        let payload = digest(&serde_json::to_vec(&req).unwrap());
+        let retry = req
+            .idempotency_key
+            .as_ref()
+            .map(|k| (task_id.to_string(), k.clone()));
+        if let Some(key) = &retry {
+            if !valid_clean_id(&key.1) {
+                return Err((400, "invalid idempotency_key".into()));
+            }
+            if let Some((hash, response)) = self.retries.get(key) {
+                return if hash == &payload {
+                    Ok(response.clone())
+                } else {
+                    Err((409, "idempotency key conflict".into()))
+                };
+            }
+            if self.retries.keys().filter(|(id, _)| id == task_id).count() >= 64 {
+                return Err((507, "retry capacity exhausted".into()));
+            }
+        }
+        let revision_ok = match self.tasks.get(task_id) {
+            None => req.expected_revision == 0,
+            Some(s) if s.contract_source == ContractSource::ShadowHeuristic => {
+                req.expected_revision == 0 || req.expected_revision == s.contract.revision
+            }
+            Some(s) => req.expected_revision == s.contract.revision,
+        };
+        if !revision_ok {
+            return Err((409, "stale contract revision".into()));
+        }
 
         let obligations: Vec<Obligation> = req.obligations.iter().map(scrub_obligation).collect();
         let assumptions: Vec<Assumption> = req.assumptions.iter().map(scrub_assumption).collect();
@@ -521,19 +660,24 @@ impl GoalStore {
                     inv.insert(o.id.0.clone(), "contract_amended".into());
                 }
             }
-            (
-                existing.contract.revision.saturating_add(1),
-                existing.last_evidence.clone(),
-                existing.last_workspace.clone(),
-                inv,
-            )
+            let (ev, ws) = self
+                .ledgers
+                .get(task_id)
+                .map(Ledger::projected)
+                .unwrap_or_else(|| {
+                    (
+                        existing.last_evidence.clone(),
+                        existing.last_workspace.clone(),
+                    )
+                });
+            (existing.contract.revision.saturating_add(1), ev, ws, inv)
         } else {
-            (
-                1,
-                EvidenceStore::default(),
-                default_workspace(),
-                BTreeMap::new(),
-            )
+            let (ev, ws) = self
+                .ledgers
+                .get(task_id)
+                .map(Ledger::projected)
+                .unwrap_or_else(|| (EvidenceStore::default(), default_workspace()));
+            (1, ev, ws, BTreeMap::new())
         };
 
         let contract_id = req
@@ -577,6 +721,10 @@ impl GoalStore {
         // Reviews are scoped to a single contract revision.
         recompute(&mut state, Vec::new());
         let resp = build_goals_response(&mut state, true, None, None);
+        self.ensure(task_id, true)?;
+        if let Some(key) = retry {
+            self.retries.insert(key, (payload, resp.clone()));
+        }
         self.tasks.insert(task_id.to_string(), state);
         self.touch_task(task_id);
         Ok(resp)
@@ -603,25 +751,42 @@ impl GoalStore {
         )
     }
 
-    fn contract_identity(&self, task_id: &str) -> Option<(u64, String)> {
-        self.tasks
-            .get(task_id)
-            .map(|s| (s.contract.revision, s.contract.hash.clone()))
-    }
-
     pub(crate) fn record_shadow_acceptance(
         &mut self,
         session_id: &str,
         ctx: ShadowContext,
         legacy_result: &Value,
-    ) -> Result<ShadowAcceptanceLog, String> {
+    ) -> Result<ShadowAcceptanceLog, (u16, String)> {
         let task_id = ctx.task_id;
-        if ctx.contract_at_capture != self.contract_identity(&task_id) {
-            return Err("contract changed during diagnosis".into());
+        if !self
+            .pending
+            .get(&task_id)
+            .is_some_and(|p| p.ptr_eq(&std::sync::Arc::downgrade(&ctx.ticket)))
+            || self.state_key(&task_id, ctx.report.as_deref()) != ctx.key
+            || self.ledgers.get(&task_id).map_or(0, |l| l.version) != ctx.version
+        {
+            return Err((409, "state changed during diagnosis".into()));
         }
-        let store = ctx.store?;
-        let workspace = derive_workspace_snapshot(&store);
-
+        self.pending.remove(&task_id);
+        let start = Instant::now();
+        self.ensure(&task_id, false)?;
+        let ledger = self.ledgers.get_mut(&task_id).unwrap();
+        let review_ready = ledger.review_ready();
+        let (mut store, workspace) = ledger.snapshot();
+        // An unannounced on-disk write can advance the generation during a
+        // judge request. Its response is never evidence for the new bytes.
+        let review_current = review_ready
+            && ctx
+                .key
+                .as_ref()
+                .is_some_and(|k| k.1 == workspace.current_revision)
+            && workspace.changed_files_complete;
+        if store.report_text.is_none() {
+            store.report_text = ctx.report;
+        }
+        let snapshot_ms = start.elapsed().as_millis() as u64;
+        let ledger_events_count = ledger.key(0, None).2 as usize;
+        let eval_start = Instant::now();
         let existing_explicit = self
             .tasks
             .get(&task_id)
@@ -688,7 +853,11 @@ impl GoalStore {
             session_id,
             &task_id,
             state.last_workspace.current_revision,
-            legacy_result,
+            if review_current {
+                legacy_result
+            } else {
+                &Value::Null
+            },
         );
         recompute(state, reviews);
 
@@ -744,7 +913,22 @@ impl GoalStore {
             .into_iter()
             .collect();
 
+        let mut unresolved_by_reason = BTreeMap::new();
+        for goal in &verdict.unresolved {
+            *unresolved_by_reason
+                .entry(enum_snake(goal.reason))
+                .or_default() += 1;
+        }
         let log = ShadowAcceptanceLog {
+            unresolved_by_reason,
+            evaluation_source: ctx.source,
+            workspace_generation: state.last_workspace.current_revision,
+            ledger_events_count,
+            snapshot_complete: state.last_workspace.changed_files_complete,
+            changed_files_complete: state.last_workspace.changed_files_complete,
+            diff_scan_complete: state.last_workspace.diff_scan_complete,
+            evaluation_ms: eval_start.elapsed().as_millis() as u64,
+            snapshot_ms,
             contract_revision: state.contract.revision,
             contract_source: state.contract_source.as_str(),
             status: enum_snake(verdict.status),
@@ -806,7 +990,9 @@ fn build_goals_response(
     let (remaining, assumptions) = if is_delta {
         (Vec::new(), Vec::new())
     } else {
-        state.last_cursor = Some(cursor);
+        if !full && since_revision.is_none() && since_hash.is_none() {
+            state.last_cursor = Some(cursor);
+        }
         let remaining = state
             .last_verdict
             .unresolved
@@ -852,56 +1038,6 @@ fn derive_task_id(session_id: &str, agent_id: &str, input: &diagnostics::Input) 
     }
     let key = format!("{session_id}\0{agent_id}\0{}", input.goal());
     fnv1a128_hex(key.as_bytes())
-}
-
-// Stage 2B shadow limitation: live wire evidence does not yet carry `has_git`
-// or workspace digests, so `DiagnoseReadOnly` `WorkspaceNoMutation` shadow
-// obligations stay `missing_evidence` until digests are plumbed in a later stage.
-fn derive_workspace_snapshot(store: &EvidenceStore) -> WorkspaceSnapshot {
-    let mut current_revision = 0u64;
-    let mut first_mutation_revision: Option<u64> = None;
-    let mut changed_files = BTreeSet::new();
-    let mut diff_excerpts = Vec::new();
-
-    for c in &store.checks {
-        if let Some(r) = c.workspace_revision {
-            current_revision = current_revision.max(r);
-        }
-        if let Some(r) = c.end_revision {
-            current_revision = current_revision.max(r);
-        }
-    }
-    for l in &store.log_reads {
-        if let Some(r) = l.revision {
-            current_revision = current_revision.max(r);
-        }
-    }
-    for e in &store.edit_summaries {
-        if let Some(r) = e.revision {
-            current_revision = current_revision.max(r);
-            first_mutation_revision = Some(first_mutation_revision.map_or(r, |prev| prev.min(r)));
-        }
-        for f in &e.changed_files {
-            changed_files.insert(f.clone());
-            if !e.excerpt.trim().is_empty() {
-                diff_excerpts.push(FileDiffExcerpt {
-                    path: f.clone(),
-                    excerpt: e.excerpt.clone(),
-                });
-            }
-        }
-    }
-    WorkspaceSnapshot {
-        changed_files_complete: false,
-        diff_scan_complete: false,
-        current_revision,
-        first_mutation_revision,
-        has_git: false,
-        baseline_digest: None,
-        current_digest: None,
-        changed_files: changed_files.into_iter().collect(),
-        diff_excerpts,
-    }
 }
 
 fn is_read_only_goal_text(goal: &str) -> bool {
@@ -1163,6 +1299,8 @@ mod tests {
     fn explicit_contract_prevents_weakening_and_supports_delta() {
         let mut store = GoalStore::default();
         let req = ContractRequest {
+            expected_revision: 0,
+            idempotency_key: None,
             task_id: "t1".into(),
             contract_id: None,
             task_mode: TaskMode::Fix,
@@ -1186,6 +1324,7 @@ mod tests {
         assert!(!r1.delta);
         assert_eq!(r1.remaining.len(), 1);
 
+        assert!(!store.query_goals(&GoalsRequest::default()).delta);
         // Delta on repeated read with same state.
         let d = store.query_goals(&GoalsRequest {
             task_id: Some("t1".into()),
@@ -1206,6 +1345,7 @@ mod tests {
 
         // Removing blocking obligation fails with 409 unless allow_weaken=true.
         let mut weakened = req.clone();
+        weakened.expected_revision = 1;
         weakened.obligations[0].id = "replacement".into();
         assert_eq!(
             store
@@ -1249,6 +1389,8 @@ mod tests {
 
         // task_mode downgrade from diagnose_read_only -> fix requires allow_weaken=true.
         let ro_req = ContractRequest {
+            expected_revision: 0,
+            idempotency_key: None,
             task_id: "t-ro".into(),
             contract_id: None,
             task_mode: TaskMode::DiagnoseReadOnly,
@@ -1266,6 +1408,7 @@ mod tests {
             .upsert_explicit_contract("s1", ro_req.clone())
             .unwrap();
         let mut downgraded = ro_req.clone();
+        downgraded.expected_revision = 1;
         downgraded.task_mode = TaskMode::Fix;
         assert_eq!(
             store
@@ -1275,6 +1418,7 @@ mod tests {
             409
         );
         let mut downgraded_ok = ro_req;
+        downgraded_ok.expected_revision = 1;
         downgraded_ok.task_mode = TaskMode::Fix;
         downgraded_ok.allow_weaken = true;
         assert_eq!(
@@ -1314,14 +1458,8 @@ mod tests {
         assert!(!empty_sk.task_id.contains("123456"));
 
         // "unavailable" legacy verdict omits agreement (does not inflate metrics).
-        let ctx = ShadowContext {
-            contract_at_capture: None,
-            task_id: "t-unavail".into(),
-            goal: "Run cargo test".into(),
-            requirements: vec!["Run cargo test".into()],
-            requirement_specs: Vec::new(),
-            store: Ok(EvidenceStore::default()),
-        };
+        let input=diagnostics::Input::parse(serde_json::json!({"kind":"acceptance","goal":"Run cargo test","requirements":["Run cargo test"]})).unwrap();
+        let ctx = ShadowContext::capture(&mut store, "s1", "a", &input);
         let log = store
             .record_shadow_acceptance("s1", ctx, &serde_json::json!({ "status": "unavailable" }))
             .unwrap();
@@ -1330,9 +1468,11 @@ mod tests {
     }
     #[test]
     fn amendment_protects_log_parent_and_discards_inflight_reviews() {
-        let mut store = GoalStore::default();
+        let root = std::env::temp_dir().join(format!("witness-cas-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut store = GoalStore::new(root.clone());
         let mut req:ContractRequest=serde_json::from_value(serde_json::json!({
-            "task_id":"task", "task_mode":"fix",
+            "expected_revision":0,"task_id":"task", "task_mode":"fix",
             "obligations":[
                 {"id":"source","origin":"user","blocking":false,"phase":"any","kind":{"type":"check_pass","verifier_kind":"test","required_scope":"full"}},
                 {"id":"fact","origin":"user","blocking":true,"phase":"any","kind":{"type":"log_fact","needle":"marker","source_goal_id":"source"}},
@@ -1342,10 +1482,11 @@ mod tests {
         store.upsert_explicit_contract("s", req.clone()).unwrap();
         let input=diagnostics::Input::parse(serde_json::json!({"kind":"acceptance","metadata":{"task_id":"task"},"goal":"fix","requirements":["API unchanged"]})).unwrap();
         let review = serde_json::json!({"status":"verified","items":[{"item":"API unchanged","status":"verified"}]});
-        let ctx = ShadowContext::capture(&store, "s", "a", &input);
+        let ctx = ShadowContext::capture(&mut store, "s", "a", &input);
         let log = store.record_shadow_acceptance("s", ctx, &review).unwrap();
         assert_eq!(log.satisfied_semantic, 1);
-        let pending = ShadowContext::capture(&store, "s", "a", &input);
+        let pending = ShadowContext::capture(&mut store, "s", "a", &input);
+        req.expected_revision = 1;
         let ObligationKind::CheckPass { required_scope, .. } = &mut req.obligations[0].kind else {
             panic!()
         };
@@ -1364,5 +1505,181 @@ mod tests {
             .record_shadow_acceptance("s", pending, &review)
             .is_err());
         assert!(store.tasks["task"].last_reviews.is_empty());
+        let stale = ShadowContext::capture(&mut store, "s", "a", &input);
+        std::fs::write(root.join("external"), "changed while judging").unwrap();
+        let log = store.record_shadow_acceptance("s", stale, &review).unwrap();
+        assert_eq!(log.workspace_generation, 1);
+        assert_eq!(log.satisfied_semantic, 0);
+        let older = ShadowContext::capture(&mut store, "s", "a", &input);
+        let newer = ShadowContext::capture(&mut store, "s", "a", &input);
+        store.record_shadow_acceptance("s", newer, &review).unwrap();
+        assert!(store
+            .record_shadow_acceptance("s", older, &Value::Null)
+            .is_err());
+        let pending = ShadowContext::capture(&mut store, "s", "a", &input);
+        store.ingest("s",serde_json::from_value(serde_json::json!({"task_id":"task","event_id":"edit","type":"mutation_observed","source":"edit","paths":[]})).unwrap(),128).unwrap();
+        assert!(store
+            .record_shadow_acceptance("s", pending, &review)
+            .is_err());
+        let pending = ShadowContext::capture(&mut store, "s", "a", &input);
+        store.clear(true);
+        assert!(store
+            .record_shadow_acceptance("s", pending, &review)
+            .is_err());
+        assert!(store.tasks.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_capacity_and_late_baseline() {
+        let mut store = GoalStore::default();
+        for i in 0..=MAX_TASKS_PER_SCOPE {
+            let req=serde_json::from_value(serde_json::json!({"task_id":format!("t{i}"),"expected_revision":0,"task_mode":"diagnose_read_only",
+                "obligations":[{"id":"ro","origin":"user","blocking":true,"phase":"any","kind":{"type":"workspace_no_mutation"}}]})).unwrap();
+            let result = store.upsert_explicit_contract("s", req);
+            if i == MAX_TASKS_PER_SCOPE {
+                assert_eq!(result.unwrap_err().0, 429)
+            } else {
+                result.unwrap();
+            }
+        }
+        assert!(store.pinned("t0"));
+        let mut store = GoalStore::new(
+            std::env::current_dir()
+                .unwrap()
+                .join("crates/witness-core/src"),
+        );
+        let input=diagnostics::Input::parse(serde_json::json!({"kind":"acceptance","metadata":{"task_id":"late"},"goal":"inspect read-only","requirements":["Inspect"]})).unwrap();
+        for _ in 0..2 {
+            let ctx = ShadowContext::capture(&mut store, "s", "a", &input);
+            assert!(
+                !store
+                    .record_shadow_acceptance("s", ctx, &Value::Null)
+                    .unwrap()
+                    .changed_files_complete
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_replaces_shadow_heuristic_and_validates_whitespace() {
+        let root = std::env::temp_dir().join(format!("witness-goals-3b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let mut store = GoalStore::new(root.clone());
+
+        // Whitespace-padded task_id / event_id / idempotency_key are rejected with 400.
+        let padded_event: Event = serde_json::from_value(serde_json::json!({
+            "task_id": " task-ws ", "event_id": "ev1", "type": "task_started"
+        }))
+        .unwrap();
+        assert_eq!(store.ingest("s", padded_event, 64).unwrap_err().0, 400);
+        let padded_eid: Event = serde_json::from_value(serde_json::json!({
+            "task_id": "task-ws", "event_id": " ev1 ", "type": "task_started"
+        }))
+        .unwrap();
+        assert_eq!(store.ingest("s", padded_eid, 64).unwrap_err().0, 400);
+
+        let base_req: ContractRequest = serde_json::from_value(serde_json::json!({
+            "expected_revision": 0,
+            "task_id": " t-pad ",
+            "task_mode": "fix",
+            "obligations": []
+        }))
+        .unwrap();
+        assert_eq!(
+            store
+                .upsert_explicit_contract("s", base_req.clone())
+                .unwrap_err()
+                .0,
+            400
+        );
+        let mut bad_idem = base_req;
+        bad_idem.task_id = "t-pad".into();
+        bad_idem.idempotency_key = Some(" key-1 ".into());
+        assert_eq!(
+            store.upsert_explicit_contract("s", bad_idem).unwrap_err().0,
+            400
+        );
+
+        // Create heuristic shadow state first (rev 1), then replace with explicit expected_revision: 0.
+        let input = diagnostics::Input::parse(serde_json::json!({
+            "kind": "acceptance",
+            "metadata": {"task_id": "t-shadow"},
+            "goal": "Fix bug and run cargo test",
+            "requirements": ["Run cargo test"]
+        }))
+        .unwrap();
+        let ctx = ShadowContext::capture(&mut store, "s", "a", &input);
+        let log = store
+            .record_shadow_acceptance("s", ctx, &Value::Null)
+            .unwrap();
+        assert_eq!(log.contract_source, "shadow_heuristic");
+        assert_eq!(log.contract_revision, 1);
+
+        // Bogus expected_revision against shadow heuristic fails with 409.
+        let mut wrong_rev: ContractRequest = serde_json::from_value(serde_json::json!({
+            "expected_revision": 9,
+            "task_id": "t-shadow",
+            "task_mode": "fix",
+            "obligations": [{"id": "tests", "origin": "user", "blocking": true, "phase": "any",
+                "kind": {"type": "check_pass", "verifier_kind": "test", "required_scope": "full"}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            store
+                .upsert_explicit_contract("s", wrong_rev.clone())
+                .unwrap_err()
+                .0,
+            409
+        );
+
+        // expected_revision: 0 cleanly replaces shadow heuristic entry -> rev 2, explicit.
+        wrong_rev.expected_revision = 0;
+        let replaced = store
+            .upsert_explicit_contract("s", wrong_rev.clone())
+            .unwrap();
+        assert_eq!(replaced.contract_source, "explicit");
+        assert_eq!(replaced.contract_revision, 2);
+
+        // Stale revisions (0 or 1) against an existing explicit contract still fail with 409.
+        assert_eq!(
+            store
+                .upsert_explicit_contract("s", wrong_rev.clone())
+                .unwrap_err()
+                .0,
+            409
+        );
+        wrong_rev.expected_revision = 1;
+        assert_eq!(
+            store
+                .upsert_explicit_contract("s", wrong_rev)
+                .unwrap_err()
+                .0,
+            409
+        );
+
+        // State change race returns 409 from record_shadow_acceptance.
+        let stale_ctx = ShadowContext::capture(&mut store, "s", "a", &input);
+        store
+            .ingest(
+                "s",
+                serde_json::from_value(serde_json::json!({
+                    "task_id": "t-shadow", "event_id": "mut-1", "type": "mutation_observed",
+                    "source": "edit", "paths": ["a.rs"]
+                }))
+                .unwrap(),
+                96,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .record_shadow_acceptance("s", stale_ctx, &Value::Null)
+                .unwrap_err()
+                .0,
+            409
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

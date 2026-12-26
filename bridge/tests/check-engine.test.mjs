@@ -173,6 +173,8 @@ function makeHarness(t, options = {}) {
     verifier: options.verifier,
     authorize: options.authorize,
     getRevision: options.getRevision,
+    onStart: options.onStart,
+    onAbort: options.onAbort,
     onResult: options.onResult,
     logRoot,
     limits: options.limits,
@@ -2752,4 +2754,55 @@ test("evictScopeRun enforces maxChecksPerRun on retained evicted records", async
   assert.equal(stateA.runDir, null);
   assert.equal(stateA.checks.size, 0);
   assert.equal(stateA.evictedChecks.size, 2);
+});
+
+test("onStart runs only after policy allow and onAbort closes spawn failures", async (t) => {
+  const events = [];
+  const denied = makeHarness(t, {
+    authorize: () => ({ rule: "blocked-command", message: "denied by policy" }),
+    onStart: (id) => events.push(["start", id]),
+    onAbort: (id, val) => events.push(["abort", id, val.status]),
+  });
+  const deniedRes = await denied.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "process.exit(0)"] },
+    denied.exec,
+  );
+  assert.equal(deniedRes.status, "denied");
+  assert.deepEqual(events, []);
+
+  const spawnFailEvents = [];
+  const spawnFail = makeHarness(t, {
+    onStart: (id) => spawnFailEvents.push(["start", id]),
+    onAbort: (id, val) => spawnFailEvents.push(["abort", id, val.status, val.process_spawned]),
+    services: {
+      subprocess: {
+        spawn: async () => {
+          const err = new Error("ENOENT: missing");
+          err.code = "ENOENT";
+          throw err;
+        },
+      },
+    },
+  });
+  const failRes = await spawnFail.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "process.exit(0)"] },
+    spawnFail.exec,
+  );
+  assert.equal(failRes.status, "spawn_error");
+  assert.deepEqual(spawnFailEvents, [
+    ["start", failRes.check_id],
+    ["abort", failRes.check_id, "spawn_error", false],
+  ]);
+
+  const okEvents = [];
+  const ok = makeHarness(t, {
+    onStart: (id) => okEvents.push(["start", id]),
+    onAbort: (id) => okEvents.push(["abort", id]),
+  });
+  const okRes = await ok.runtime.runCheck(
+    { program: process.execPath, args: ["-e", "process.exit(0)"] },
+    ok.exec,
+  );
+  assert.equal(okRes.status, "passed");
+  assert.deepEqual(okEvents, [["start", okRes.check_id]]);
 });

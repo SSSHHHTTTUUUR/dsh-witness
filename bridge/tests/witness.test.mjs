@@ -1988,10 +1988,11 @@ test("off, new tasks, child agents and delayed results cannot leak observations 
 
 test("the first owner prompt waits for late flags, and a rejected step never starts a task", async (t) => {
   const config = deferred();
-  const calls = [];
+  const calls = [], events = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url.endsWith("/witness/config")) return config.promise;
     if (url.endsWith("/witness/goals")) return Response.json({ contract_revision: 0, remaining: [], assumptions: [] });
+    if (url.endsWith("/witness/events")) { events.push(JSON.parse(init.body)); return Response.json({}); }
     calls.push(JSON.parse(init.body));
     return Response.json(calls.at(-1).kind === "triage" ? extracted : { status: "pass" });
   });
@@ -2007,6 +2008,7 @@ test("the first owner prompt waits for late flags, and a rejected step never sta
   await ctx.hooks.get("agent/turn-stopping")({ agent: worker });
   await new Promise(resolve => setImmediate(resolve));
   await ctx.hooks.get("agent/pre-step")(input, () => ({ kind: "reject" }));
+  assert.deepEqual(events.map(e => e.type), ["task_started", "report_submitted"]);
   assert.deepEqual(calls.map(c => c.kind), ["triage", "plan_review", "acceptance"]);
 });
 

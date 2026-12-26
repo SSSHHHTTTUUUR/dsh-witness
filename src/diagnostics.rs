@@ -215,10 +215,6 @@ impl Input {
         &self.requirement_specs
     }
 
-    pub(crate) fn evidence(&self) -> &[Evidence] {
-        &self.evidence
-    }
-
     pub(crate) fn parse(value: Value) -> Result<Self, String> {
         let mut input: Self =
             serde_json::from_value(value).map_err(|_| "invalid diagnostic schema")?;

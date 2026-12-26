@@ -12,12 +12,15 @@ mod enforce;
 mod goals;
 mod http;
 mod judge;
+mod ledger;
 mod policy;
 mod route;
+mod sha256;
 mod splice;
 mod sse;
 mod state;
 mod workflow;
+mod workspace_observer;
 
 pub use config::{
     default_config_path, load_or_create, parse_cli, ApprovalAssist, ApprovalAssistScope, Cli,

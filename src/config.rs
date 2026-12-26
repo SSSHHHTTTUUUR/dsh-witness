@@ -566,6 +566,8 @@ pub struct Settings {
     pub worker_key: String,
     pub router_key: String,
     pub control_token: Option<String>,
+    pub orchestrator_token: Option<String>,
+    pub workspace_root: PathBuf,
     pub port_file: Option<PathBuf>,
     pub workflow_mode: WorkflowMode,
     pub automatic_diagnostics: bool,
@@ -802,6 +804,13 @@ impl Settings {
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
             router_key,
+            orchestrator_token: env::var_os("DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE")
+                .map(fs::read_to_string)
+                .transpose()?
+                .map(|s| s.trim().to_owned()),
+            workspace_root: env::var_os("DSH_TUI_WORKSPACE_TARGET")
+                .map(PathBuf::from)
+                .unwrap_or(env::current_dir()?),
             control_token,
             port_file: cli.port_file.clone(),
             workflow_mode,
@@ -870,6 +879,8 @@ impl Settings {
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
             control_token: None,
+            orchestrator_token: None,
+            workspace_root: env::current_dir().unwrap(),
             port_file: None,
             workflow_mode: WorkflowMode::Off,
             automatic_diagnostics: false,

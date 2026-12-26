@@ -154,7 +154,7 @@ struct Inner {
     worker_session: Mutex<Option<String>>,
     fallback_session: String,
     /// Out-of-context contract and shadow acceptance state (Stage 2B).
-    goals: Mutex<crate::goals::GoalStore>,
+    goals: tokio::sync::Mutex<crate::goals::GoalStore>,
     /// `x-witness-session` / `x-witness-agent` for this scope. Empty on the legacy app.
     session_id: String,
     agent_id: String,
@@ -216,7 +216,7 @@ impl ProxyApp {
         state.set_read_only_streak_turns(settings.read_only_streak_turns);
         Self {
             inner: Arc::new(Inner {
-                settings,
+                settings: settings.clone(),
                 egress,
                 state: Mutex::new(state),
                 pending_note: Mutex::new(None),
@@ -234,7 +234,9 @@ impl ProxyApp {
                 deny_log_seen: Mutex::new(std::collections::HashMap::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
-                goals: Mutex::new(crate::goals::GoalStore::default()),
+                goals: tokio::sync::Mutex::new(crate::goals::GoalStore::new(
+                    settings.workspace_root.clone(),
+                )),
                 session_id,
                 agent_id,
             }),
@@ -262,6 +264,14 @@ impl ProxyApp {
             .route(
                 "/witness/diagnose",
                 post(witness_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+            )
+            .route(
+                "/witness/events",
+                post(witness_events).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/witness/evaluate",
+                post(witness_evaluate).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
             )
             .route("/witness/diagnostic-event", post(witness_diagnostic_event))
             .route(
@@ -1325,7 +1335,7 @@ async fn witness_diagnose(
     let count = input.observations();
     let shadow_ctx = if kind == "acceptance" {
         Some(crate::goals::ShadowContext::capture(
-            &lock(&inner.goals),
+            &mut *inner.goals.lock().await,
             &inner.session_id,
             &inner.agent_id,
             &input,
@@ -1369,12 +1379,19 @@ async fn witness_diagnose(
     let status = result["status"].as_str().unwrap_or("unavailable");
     let (shadow_acceptance, shadow_acceptance_error) = match (shadow_ctx, status != "disabled") {
         (Some(ctx), true) => {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lock(&inner.goals).record_shadow_acceptance(&inner.session_id, ctx, &result)
-            }));
+            let scope = inner.clone();
+            let legacy = result.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                scope.goals.blocking_lock().record_shadow_acceptance(
+                    &scope.session_id,
+                    ctx,
+                    &legacy,
+                )
+            })
+            .await;
             match outcome {
                 Ok(Ok(log)) => (Some(log), None),
-                Ok(Err(err)) => (
+                Ok(Err((_, err))) => (
                     None,
                     Some(clip_bytes(&crate::diagnostics::scrub(&err), 256)),
                 ),
@@ -2460,15 +2477,23 @@ async fn witness_control(
     headers: HeaderMap,
     Json(req): Json<ControlBody>,
 ) -> axum::response::Response {
-    if let Some(expected) = &app.inner.settings.control_token {
-        if !control_authorized(&headers, expected) {
-            return (
-                StatusCode::FORBIDDEN,
-                "missing or invalid x-witness-control-token",
-            )
-                .into_response();
+    let explicit = req.command == "reset" && orchestrator(&app, &headers);
+    if !explicit {
+        if let Some(expected) = &app.inner.settings.control_token {
+            if !control_authorized(&headers, expected) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "missing or invalid x-witness-control-token",
+                )
+                    .into_response();
+            }
         }
     }
+    let goals = if req.command == "reset" {
+        Some(app.inner.goals.lock().await)
+    } else {
+        None
+    };
     let (applied, stage, triage, bypass, dirty) = {
         let mut state = lock(&app.inner.state);
         let applied = workflow::control(&mut state.workflow, &req.command);
@@ -2480,7 +2505,9 @@ async fn witness_control(
             *lock(&app.inner.pending_enforce) = None;
             *lock(&app.inner.last_verdict) = None;
             *lock(&app.inner.advisory) = AdvisoryGate::default();
-            lock(&app.inner.goals).clear();
+            if let Some(mut goals) = goals {
+                goals.clear(explicit);
+            }
         }
         (
             applied,
@@ -2534,6 +2561,11 @@ async fn witness_release(
     }
     {
         let mut scoped = lock(&sessions.scoped);
+        if !app.inner.goals.try_lock().is_ok_and(|g| !g.has_pins())
+            || Arc::strong_count(&app.inner) > 2
+        {
+            return Json(json!({"released":false,"reason":"active"})).into_response();
+        }
         if scoped
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(&current.inner, &app.inner))
@@ -2949,35 +2981,192 @@ fn check_scoped_control(
     Ok(())
 }
 
-/// Orchestrator/harness path for registering or amending an explicit contract.
-/// Requires a single `x-witness-contract-role: orchestrator` header (rejecting
-/// missing, duplicate, worker, or unknown roles with 403), and removing or
-/// weakening existing blocking obligations requires explicit `allow_weaken: true`.
-///
-/// Stage 2B note (shadow-only): `control_token` is still shared with bridge
-/// worker calls, so `x-witness-contract-role` guards against accidental misuse
-/// rather than a hostile caller holding `control_token`. A separate
-/// orchestrator-only token is required before enforcing contracts beyond
-/// shadow mode.
+fn orchestrator(app: &ProxyApp, headers: &HeaderMap) -> bool {
+    let settings = &app.inner.settings;
+    settings.orchestrator_token.as_deref().is_some_and(|token| {
+        !token.is_empty()
+            && Some(token) != settings.control_token.as_deref()
+            && headers.get_all("x-witness-control-token").iter().count() <= 1
+            && control_authorized(headers, token)
+    })
+}
+
+async fn witness_events(
+    app: ProxyApp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    if app.inner.settings.control_token.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    let Ok(event) = serde_json::from_slice::<crate::ledger::Event>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        app.inner
+            .goals
+            .blocking_lock()
+            .ingest(&app.inner.session_id, event, body.len())
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((code, msg))) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            msg,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Evaluation {
+    task_id: String,
+    evaluation_source: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    requirements: Vec<String>,
+    #[serde(default)]
+    requirement_specs: Vec<Value>,
+}
+async fn witness_evaluate(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(req): Json<Evaluation>,
+) -> axum::response::Response {
+    if app.inner.settings.control_token.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_scoped_control(&app, &headers) {
+        return *resp;
+    }
+    if req.task_id.trim().is_empty()
+        || req.task_id.trim() != req.task_id
+        || req.task_id.len() > 128
+        || !matches!(
+            req.evaluation_source.as_str(),
+            "local_precheck" | "turn_stop" | "fallback"
+        )
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let requirements = if req.requirements.is_empty() {
+        vec![clip_bytes(&req.goal, 1500)]
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    } else {
+        req.requirements
+    };
+    let Ok(input) = crate::diagnostics::Input::parse(
+        json!({"kind":"triage","metadata":{"task_id":req.task_id},
+        "goal":if req.goal.is_empty(){"Task"}else{&req.goal},"requirements":requirements,"requirement_specs":req.requirement_specs,"experimental_review":true}),
+    ) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let inner = app.inner.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut goals = inner.goals.blocking_lock();
+        let mut ctx = crate::goals::ShadowContext::capture(
+            &mut goals,
+            &inner.session_id,
+            &inner.agent_id,
+            &input,
+        );
+        ctx.source = req.evaluation_source;
+        goals.record_shadow_acceptance(&inner.session_id, ctx, &Value::Null)
+    })
+    .await;
+    match result {
+        Ok(Ok(log)) => {
+            log_hook(
+                &app,
+                "diagnostic",
+                "acceptance",
+                "shadow",
+                "diagnostic",
+                "shadow",
+                "local",
+                "",
+                "",
+                "",
+                0.,
+                0.,
+                0.,
+                VerdictFields {
+                    shadow_acceptance: Some(&log),
+                    ..Default::default()
+                },
+            );
+            Json(log).into_response()
+        }
+        Ok(Err((code, msg))) => {
+            let scrubbed = clip_bytes(&crate::diagnostics::scrub(&msg), 256);
+            log_hook(
+                &app,
+                "diagnostic",
+                "acceptance",
+                "error",
+                "diagnostic",
+                "shadow",
+                "local",
+                "",
+                "",
+                "",
+                0.,
+                0.,
+                0.,
+                VerdictFields {
+                    shadow_acceptance_error: Some(&scrubbed),
+                    ..Default::default()
+                },
+            );
+            (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                scrubbed,
+            )
+                .into_response()
+        }
+        Err(_) => {
+            log_hook(
+                &app,
+                "diagnostic",
+                "acceptance",
+                "error",
+                "diagnostic",
+                "shadow",
+                "local",
+                "",
+                "",
+                "",
+                0.,
+                0.,
+                0.,
+                VerdictFields {
+                    shadow_acceptance_error: Some("shadow_panic"),
+                    ..Default::default()
+                },
+            );
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn witness_contracts(
     app: ProxyApp,
     headers: HeaderMap,
     body: Result<Json<crate::goals::ContractRequest>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
-    if let Err(resp) = check_scoped_control(&app, &headers) {
-        return *resp;
+    if !orchestrator(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    let mut roles = headers.get_all("x-witness-contract-role").iter();
-    let role = match (roles.next(), roles.next()) {
-        (Some(v), None) => v.to_str().ok().map(str::trim).unwrap_or(""),
-        _ => "",
-    };
-    if !role.eq_ignore_ascii_case("orchestrator") {
-        return (
-            StatusCode::FORBIDDEN,
-            "contract writes require a single x-witness-contract-role: orchestrator header",
-        )
-            .into_response();
+    if app.inner.session_id.is_empty() || app.inner.agent_id.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let req = match body {
         Ok(Json(req)) => req,
@@ -2986,8 +3175,17 @@ async fn witness_contracts(
         }
         Err(err) => return err.into_response(),
     };
-    let mut store = lock(&app.inner.goals);
-    match store.upsert_explicit_contract(&app.inner.session_id, req) {
+    let Ok(result) = tokio::task::spawn_blocking(move || {
+        app.inner
+            .goals
+            .blocking_lock()
+            .upsert_explicit_contract(&app.inner.session_id, req)
+    })
+    .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match result {
         Ok(resp) => Json(resp).into_response(),
         Err((code, msg)) => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
@@ -3006,7 +3204,7 @@ async fn witness_goals_get(
     if let Err(resp) = check_scoped_control(&app, &headers) {
         return *resp;
     }
-    let resp = lock(&app.inner.goals).query_goals(&req);
+    let resp = app.inner.goals.lock().await.query_goals(&req);
     Json(resp).into_response()
 }
 
@@ -3029,7 +3227,7 @@ async fn witness_goals_post(
             }
         }
     };
-    let resp = lock(&app.inner.goals).query_goals(&req);
+    let resp = app.inner.goals.lock().await.query_goals(&req);
     Json(resp).into_response()
 }
 

@@ -36,7 +36,7 @@ function makeAgent(id) {
 
 async function experimentalFixture(t, respond, flags = {}) {
   const calls = [];
-  const traces = [];
+  const traces = [], shadow = [];
   const worker = makeAgent("experimental");
   const ctx = makeCtx();
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -53,6 +53,7 @@ async function experimentalFixture(t, respond, flags = {}) {
       traces.push(JSON.parse(init.body));
       return Response.json({});
     }
+    if (["/witness/events", "/witness/evaluate"].includes(path)) shadow.push(JSON.parse(init.body));
     if (path !== "/witness/diagnose") return Response.json({});
     calls.push({ headers: init.headers, redirect: init.redirect, ...JSON.parse(init.body) });
     return Response.json(await respond(calls.at(-1), calls));
@@ -80,7 +81,7 @@ async function experimentalFixture(t, respond, flags = {}) {
     await new Promise(resolve => setImmediate(resolve));
   };
   const status = async () => (await ctx.commandsMap.get("witness").handler({ agent: worker, rawInput: "status" })).text;
-  return { ctx, calls, traces, worker, hook, step, run, stop, status };
+  return { ctx, calls, traces, shadow, worker, hook, step, run, stop, status };
 }
 
 test("experimental review skips extractor plans and sends unbound observations to the judge", async (t) => {
@@ -645,4 +646,129 @@ test("node --check before node --test preserves valid test evidence and run scra
     else process.env.TMPDIR = prevTmp;
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test("local acceptance submits host lifecycle and evaluates without another judge", async t => {
+  const { step, run, stop, calls, shadow } = await experimentalFixture(t, () =>
+    ({ status: "ready", requirements: ["Run cargo test"] }));
+  await step("Run cargo test");
+  await run("edit", { path: "src/lib.rs" }, "changed");
+  await run("bash", { command: "cargo test" }, "ok", { exitCode: 0 });
+  await stop();
+  assert.deepEqual(calls.map(c => c.kind), ["triage"]);
+  assert.deepEqual(shadow.map(e => e.type || e.evaluation_source),
+    ["task_started", "writer_started", "writer_finished", "report_submitted", "local_precheck"]);
+  assert.equal(shadow[1].writer_id, shadow[2].writer_id);
+  assert.equal(new Set(shadow.map(e => e.task_id)).size, 1);
+});
+
+test("event timeout, prompt history_lost propagation, bounded evaluate, and untracked background writer", async t => {
+  const seen = [];
+  const timeouts = [];
+  let failNextEvent = false;
+  let proxyHasOverflow = false;
+  const worker = makeAgent("stage3b");
+  const ctx = makeCtx();
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    timeouts.push(ms);
+    return realTimeout(ms);
+  });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/witness/config") {
+      return Response.json({
+        mode: "advisory", workflow_mode: "advisory",
+        automatic_diagnostics: true, experimental_review: true,
+      });
+    }
+    if (path === "/witness/events" || path === "/witness/evaluate") {
+      const body = JSON.parse(init.body);
+      seen.push({ path, body, rawBytes: Buffer.byteLength(init.body, "utf8") });
+      if (path === "/witness/events") {
+        if (failNextEvent) {
+          failNextEvent = false;
+          return new Response("timeout", { status: 503 });
+        }
+        if (body.history_lost) {
+          proxyHasOverflow = true;
+          return Response.json({ ok: true });
+        }
+        if (proxyHasOverflow) return new Response("overflow", { status: 507 });
+      }
+      return Response.json({ ok: true });
+    }
+    if (path === "/witness/diagnose") {
+      const req = JSON.parse(init.body);
+      if (req.kind === "triage") {
+        const specs = Array.from({ length: 24 }, (_, i) => ({
+          id: `req-${i}`,
+          kind: "required",
+          text: `Requirement ${i}: ` + "x".repeat(1400),
+          members: Array.from({ length: 6 }, (_, j) => `member-${i}-${j}-` + "m".repeat(1200)),
+        }));
+        return Response.json({
+          status: "ready",
+          requirements: Array.from({ length: 24 }, (_, i) => `Requirement ${i}: ` + "r".repeat(1400)),
+          requirement_specs: specs,
+        });
+      }
+      // Return 503 on acceptance so bridge exercises /witness/evaluate fallback with oversized payload.
+      return new Response("unavailable", { status: 503 });
+    }
+    return Response.json({});
+  });
+  apply(ctx, { baseURL: "http://127.0.0.1:9", controlToken: "tok" });
+  const hook = (event, ...args) => ctx.hooks.get(event)(...args);
+  await hook("agent/pre-step", {
+    agent: worker, turn: 1, step: 1,
+    messages: [{ source: { kind: "user" }, content: [{ type: "text", text: "Fix bug " + "g".repeat(9000) }] }],
+  }, () => ({ kind: "enter" }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(timeouts.includes(5000), `expected 5000ms snapshot event timeout, got ${timeouts}`);
+
+  // Unregistered background shell launch must close writer_id immediately (no leak).
+  const bgExec = { name: "bash", callId: "bg-1", agent: worker, arguments: { command: "touch a.txt &" } };
+  await hook("tools/execute", bgExec, () => {});
+  await hook("tools/result", bgExec, { isError: false, value: { text: "started without job id" } });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const bgEvents = seen.filter(e => e.path === "/witness/events");
+  const ws = bgEvents.find(e => e.body.type === "writer_started");
+  const wf = bgEvents.find(e => e.body.type === "writer_finished");
+  assert.ok(ws && wf, `expected writer_started and writer_finished, got ${bgEvents.map(e => e.body.type)}`);
+  assert.equal(wf.body.writer_id, ws.body.writer_id);
+  assert.equal(wf.body.mutated, true);
+
+  // Delivery failure must propagate history_lost promptly on the next event (before report_submitted).
+  failNextEvent = true;
+  const ed1 = { name: "edit", callId: "ed-1", agent: worker, arguments: { path: "a.txt" } };
+  await hook("tools/execute", ed1, () => {});
+  await hook("tools/result", ed1, { isError: false, value: { text: "ok" } });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const ed2 = { name: "edit", callId: "ed-2", agent: worker, arguments: { path: "b.txt" } };
+  await hook("tools/execute", ed2, () => {});
+  await hook("tools/result", ed2, { isError: false, value: { text: "ok" } });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const lostEv = seen.find(e => e.path === "/witness/events" && e.body.history_lost === true);
+  assert.ok(lostEv, "history_lost must be sent on the next event without waiting for report_submitted");
+  assert.notEqual(lostEv.body.type, "report_submitted");
+
+  // Denied run_check without checkStarted must not emit an orphan check_finished.
+  const deniedCheck = { name: "run_check", callId: "chk-denied", agent: worker, arguments: { program: "node" } };
+  await hook("tools/result", deniedCheck, {
+    isError: true,
+    value: { check_id: "chk-denied", status: "denied", authorization: "denied", proof_eligible: false },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen.filter(e => e.body.type === "check_finished").length, 0);
+
+  // Oversized goal/requirements/specs must be bounded <= 60 KiB for /witness/evaluate.
+  await hook("agent/turn-stopping", { agent: worker });
+  await new Promise(resolve => setImmediate(resolve));
+  const evalReq = seen.find(e => e.path === "/witness/evaluate");
+  assert.ok(evalReq, "expected /witness/evaluate request");
+  assert.ok(evalReq.rawBytes <= 60 * 1024, `evaluate body too large: ${evalReq.rawBytes}`);
 });

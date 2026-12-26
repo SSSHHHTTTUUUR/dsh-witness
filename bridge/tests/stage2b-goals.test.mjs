@@ -193,6 +193,7 @@ test("buildCompactionAnchor ignores delta goals snapshots and enforces 3500B cap
   assert.ok(Buffer.byteLength(capped.text, "utf8") <= 3500);
   assert.doesNotMatch(capped.text, /sk-secret123456/);
   assert.match(capped.text, /\+30 more open obligations/);
+  assert.match(capped.text, /\[goals truncated\]/);
   assert.match(capped.text, /Plan:/);
   assert.match(capped.text, /Confirmed evidence/);
 });

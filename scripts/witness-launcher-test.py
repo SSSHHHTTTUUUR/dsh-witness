@@ -95,6 +95,35 @@ fi
     return home
 
 
+# Observe the real spawn boundary without putting the secret in a fixture file.
+AUDIT_LAUNCH = """
+import os, runpy, stat, sys
+from pathlib import Path
+authority = None
+def audit(event, args):
+    global authority, path
+    if event != "subprocess.Popen":
+        return
+    exe, argv, _, env = args
+    if "--control-token-file" in argv:
+        path = Path(env["DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE"])
+        authority = path.read_text()
+        worker = Path(argv[argv.index("--control-token-file") + 1]).read_text()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert len(authority) == 64 and authority != worker
+    if Path(exe).name == "dsh" and authority:
+        assert authority not in repr(env) and authority not in repr(argv)
+        assert not any("ORCHESTRATOR" in name for name in env)
+        assert authority not in Path(argv[argv.index("--patch") + 1]).read_text()
+        assert not path.exists()
+        if authority == "a" * 64:
+            print("authority isolated", file=sys.stderr)
+sys.addaudithook(audit)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 def run_launcher(home, args, **extra):
     env = {"PATH": os.environ["PATH"]}
     env.update(
@@ -105,7 +134,7 @@ def run_launcher(home, args, **extra):
     env.pop(GOVAR, None)
     env.pop(ORVAR, None)
     return subprocess.run(
-        [sys.executable, str(LAUNCHER), *args],
+        [sys.executable, "-B", "-c", AUDIT_LAUNCH, str(LAUNCHER), *args],
         env=env, capture_output=True, text=True, timeout=60,
     )
 
@@ -347,9 +376,13 @@ def run_tests(root):
             (root / ".credentials.yaml").write_text(root.parent.name)
         (real / "profiles/dsh-tui").mkdir(parents=True)
         (real / "profiles/dsh-tui/package.json").write_text("shared")
-        result = run_launcher(home, ["--profile", "headless", "probe", "task"])
+        result = run_launcher(home, ["--profile", "headless", "probe", "task"],
+                              DSH_WITNESS_ORCHESTRATOR_TOKEN="a" * 64,
+                              DSH_WITNESS_ORCHESTRATOR_TOKEN_FILE="synthetic-path")
         check("headless run exits 0", result.returncode == 0, result.stderr[-400:])
         env = read_env(record)
+        check("private distinct 0600 orchestrator token absent from worker",
+              "authority isolated" in result.stderr and not any("ORCHESTRATOR" in name for name in env))
         check("headless HOME substituted", env.get("HOME") == str(tui_home))
         check("headless DSH_HOME isolated", env.get("DSH_HOME") == str(tui_home / ".dsh"))
         check("persistent diagnostics outside scratch", env.get("DSH_WITNESS_DIAGNOSTIC_DIR") == str(tui_home.parent / "diagnostics"))
